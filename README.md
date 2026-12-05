@@ -31,8 +31,9 @@ GitHub Actions  ──push(선택)──┘        │  KV: node:h1, node:h2, la
 | `deploy/deploy_cloudflare.sh` | 같은 일을 wrangler 로 하는 대안 | 계정/토큰 대기 |
 | `deploy/fleet_push.py` | 오라클 호기용 상태 푸셔(표준 라이브러리만) | 로컬 dry-run 검증 가능 |
 | `deploy/install_oracle.py` | 두 호기에 푸셔·토큰·크론(h1 분 2, h2 분 4) 설치 + 1회 실행 확인 | 배포 후 |
-| `render/server.js` | Render 무료 웹서비스용 상태판(허브 `/status` 를 읽어 카드로 렌더) | 준비 |
-| `render/render.yaml` | Render Blueprint(`plan: free`, `region: singapore`) | 준비 |
+| `render/server.js` | Render 무료 웹서비스용 상태판(허브 `/status` 를 읽어 카드로 렌더) | 로컬 렌더 검증 완료 |
+| `render.yaml` / `render/render.yaml` | Render Blueprint(`plan: free`, `region: singapore`) | 준비 |
+| `deploy/render_deploy.py` | Render API 로 서비스 생성(공개 저장소 URL, Git OAuth 불필요) | API 키 대기 |
 
 ## 무료 한도 안에서의 설계 근거 (2026-12-06 확인)
 
@@ -52,9 +53,20 @@ CF_API_TOKEN=... python3 work/fleet-hub/deploy/cf_deploy.py         # URL 이 de
 # 2) 오라클 두 호기
 python3 work/fleet-hub/deploy/install_oracle.py 132.145.127.123 h1 oracle-1 https://<url> 2
 python3 work/fleet-hub/deploy/install_oracle.py 168.110.58.196  h2 oracle-2 https://<url> 4
-# 3) Render (공개 저장소 URL 또는 GitHub 연동으로 서비스 생성) → HUB_URL 환경변수에 워커 주소
+# 3) Render (Render API 키가 있으면 한 줄)
+RENDER_API_KEY=rnd_... python3 work/fleet-hub/deploy/render_deploy.py --hub https://<url>
 # 4) 워커의 RENDER_URL 채우고 재배포 → /status 에 render.last_ok_age_s 가 5분 내로 찍히는지 확인
 ```
+
+### Render — 대시보드로 직접 할 때(= API 키를 안 줄 경우)
+1. dashboard.render.com → **New → Web Service → Public Git Repository** 탭
+2. URL `https://github.com/watersun79-source/fleet-hub` → Connect / Branch `main`
+3. Name `pickle-fleet-view`, Region `Singapore`, Language `Node`
+4. **Root Directory `render`**, Build `npm install --omit=dev`, Start `node server.js`
+5. Instance Type **Free** → Advanced → Environment Variable `HUB_URL` = 워커 주소, Health Check Path `/health`
+6. Deploy web service (카드 입력 없음)
+
+> 공개 저장소 URL 배포는 auto-deploy 가 없다. 코드를 고치면 대시보드에서 **Manual Deploy** 를 한 번 눌러야 한다.
 
 ## 검증 기준(실측으로만 보고)
 
