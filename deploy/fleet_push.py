@@ -50,6 +50,26 @@ def read_mem():
     return used, total
 
 
+def read_cpu_pct(interval: float = 1.0):
+    """/proc/stat 두 스냅샷(1초 간격)으로 CPU 사용률(%)을 구한다."""
+    def snap():
+        with open("/proc/stat") as f:
+            vals = [int(x) for x in f.readline().split()[1:]]
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)  # idle + iowait
+        return idle, sum(vals)
+
+    try:
+        i1, t1 = snap()
+        time.sleep(interval)
+        i2, t2 = snap()
+        dt, di = t2 - t1, i2 - i1
+        if dt <= 0:
+            return None
+        return round((1 - di / dt) * 100, 1)
+    except Exception:
+        return None
+
+
 def read_uptime():
     try:
         with open("/proc/uptime") as f:
@@ -88,6 +108,7 @@ def build_payload(node_id: str, role: str) -> dict:
     p = {
         "id": node_id,
         "role": role,
+        "cpu_pct": read_cpu_pct(),
         "load1": load1,
         "disk_pct": disk_pct,
         "uptime_s": read_uptime(),
