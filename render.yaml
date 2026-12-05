@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: pickle-fleet-view
+    runtime: node
+    plan: free
+    region: singapore
+    rootDir: render
+    branch: main
+    buildCommand: "npm install --omit=dev"
+    startCommand: "node server.js"
+    healthCheckPath: /health
+    envVars:
+      - key: HUB_URL
+        sync: false

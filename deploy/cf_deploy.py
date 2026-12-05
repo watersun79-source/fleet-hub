@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""cf_deploy.py — Cloudflare Workers(pickle-fleet-hub) 배포를 API 로 직접 한다.
+npx wrangler 없이 표준 라이브러리만 쓴다(작업공간 RAM 이 작아서).
+
+  CF_API_TOKEN=... python3 deploy/cf_deploy.py            # 전체 배포
+  CF_API_TOKEN=... python3 deploy/cf_deploy.py --status    # 현재 상태만
+
+토큰 필요 권한: Account > Workers Scripts:Edit, Workers KV Storage:Edit, Account Settings:Read
+(대시보드 템플릿 "Edit Cloudflare Workers" 로 충분)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets
+import sys
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+API = "https://api.cloudflare.com/client/v4"
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "worker" / "src" / "index.js"
+TOKEN_FILE = ROOT / ".hub-token"
+NAME = "pickle-fleet-hub"
+
+
+def call(method: str, path: str, token: str, body=None, ctype="application/json", raw: bytes | None = None):
+    url = API + path
+    data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("authorization", "Bearer " + token)
+    if data is not None:
+        req.add_header("content-type", ctype)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.status, json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        txt = e.read().decode(errors="replace")
+        try:
+            return e.code, json.loads(txt)
+        except Exception:
+            return e.code, {"raw": txt[:800]}
+
+
+def multipart(fields: dict, files: dict):
+    """fields: {name: (value, ctype)}, files: {name: (filename, bytes, ctype)}"""
+    boundary = "----pickle" + uuid.uuid4().hex
+    out = bytearray()
+    for name, (value, ctype_) in fields.items():
+        out += f"--{boundary}\r\n".encode()
+        out += f'Content-Disposition: form-data; name="{name}"\r\n'.encode()
+        out += f"Content-Type: {ctype_}\r\n\r\n".encode()
+        out += value.encode() + b"\r\n"
+    for name, (filename, content, ctype_) in files.items():
+        out += f"--{boundary}\r\n".encode()
+        out += f'Content-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'.encode()
+        out += f"Content-Type: {ctype_}\r\n\r\n".encode()
+        out += content + b"\r\n"
+    out += f"--{boundary}--\r\n".encode()
+    return bytes(out), f"multipart/form-data; boundary={boundary}"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--account", default=os.environ.get("CF_ACCOUNT_ID", ""))
+    ap.add_argument("--render-url", default=os.environ.get("RENDER_URL", ""))
+    args = ap.parse_args()
+
+    token = os.environ.get("CF_API_TOKEN", "")
+    if not token:
+        print("CF_API_TOKEN 이 없다", file=sys.stderr)
+        return 2
+
+    acct = args.account
+    if not acct:
+        st, res = call("GET", "/accounts", token)
+        if st != 200 or not res.get("success"):
+            print(f"계정 조회 실패 {st} {res}", file=sys.stderr)
+            return 1
+        accts = res.get("result") or []
+        if not accts:
+            print("계정이 없다", file=sys.stderr)
+            return 1
+        acct = accts[0]["id"]
+        print(f"account: {accts[0].get('name','?')} {acct}")
+
+    if args.status:
+        for p in (f"/accounts/{acct}/workers/scripts/{NAME}",
+                  f"/accounts/{acct}/workers/scripts/{NAME}/schedules",
+                  f"/accounts/{acct}/workers/subdomain"):
+            st, res = call("GET", p, token)
+            print(p, st, json.dumps(res.get("result"), ensure_ascii=False)[:600])
+        return 0
+
+    # 1) 계정 workers.dev 서브도메인
+    st, res = call("GET", f"/accounts/{acct}/workers/subdomain", token)
+    sub = (res.get("result") or {}).get("subdomain") if st == 200 else None
+    if not sub:
+        candidate = "pickle-" + secrets.token_hex(3)
+        st, res = call("PUT", f"/accounts/{acct}/workers/subdomain", token, {"subdomain": candidate})
+        sub = (res.get("result") or {}).get("subdomain") if st == 200 else None
+        print(f"workers.dev 서브도메인 생성: {sub} ({st})")
+    else:
+        print(f"workers.dev 서브도메인: {sub}")
+
+    # 2) KV 네임스페이스 확보
+    st, res = call("GET", f"/accounts/{acct}/storage/kv/namespaces?per_page=100", token)
+    kv_id = ""
+    for ns in (res.get("result") or []):
+        if ns.get("title") == "FLEET_KV":
+            kv_id = ns["id"]
+    if not kv_id:
+        st, res = call("POST", f"/accounts/{acct}/storage/kv/namespaces", token, {"title": "FLEET_KV"})
+        if st != 200 or not res.get("success"):
+            print(f"KV 생성 실패 {st} {res}", file=sys.stderr)
+            return 1
+        kv_id = res["result"]["id"]
+        print(f"KV 생성: {kv_id}")
+    else:
+        print(f"KV 기존: {kv_id}")
+
+    # 3) 스크립트 업로드(모듈 + 바인딩)
+    metadata = {
+        "main_module": "index.js",
+        "compatibility_date": "2026-11-01",
+        "bindings": [
+            {"type": "kv_namespace", "name": "FLEET_KV", "namespace_id": kv_id},
+            {"type": "plain_text", "name": "RENDER_URL", "text": args.render_url},
+        ],
+    }
+    body, ctype = multipart(
+        {"metadata": (json.dumps(metadata), "application/json")},
+        {"index.js": ("index.js", SCRIPT.read_bytes(), "application/javascript+module")},
+    )
+    st, res = call("PUT", f"/accounts/{acct}/workers/scripts/{NAME}", token, ctype=ctype, raw=body)
+    if st != 200 or not res.get("success"):
+        print(f"업로드 실패 {st} {json.dumps(res, ensure_ascii=False)[:1200]}", file=sys.stderr)
+        return 1
+    print("업로드 OK")
+
+    # 4) 시크릿 HUB_TOKEN
+    if not TOKEN_FILE.exists():
+        TOKEN_FILE.write_text(secrets.token_hex(32))
+        os.chmod(TOKEN_FILE, 0o600)
+    st, res = call("PUT", f"/accounts/{acct}/workers/scripts/{NAME}/secrets", token,
+                   {"name": "HUB_TOKEN", "text": TOKEN_FILE.read_text().strip(), "type": "secret_text"})
+    print("시크릿:", st, res.get("success"))
+
+    # 5) cron
+    st, res = call("PUT", f"/accounts/{acct}/workers/scripts/{NAME}/schedules", token,
+                   [{"cron": "*/5 * * * *"}])
+    print("cron:", st, res.get("success"), json.dumps(res.get("result"))[:200])
+
+    # 6) workers.dev 열기
+    st, res = call("POST", f"/accounts/{acct}/workers/scripts/{NAME}/subdomain", token, {"enabled": True})
+    print("workers.dev:", st, res.get("success"))
+
+    url = f"https://{NAME}.{sub}.workers.dev" if sub else "(subdomain 미확인)"
+    print("\nURL:", url)
+    (ROOT / "deployed.json").write_text(json.dumps({
+        "account_id": acct, "kv_id": kv_id, "subdomain": sub, "url": url, "name": NAME,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

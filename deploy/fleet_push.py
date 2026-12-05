@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""fleet_push.py — 오라클 호기(1·2호기) 상태를 Cloudflare Worker(pickle-fleet-hub)로 밀어 넣는다.
+
+설계 원칙
+  · 표준 라이브러리만 쓴다(호기마다 pip 설치 없음).
+  · 개인정보 0건: 화이트리스트 필드만 보낸다(호스트 별칭·CPU·메모리·디스크·동기화·테스트 결과).
+  · 실패해도 조용히 0으로 끝난다(크론 로그만 남김). 허브가 죽어도 호기 작업에는 영향 없음.
+  · 방향은 호기 → 허브 단방향(outbound)이다. 호기에 인바운드 포트·방화벽 구멍을 열지 않는다.
+
+사용
+  fleet_push.py --id h1 --role oracle-1            # 평소(크론)
+  fleet_push.py --id h2 --role oracle-2 --dry-run  # 보낼 내용만 확인
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import socket
+import sys
+import time
+import urllib.error
+import urllib.request
+
+BASE = "/home/ubuntu/pickle-memory"
+TOKEN_FILE = "/home/ubuntu/.fleet-hub-token"
+
+ALLOWED = {
+    "id", "role", "cpu_pct", "mem_used_mb", "mem_total_mb", "load1",
+    "disk_pct", "uptime_s", "workers_ok", "tests_ok", "head", "sync_age_s",
+    "a1_ready", "note",
+}
+
+
+def read_mem():
+    used = total = None
+    try:
+        with open("/proc/meminfo") as f:
+            info = {}
+            for line in f:
+                k, v = line.split(":", 1)
+                info[k] = int(v.strip().split()[0])
+        total = info.get("MemTotal")
+        avail = info.get("MemAvailable", info.get("MemFree", 0))
+        if total is not None:
+            used = total - avail
+    except Exception:
+        pass
+    return used, total
+
+
+def read_uptime():
+    try:
+        with open("/proc/uptime") as f:
+            return int(float(f.read().split()[0]))
+    except Exception:
+        return None
+
+
+def read_fleet_status():
+    p = os.path.join(BASE, "fleet-status.json")
+    try:
+        with open(p) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def build_payload(node_id: str, role: str) -> dict:
+    used, total = read_mem()
+    try:
+        load1 = round(os.getloadavg()[0], 2)
+    except Exception:
+        load1 = None
+    try:
+        du = shutil.disk_usage("/")
+        disk_pct = round(du.used / du.total * 100, 1)
+    except Exception:
+        disk_pct = None
+
+    fs = read_fleet_status()
+    # fleet-status.json 구조가 달라도 안전하게 '있으면 넣는다'
+    tests = fs.get("tests") or {}
+    workers = fs.get("workers") or {}
+    sync = fs.get("sync") or {}
+
+    p = {
+        "id": node_id,
+        "role": role,
+        "load1": load1,
+        "disk_pct": disk_pct,
+        "uptime_s": read_uptime(),
+        "host": socket.gethostname()[:40],
+    }
+    if used is not None:
+        p["mem_used_mb"] = round(used / 1024)
+    if total is not None:
+        p["mem_total_mb"] = round(total / 1024)
+    if isinstance(tests.get("ok"), bool):
+        p["tests_ok"] = tests["ok"]
+    if isinstance(workers.get("all_ok"), bool):
+        p["workers_ok"] = workers["all_ok"]
+    head = sync.get("local_head") or ""
+    if head:
+        p["head"] = str(head)[:12]
+    # 마지막 sync 시각(파일 mtime)으로 경과 초 계산
+    try:
+        st = os.stat(os.path.join(BASE, "fleet-status.json"))
+        p["sync_age_s"] = int(time.time() - st.st_mtime)
+    except Exception:
+        pass
+    if os.path.exists(os.path.expanduser("~/a1-created.flag")):
+        p["a1_ready"] = True
+    return {k: v for k, v in p.items() if k in ALLOWED and v is not None}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--id", required=True, help="h1 / h2 (영소문자·숫자·- _)")
+    ap.add_argument("--role", default="oracle", help="표시용 역할 이름")
+    ap.add_argument("--url", default=os.environ.get("HUB_URL", ""), help="허브 주소(예: https://x.workers.dev)")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    payload = build_payload(args.id.lower(), args.role)
+    if args.dry_run:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    url = (args.url or "").rstrip("/")
+    if not url:
+        print("fleet_push: HUB_URL 없음 — 건너뜀", file=sys.stderr)
+        return 0
+    try:
+        with open(TOKEN_FILE) as f:
+            token = f.read().strip()
+    except Exception:
+        print("fleet_push: 토큰 파일 없음 — 건너뜀", file=sys.stderr)
+        return 0
+
+    req = urllib.request.Request(
+        url + "/push",
+        data=json.dumps(payload).encode(),
+        headers={"content-type": "application/json", "authorization": "Bearer " + token},
+        method="POST",
+    )
+    started = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            body = r.read(400).decode(errors="replace")
+            print(f"fleet_push {args.id} {r.status} {int((time.time()-started)*1000)}ms {body}")
+            return 0 if 200 <= r.status < 300 else 1
+    except urllib.error.HTTPError as e:
+        print(f"fleet_push {args.id} HTTP {e.code} {e.read(200).decode(errors='replace')}", file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f"fleet_push {args.id} 실패: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

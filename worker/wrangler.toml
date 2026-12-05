@@ -1,0 +1,23 @@
+name = "pickle-fleet-hub"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+# Free 플랜: cron 트리거는 계정당 5개, 이 워커는 1개만 쓴다.
+[triggers]
+crons = ["*/5 * * * *"]
+
+# KV 네임스페이스를 만든 뒤 아래 id 를 채운다:  npx wrangler kv namespace create FLEET_KV
+# [[kv_namespaces]]
+# binding = "FLEET_KV"
+# id = "PUT_KV_NAMESPACE_ID_HERE"
+
+[vars]
+# Render 무료 웹서비스 주소(배포 후 채운다). 비어 있으면 ping 생략.
+RENDER_URL = ""
+
+# 선택: D1 이력(없어도 워커는 정상 동작)
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "pickle_fleet"
+# database_id = "PUT_D1_DATABASE_ID_HERE"

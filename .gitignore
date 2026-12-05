@@ -1,0 +1,4 @@
+.hub-token
+deployed.json
+node_modules/
+*.log
