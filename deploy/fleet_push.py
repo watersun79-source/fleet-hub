@@ -142,7 +142,12 @@ def main() -> int:
     req = urllib.request.Request(
         url + "/push",
         data=json.dumps(payload).encode(),
-        headers={"content-type": "application/json", "authorization": "Bearer " + token},
+        headers={
+            "content-type": "application/json",
+            "authorization": "Bearer " + token,
+            # Cloudflare Browser Integrity Check 는 UA 없는 요청을 403(1010)으로 막는다.
+            "user-agent": "pickle-fleet-push/1.0 (+oracle-cron)",
+        },
         method="POST",
     )
     started = time.time()

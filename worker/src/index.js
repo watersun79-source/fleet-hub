@@ -124,8 +124,17 @@ async function pingRender(env) {
 
 async function tick(env) {
   const res = { ts: nowSec(), render: null, stale: [], db: null };
-  // 1) Render 무료 웹서비스는 15분 무트래픽이면 잔다 → 5분마다 깨워 둔다.
-  res.render = await pingRender(env);
+  // 1) Render 무료 웹서비스는 15분 무트래픽이면 잔다.
+  //    워크스페이스 무료 인스턴스 시간이 750h/월 하나뿐이라 상시 가동(720h)은 다른 서비스를 굶긴다.
+  //    그래서 25분에 1번만 깨워 콜드스타트를 줄이고, 소모는 월 30시간 안쪽으로 둔다.
+  const now = res.ts;
+  const lastPing = Number((await env.FLEET_KV.get("render:last_ping_ts")) || 0);
+  if (env.RENDER_URL && now - lastPing >= 1500) {
+    res.render = await pingRender(env);
+    await env.FLEET_KV.put("render:last_ping_ts", String(now));
+  } else {
+    res.render = { skipped: "throttled", since_last_s: lastPing ? now - lastPing : null };
+  }
 
   // 2) 노드 침묵 감시
   const st = await buildStatus(env);
@@ -162,6 +171,22 @@ export default {
     if (path === "/last-tick") {
       const raw = await env.FLEET_KV.get("last_tick");
       return json(raw ? JSON.parse(raw) : { error: "no tick yet" }, raw ? 200 : 404);
+    }
+    if (path === "/debug") {
+      // 토큰이 있을 때만: KV 읽기 결과를 그대로 보여 진단용
+      if (!tokenOk(request.headers.get("authorization"), env.HUB_TOKEN)) return json({ error: "unauthorized" }, 401);
+      const nodesRaw = await env.FLEET_KV.get("nodes");
+      const h1Raw = await env.FLEET_KV.get("node:h1");
+      const kvList = env.FLEET_KV ? Object.keys(env.FLEET_KV) : null;
+      return json({
+        nodesRaw, h1Raw,
+        nodesLen: nodesRaw ? nodesRaw.length : null,
+        hasKv: !!env.FLEET_KV,
+        kvKeys: kvList,
+        bindingNames: Object.keys(env),
+        tokenPresent: !!env.HUB_TOKEN,
+        tokenLen: env.HUB_TOKEN ? env.HUB_TOKEN.length : 0,
+      });
     }
     return json({ error: "not_found" }, 404);
   },
