@@ -145,6 +145,31 @@ r = await worker.fetch(new Request(base + "/4ai/history?n=5"), fenv);
 j = await r.json();
 check("4ai history", Array.isArray(j.items) && j.items[0].round_id === "r4-1");
 
+// 같은 회차를 여러 번 게시해도 history 는 한 줄로 유지된다(중복 제거) — 2026-12-06 실측 5중복 회귀
+for (let i = 0; i < 4; i++) {
+  await worker.fetch(new Request(base + "/4ai/state", {
+    method: "POST",
+    headers: { authorization: "Bearer oracle-token-456", "content-type": "application/json" },
+    body: JSON.stringify({ state: { round_id: "r4-1", at: "2026-12-06T05:00:00Z", quorum: "1/4",
+      consensus_score: 0.5, rl_4ai_reward: 4.5, conflicts: [] } }),
+  }), fenv);
+}
+r = await worker.fetch(new Request(base + "/4ai/history?n=20"), fenv);
+j = await r.json();
+check("4ai history 중복 없음(같은 회차 5회 게시)", Array.isArray(j.items) && j.items.length === 1,
+  JSON.stringify(j.items));
+
+// KV 에 이미 쌓여 있던 중복도 읽기에서 걸러진다
+await fenv.FLEET_KV.put("4ai:history", JSON.stringify([
+  { round_id: "r4-2", at: "2026-12-06T06:00:00Z", reward: 7 },
+  { round_id: "r4-2", at: "2026-12-06T06:00:00Z", reward: 7 },
+  { round_id: "r4-1", at: "2026-12-06T05:00:00Z", reward: 4.5 },
+]));
+r = await worker.fetch(new Request(base + "/4ai/history?n=20"), fenv);
+j = await r.json();
+check("4ai history 기존 중복 읽기 제거", j.items.length === 2 && j.items[0].round_id === "r4-2",
+  JSON.stringify(j.items));
+
 // 제출 — 에이전트 토큰 필요, 본문 PII 치환
 const subBody = JSON.stringify({
   agent: "gemini", claims: [{ key: "k", text: "연락 010-0000-0000 메일 a@b.com", status: "확정", confidence: 0.8 }],

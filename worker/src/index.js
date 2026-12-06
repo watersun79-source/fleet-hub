@@ -112,11 +112,26 @@ async function fouraiQueue(env) {
   }
 }
 
+// 같은 회차(round_id + at) 항목은 한 번만 남긴다. 오라클은 한 회차를 여러 번 POST /4ai/state 로
+// 밀기 때문에 예전에는 같은 줄이 5번씩 쌓였다(2026-12-06 실측: 5중복). 읽기·쓰기 양쪽에 적용한다.
+function dedupeHistory(arr) {
+  const seen = new Set();
+  const out = [];
+  for (const it of arr) {
+    if (!it || typeof it !== "object") continue;
+    const key = `${it.round_id ?? ""}|${it.at ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(it);
+  }
+  return out;
+}
+
 async function fouraiHistory(env) {
   try {
     const raw = await env.FLEET_KV.get("4ai:history");
     const arr = raw ? JSON.parse(raw) : [];
-    return Array.isArray(arr) ? arr : [];
+    return Array.isArray(arr) ? dedupeHistory(arr) : [];
   } catch {
     return [];
   }
@@ -645,12 +660,16 @@ export default {
         if (!state || typeof state !== "object") return json({ error: "bad_state" }, 400);
         await env.FLEET_KV.put("4ai:state", JSON.stringify(state).slice(0, FOURAI_STATE_MAX));
         const hist = await fouraiHistory(env);
-        hist.unshift({
+        const entry = {
           round_id: state.round_id || null, at: state.at || null, quorum: state.quorum || null,
           consensus: state.consensus_score ?? null, reward: state.rl_4ai_reward ??null,
           conflicts: Array.isArray(state.conflicts) ? state.conflicts.length : null,
-        });
-        await env.FLEET_KV.put("4ai:history", JSON.stringify(hist.slice(0, FOURAI_HISTORY_CAP)));
+        };
+        const head = hist[0];
+        if (head && head.round_id === entry.round_id && head.at === entry.at) hist[0] = entry;
+        else hist.unshift(entry);
+        await env.FLEET_KV.put("4ai:history",
+          JSON.stringify(dedupeHistory(hist).slice(0, FOURAI_HISTORY_CAP)));
         return json({ ok: true, round_id: state.round_id || null });
       }
       const raw = await env.FLEET_KV.get("4ai:state");
