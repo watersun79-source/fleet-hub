@@ -7,11 +7,15 @@
  *  - GET  /health                     살아있는지.
  *  - GET  /keepalive                  Render 무료 웹서비스 깨우기(ping) 1회.
  *  - cron (5분마다)                   Render ping + 노드 침묵 감시.
+ *  - POST /mcp    (MCP)               원격 MCP 서버(JSON-RPC 2.0 Streamable HTTP).
+ *                                     initialize / tools/list / tools/call — Claude 웹 커넥터·데스크톱·Claude Code 가
+ *                                     복붙 없이 4-AI 허브 상태를 읽고 턴을 제출한다.
  *
  * 개인정보 없음: 화이트리스트 필드만 저장한다(호스트 별칭·CPU·메모리·디스크·동기화 시각).
  * 무료 한도: 요청 10만/일, CPU 10ms/호출, KV 쓰기 1천/일 → 5분 cron(288회/일) × 노드 2대 = 576쓰기/일.
  */
 
+const HUB_URL = "https://pickle-fleet-hub.watersun79.workers.dev";
 const STALE_SEC = 20 * 60;          // 20분 넘게 소식 없으면 침묵으로 본다
 const MAX_BODY = 4096;              // push 본문 상한
 const ALLOWED_FIELDS = [
@@ -124,6 +128,34 @@ async function nodeIds(env) {
   try { const a = JSON.parse(raw); return Array.isArray(a) ? a : []; } catch { return []; }
 }
 
+async function fouraiSubmit(authHeader, body, env) {
+  const who = agentForToken(authHeader, env);
+  if (!who) return { status: 401, body: { error: "unauthorized" } };
+  if (!body || typeof body !== "object") return { status: 400, body: { error: "bad_body" } };
+  if (JSON.stringify(body).length > FOURAI_MAX) return { status: 413, body: { error: "body_too_large" } };
+  if (who !== "shared" && body.agent && String(body.agent).toLowerCase() !== who) {
+    return { status: 403, body: { error: "agent_token_mismatch" } };
+  }
+  const agent = who === "shared" ? String(body.agent || "").toLowerCase() : who;
+  if (!FOURAI_AGENTS.some(([a]) => a === agent)) return { status: 400, body: { error: "agent_unknown" } };
+  if (!Array.isArray(body.claims) || body.claims.length === 0 || body.claims.length > 20) {
+    return { status: 422, body: { error: "claims_invalid" } };
+  }
+  const recv = nowSec();
+  const subId = String(body.submission_id || `w-${recv}-${agent}-${Math.random().toString(16).slice(2, 8)}`).slice(0, 80);
+  const clean = scrubDeep({ ...body, agent, submission_id: subId });
+  const key = `4ai:q:${String(recv).padStart(10, "0")}-${agent}-${Math.random().toString(16).slice(2, 8)}`;
+  await env.FLEET_KV.put(key, JSON.stringify({ received_ts: recv, body: clean }));
+  const queue = await fouraiQueue(env);
+  queue.push(key);
+  if (queue.length > FOURAI_QUEUE_CAP) {
+    const drop = queue.splice(0, queue.length - FOURAI_QUEUE_CAP);
+    for (const k of drop) await env.FLEET_KV.delete(k);
+  }
+  await env.FLEET_KV.put("4ai:queue", JSON.stringify(queue));
+  return { status: 200, body: { ok: true, submission_id: subId, agent, queued: true } };
+}
+
 async function handlePush(request, env) {
   if (!tokenOk(request.headers.get("authorization"), env.HUB_TOKEN)) {
     return json({ error: "unauthorized" }, 401);
@@ -218,6 +250,344 @@ async function tick(env) {
   return res;
 }
 
+// ── MCP(Model Context Protocol) 원격 서버 — /mcp ─────────────────────────────
+// JSON-RPC 2.0 Streamable HTTP. 세션·SSE 없이 매 요청 완결형(stateless) — Workers 무료 티어에 맞춘다.
+// Claude 웹 커넥터는 헤더 인증을 못 넣으므로 submit_4ai_turn 은 arguments.token 도 받는다.
+const SERVER_NAME = "pickle-fleet-hub";
+const SERVER_VERSION = "1.0.0";
+const MCP_SUPPORTED = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const MCP_DEFAULT = "2025-03-26";
+const MCP_MAX = 32768;              // MCP 요청 본문 상한
+
+const CORS_HEADERS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, OPTIONS, DELETE",
+  "access-control-allow-headers": "content-type, authorization, accept, mcp-protocol-version, mcp-session-id, last-event-id",
+  "access-control-expose-headers": "mcp-session-id, mcp-protocol-version",
+  "access-control-max-age": "86400",
+};
+
+function mcpJson(obj, status = 200) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { ...CORS_HEADERS, "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+  });
+}
+function rpcOk(id, result) { return { jsonrpc: "2.0", id, result }; }
+function rpcErr(id, code, message) {
+  return { jsonrpc: "2.0", id: id === undefined ? null : id, error: { code, message } };
+}
+function mcpNoContent(status = 202) { return new Response(null, { status, headers: CORS_HEADERS }); }
+function clip(s, n = 400) { const t = s === undefined || s === null ? "" : String(s); return t.length > n ? t.slice(0, n) + "…" : t; }
+function toolResult(payload, isError = false) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload, null, 1) }],
+    structuredContent: payload,
+    isError,
+  };
+}
+
+const MCP_TOOLS = [
+  {
+    name: "get_4ai_state",
+    title: "4-AI 파이프라인 현재 상태",
+    description:
+      "4-AI 통합 협업 허브의 현재 라운드 상태를 읽는다. 다음에 답할 AI(pipeline.current), 진행도, " +
+      "pipeline_handoff(앞 턴이 넘긴 [확정]·[미검증]·[다음 할 일]), 합의 점수·강화학습 보상, 최근 회차 이력을 돌려준다. " +
+      "인증 없이 누구나 읽는다. 턴을 제출하기 전에 먼저 이것으로 내 차례인지 확인한다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        history_limit: { type: "integer", minimum: 1, maximum: 10, default: 5, description: "최근 회차 요약을 몇 개까지 볼지" },
+        include_full_state: { type: "boolean", default: false, description: "true 면 원본 state JSON 전체(최대 32KB)를 함께 넣는다" },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: "get_4ai_guide",
+    title: "4-AI 참여 규칙·제출 스키마",
+    description:
+      "4-AI 허브 참여 규칙(순서 1 ChatGPT → 2 Claude → 3 Gemini → 4 피클)과 제출 JSON 스키마, " +
+      "합의·보상 계산 방식을 마크다운으로 돌려준다. 제출 형식을 모를 때 읽는다. 인증 불필요.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: "get_fleet_status",
+    title: "오라클 1·2호기 실시간 상태",
+    description:
+      "오라클 Always Free 1·2호기의 마지막 상태(CPU·메모리·디스크·load·업타임·테스트·동기화 시각)와 " +
+      "마지막 수신 후 경과 초, 침묵(20분) 판정을 돌려준다. 인증 불필요.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        node: { type: "string", enum: ["h1", "h2"], description: "한 호기만 볼 때 지정한다. 생략하면 둘 다" },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: "submit_4ai_turn",
+    title: "4-AI 턴 제출",
+    description:
+      "내 4-AI 턴 산출물(claims)을 허브 큐에 넣는다. 오라클이 10분 이내에 그 턴으로 반영한다. " +
+      "인증: HTTP Authorization: Bearer <내 슬롯 토큰> 또는 arguments.token. " +
+      "헤더를 못 넣는 클라이언트(Claude 웹 커넥터)는 token 인자를 쓴다. " +
+      "개인정보(전화·주민번호·카드·이메일)는 저장 전에 [PII:kind] 로 치환된다. 순서가 아니면 오라클이 거절한다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        agent: { type: "string", enum: ["chatgpt", "claude", "gemini", "pickle"], description: "제출하는 AI 슬롯" },
+        token: { type: "string", description: "내 슬롯 토큰. Authorization 헤더를 쓸 수 없을 때만 넣는다. 응답에 되돌려주지 않는다." },
+        claims: {
+          type: "array", minimum: 1, maximum: 20,
+          description: "주장 목록(1~20개). status 는 확정·미검증·가설 중 하나, 발췌가 직접 뒷받침할 때만 확정.",
+          items: {
+            type: "object",
+            properties: {
+              key: { type: "string", description: "짧고 안정적인 이름 (예: memory.hot_limit)" },
+              text: { type: "string", description: "주장 한 문장" },
+              status: { type: "string", enum: ["확정", "미검증", "가설"] },
+              confidence: { type: "number", minimum: 0, maximum: 1 },
+              stance: { type: "string", enum: ["support", "refute"] },
+              refutes: { type: "array", items: { type: "string" } },
+              evidence: { type: "array", items: { type: "object" } },
+            },
+            required: ["key", "text"],
+            additionalProperties: true,
+          },
+        },
+        canonical_sha: { type: "string", description: "읽은 기준본 지문(state.canonical_sha)" },
+        submission_id: { type: "string", description: "같은 id 는 한 번만 센다. 생략하면 서버가 만든다." },
+        created_at: { type: "string" },
+        next_actions: { type: "array", items: { type: "string" } },
+        notes: { type: "string" },
+      },
+      required: ["claims"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+];
+
+async function toolGet4aiState(args, env) {
+  const limit = Math.max(1, Math.min(10, Number(args.history_limit ?? 5) || 5));
+  const queue = await fouraiQueue(env);
+  const hist = (await fouraiHistory(env)).slice(0, limit);
+  const raw = await env.FLEET_KV.get("4ai:state");
+  const base = { hub: HUB_URL, fetched_at: new Date().toISOString(), queued: queue.length };
+  if (!raw) {
+    return toolResult({ ...base, ok: false, error: "no_state_yet", hint: "오라클이 첫 라운드를 게시하면 채워진다. 지금은 /4ai/guide 로 규칙만 읽을 수 있다." });
+  }
+  let state;
+  try { state = JSON.parse(raw); } catch { return toolResult({ ...base, ok: false, error: "bad_state" }, true); }
+  const pl = state.pipeline && typeof state.pipeline === "object" ? state.pipeline : {};
+  const list = (arr) => (Array.isArray(arr) ? arr.slice(0, 8).map((c) => ({
+    key: c && c.key, text: clip(c && c.text, 400), status: c && c.status,
+    consensus: c && c.consensus, agents: c && Array.isArray(c.agents) ? c.agents : undefined,
+  })) : []);
+  const payload = {
+    ...base,
+    ok: true,
+    round_id: state.round_id ?? null,
+    question: state.question ?? null,
+    at: state.at ?? null,
+    quorum: state.quorum ?? null,
+    consensus_score: state.consensus_score ?? null,
+    rl_4ai_reward: state.rl_4ai_reward ?? null,
+    reward_max: state.reward_max ?? null,
+    pipeline: {
+      order: pl.order ?? null, status: pl.status ?? null, progress: pl.progress ?? null,
+      current: pl.current ?? null, current_role: pl.current_role ?? null,
+      question: pl.question ?? undefined,
+      turns: Array.isArray(pl.turns)
+        ? pl.turns.map((t) => ({ seq: t.seq, agent: t.agent, status: t.status, mode: t.mode, completed_at: t.completed_at }))
+        : undefined,
+    },
+    pipeline_handoff: state.pipeline_handoff ?? null,
+    next_actions: Array.isArray(state.next_actions) ? state.next_actions.slice(0, 8).map((x) => clip(x, 300)) : [],
+    confirmed: list(state.confirmed),
+    unverified: list(state.unverified),
+    conflicts: Array.isArray(state.conflicts)
+      ? { count: state.conflicts.length, items: state.conflicts.slice(0, 5).map((c) => ({ key: c && c.key, text: clip(c && c.text, 300) })) }
+      : null,
+    agent_reliability: state.agent_reliability ?? null,
+    promoted: state.promoted ?? null,
+    history: hist,
+  };
+  if (args.include_full_state === true) payload.state = state;
+  return toolResult(payload);
+}
+
+async function toolGet4aiGuide(env) {
+  const md = await env.FLEET_KV.get("4ai:guide");
+  const payload = {
+    hub: HUB_URL,
+    fetched_at: new Date().toISOString(),
+    ok: true,
+    order: ["chatgpt", "claude", "gemini", "pickle"],
+    submit_schema: {
+      agent: "chatgpt|claude|gemini|pickle",
+      canonical_sha: "state.canonical_sha",
+      claims: [{ key: "주제.항목", text: "한 문장", status: "확정|미검증|가설", confidence: "0.0~1.0", stance: "support|refute", evidence: [{ kind: "doc", ref: "파일:줄", excerpt: "…" }] }],
+      next_actions: ["다음 회차에 확인할 것"],
+    },
+    guide_markdown: md || "# 4-AI hub\n\n참여 안내가 아직 게시되지 않았다. get_4ai_state 로 상태를 읽어라.\n",
+  };
+  return toolResult(payload);
+}
+
+async function toolGetFleetStatus(args, env) {
+  const st = await buildStatus(env);
+  const pick = typeof args.node === "string" ? String(args.node).toLowerCase() : "";
+  const nodes = pick && st.nodes[pick] ? { [pick]: st.nodes[pick] } : st.nodes;
+  const payload = {
+    hub: HUB_URL,
+    fetched_at: new Date().toISOString(),
+    ok: true,
+    now: st.now,
+    stale_after_s: st.stale_after_s,
+    nodes,
+    summary: Object.entries(nodes).map(([id, n]) => ({
+      id, ok: n.ok === true, age_s: n.age_s, cpu_pct: n.cpu_pct ?? null,
+      load1: n.load1 ?? null, mem_used_mb: n.mem_used_mb ?? null, mem_total_mb: n.mem_total_mb ?? null,
+      tests_ok: n.tests_ok ?? null, workers_ok: n.workers_ok ?? null, head: n.head ?? null,
+      turn_4ai: n["4ai_turn"] ?? null, progress_4ai: n["4ai_progress"] ?? null, reward_4ai: n["4ai_reward"] ?? null,
+    })),
+    render: st.render,
+  };
+  if (pick && !st.nodes[pick]) payload.note = `노드 '${pick}' 의 상태가 아직 없다`;
+  return toolResult(payload);
+}
+
+async function toolSubmit4aiTurn(args, request, env) {
+  const headerTok = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+  const argTok = typeof args.token === "string" ? args.token.trim() : "";
+  const token = headerTok || argTok;
+  if (!token) {
+    return toolResult({
+      ok: false, error: "unauthorized", hub: HUB_URL,
+      hint: "Authorization: Bearer <슬롯 토큰> 헤더나 arguments.token 이 필요하다. 토큰은 사람이 각 AI 에게 따로 준다.",
+    }, true);
+  }
+  const body = {};
+  for (const k of ["agent", "claims", "canonical_sha", "submission_id", "created_at", "next_actions", "notes", "round_id", "meta"]) {
+    if (args[k] !== undefined) body[k] = args[k];
+  }
+  const out = await fouraiSubmit(`Bearer ${token}`, body, env);
+  if (out.status !== 200) {
+    return toolResult({ ok: false, hub: HUB_URL, status: out.status, ...out.body }, true);
+  }
+  // 차례 안내: 오라클은 자기 차례가 아니면 큐에서 거절한다. 미리 알려 준다.
+  let turn = null;
+  try {
+    const raw = await env.FLEET_KV.get("4ai:state");
+    const st = raw ? JSON.parse(raw) : null;
+    const pl = st && st.pipeline ? st.pipeline : null;
+    if (pl) turn = { current: pl.current ?? null, status: pl.status ?? null, progress: pl.progress ?? null };
+  } catch { /* 안내는 실패해도 제출 결과는 그대로 */ }
+  return toolResult({
+    ok: true, hub: HUB_URL, ...out.body,
+    queued_note: "오라클이 10분 이내에 이 제출을 그 턴 산출물로 반영한다.",
+    turn,
+    turn_note: turn && turn.current && body.agent && turn.current !== body.agent
+      ? `지금 차례는 '${turn.current}' 다. 내 차례가 아니면 오라클이 거절할 수 있다.`
+      : undefined,
+  });
+}
+
+async function mcpCallTool(name, args, request, env) {
+  switch (name) {
+    case "get_4ai_state": return await toolGet4aiState(args, env);
+    case "get_4ai_guide": return await toolGet4aiGuide(env);
+    case "get_fleet_status": return await toolGetFleetStatus(args, env);
+    case "submit_4ai_turn": return await toolSubmit4aiTurn(args, request, env);
+    default: throw new Error(`unknown tool: ${name}`);
+  }
+}
+
+async function mcpOne(msg, request, env) {
+  if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+    return rpcErr(msg && msg.id !== undefined ? msg.id : null, -32600, "invalid request");
+  }
+  const id = msg.id;
+  if (id === undefined || id === null) return null;   // 알림은 응답 본문 없음(202)
+  const params = msg.params && typeof msg.params === "object" ? msg.params : {};
+
+  switch (msg.method) {
+    case "initialize": {
+      const asked = String(params.protocolVersion || "");
+      const version = MCP_SUPPORTED.includes(asked) ? asked : MCP_DEFAULT;
+      return rpcOk(id, {
+        protocolVersion: version,
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: SERVER_NAME, version: SERVER_VERSION, title: "Pickle Fleet Hub — 4-AI" },
+        instructions:
+          "4-AI 협업 허브(오라클 1·2호기 + Cloudflare Worker)의 원격 MCP 서버다. " +
+          "먼저 get_4ai_state 로 지금 차례(pipeline.current)와 pipeline_handoff 를 읽고, " +
+          "규칙은 get_4ai_guide, 호기 상태는 get_fleet_status 로 본다. " +
+          "내 턴이면 submit_4ai_turn 으로 claims 를 낸다(슬롯 토큰 필요 — arguments.token 또는 Authorization 헤더). " +
+          "개인정보(전화·주민번호·카드·이메일·이름·주소)는 쓰지 않는다. 결제·발송·광고 동의는 하지 않는다.",
+      });
+    }
+    case "ping": return rpcOk(id, {});
+    case "tools/list": return rpcOk(id, { tools: MCP_TOOLS });
+    case "tools/call": {
+      const name = params.name;
+      if (!MCP_TOOLS.some((t) => t.name === name)) return rpcErr(id, -32602, `unknown tool: ${name}`);
+      const args = params.arguments && typeof params.arguments === "object" ? params.arguments : {};
+      try {
+        return rpcOk(id, await mcpCallTool(name, args, request, env));
+      } catch (e) {
+        return rpcOk(id, { content: [{ type: "text", text: `tool error: ${String(e).slice(0, 300)}` }], isError: true });
+      }
+    }
+    case "resources/list": return rpcOk(id, { resources: [] });
+    case "resources/templates/list": return rpcOk(id, { resourceTemplates: [] });
+    case "prompts/list": return rpcOk(id, { prompts: [] });
+    default: return rpcErr(id, -32601, `method not found: ${msg.method}`);
+  }
+}
+
+async function handleMcp(request, env) {
+  if (request.method === "OPTIONS") return mcpNoContent(204);
+  if (request.method === "GET" || request.method === "HEAD") {
+    // 스트림(SSE)이 아닌 안내 JSON — 클라이언트가 GET 으로 두드려도 405 로 막지 않는다.
+    return mcpJson({
+      ok: true,
+      server: { name: SERVER_NAME, version: SERVER_VERSION, title: "Pickle Fleet Hub — 4-AI" },
+      transport: "streamable-http (stateless)",
+      endpoint: "POST /mcp — JSON-RPC 2.0",
+      protocolVersions: MCP_SUPPORTED,
+      methods: ["initialize", "notifications/initialized", "ping", "tools/list", "tools/call"],
+      tools: MCP_TOOLS.map((t) => ({ name: t.name, title: t.title, description: clip(t.description, 200) })),
+      auth: { read: "none", submit_4ai_turn: "Authorization: Bearer <슬롯 토큰> 또는 arguments.token" },
+      hint: "MCP 클라이언트(Claude 웹 커넥터 · 데스크톱 · Claude Code)에 이 URL 을 Streamable HTTP MCP 서버로 등록한다.",
+    });
+  }
+  if (request.method === "DELETE") return mcpNoContent(204);
+  if (request.method !== "POST") return mcpJson({ error: "method_not_allowed" }, 405);
+
+  const raw = await request.text();
+  if (raw.length > MCP_MAX) return mcpJson(rpcErr(null, -32600, "request too large"));
+  let msg;
+  try { msg = JSON.parse(raw); } catch { return mcpJson(rpcErr(null, -32700, "parse error")); }
+  if (Array.isArray(msg)) {
+    if (msg.length === 0) return mcpJson(rpcErr(null, -32600, "empty batch"));
+    const out = [];
+    for (const m of msg) {
+      const r = await mcpOne(m, request, env);
+      if (r) out.push(r);
+    }
+    return out.length ? mcpJson(out) : mcpNoContent(202);
+  }
+  const res = await mcpOne(msg, request, env);
+  return res ? mcpJson(res) : mcpNoContent(202);
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -231,6 +601,9 @@ export default {
       return handlePush(request, env);
     }
     if (path === "/keepalive") return json({ ts: nowSec(), render: await pingRender(env) });
+
+    // ── MCP 원격 서버 ──────────────────────────────────────────────────
+    if (path === "/mcp") return handleMcp(request, env);
 
     // ── 4-AI 통합 협업 허브 ─────────────────────────────────────────────
     if (path === "/4ai/health") {
@@ -292,34 +665,13 @@ export default {
 
     if (path === "/4ai/submit") {
       if (request.method !== "POST") return json({ error: "use POST" }, 405);
-      const who = agentForToken(request.headers.get("authorization"), env);
-      if (!who) return json({ error: "unauthorized" }, 401);
+      if (!agentForToken(request.headers.get("authorization"), env)) return json({ error: "unauthorized" }, 401);
       const raw = await request.text();
       if (raw.length > FOURAI_MAX) return json({ error: "body_too_large" }, 413);
       let body;
       try { body = JSON.parse(raw); } catch { return json({ error: "bad_json" }, 400); }
-      if (!body || typeof body !== "object") return json({ error: "bad_body" }, 400);
-      if (who !== "shared" && body.agent && String(body.agent).toLowerCase() !== who) {
-        return json({ error: "agent_token_mismatch" }, 403);
-      }
-      const agent = who === "shared" ? String(body.agent || "").toLowerCase() : who;
-      if (!FOURAI_AGENTS.some(([a]) => a === agent)) return json({ error: "agent_unknown" }, 400);
-      if (!Array.isArray(body.claims) || body.claims.length === 0 || body.claims.length > 20) {
-        return json({ error: "claims_invalid" }, 422);
-      }
-      const recv = nowSec();
-      const subId = String(body.submission_id || `w-${recv}-${agent}-${Math.random().toString(16).slice(2, 8)}`).slice(0, 80);
-      const clean = scrubDeep({ ...body, agent, submission_id: subId });
-      const key = `4ai:q:${String(recv).padStart(10, "0")}-${agent}-${Math.random().toString(16).slice(2, 8)}`;
-      await env.FLEET_KV.put(key, JSON.stringify({ received_ts: recv, body: clean }));
-      const queue = await fouraiQueue(env);
-      queue.push(key);
-      if (queue.length > FOURAI_QUEUE_CAP) {
-        const drop = queue.splice(0, queue.length - FOURAI_QUEUE_CAP);
-        for (const k of drop) await env.FLEET_KV.delete(k);
-      }
-      await env.FLEET_KV.put("4ai:queue", JSON.stringify(queue));
-      return json({ ok: true, submission_id: subId, agent, queued: true });
+      const out = await fouraiSubmit(request.headers.get("authorization"), body, env);
+      return json(out.body, out.status);
     }
 
     if (path === "/4ai/inbox") {

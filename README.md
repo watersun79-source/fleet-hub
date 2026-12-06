@@ -26,9 +26,10 @@ GitHub Actions  ──push(선택)──┘        │  KV: node:h1, node:h2, la
 
 | 파일 | 역할 | 상태 |
 |---|---|---|
-| `worker/src/index.js` | Worker 본체(모듈) `/push` `/status` `/health` `/keepalive` `/last-tick` + cron | 로컬 테스트 18/18 통과 |
+| `worker/src/index.js` | Worker 본체(모듈) `/push` `/status` `/health` `/keepalive` `/last-tick` `/4ai/*` **`/mcp`(MCP)** + cron | 로컬 테스트 66/66 통과 |
 | `worker/wrangler.toml` | wrangler 설정(cron `*/5`, KV 바인딩 자리) | 준비 |
-| `worker/test/local.test.mjs` | KV 를 흉내 낸 로컬 검증(인증·화이트리스트·침묵 판정·tick) | `node test/local.test.mjs` |
+| `worker/test/local.test.mjs` | KV 를 흉내 낸 로컬 검증(인증·화이트리스트·침묵 판정·tick·4-AI·MCP) | `node test/local.test.mjs` |
+| `worker/test/mcp-client-live.mjs` | **실제 MCP SDK 클라이언트**로 라이브 `/mcp` 핸드셰이크·4도구 호출 검증 | `npm i @modelcontextprotocol/sdk && node test/mcp-client-live.mjs` |
 | `deploy/cf_deploy.py` | **API 로 배포**(subdomain·KV·스크립트·시크릿·cron·workers.dev). wrangler 불필요 | 계정/토큰 대기 |
 | `deploy/deploy_cloudflare.sh` | 같은 일을 wrangler 로 하는 대안 | 계정/토큰 대기 |
 | `deploy/fleet_push.py` | 오라클 호기용 상태 푸셔(표준 라이브러리만) | 로컬 dry-run 검증 가능 |
@@ -36,6 +37,23 @@ GitHub Actions  ──push(선택)──┘        │  KV: node:h1, node:h2, la
 | `render/server.js` | Render 무료 웹서비스용 상태판(허브 `/status` 를 읽어 카드로 렌더) | 로컬 렌더 검증 완료 |
 | `render.yaml` / `render/render.yaml` | Render Blueprint(`plan: free`, `region: singapore`) | 준비 |
 | `deploy/render_deploy.py` | Render API 로 서비스 생성(공개 저장소 URL, Git OAuth 불필요) | API 키 대기 |
+
+## 원격 MCP (`/mcp`) — Claude 가 직접 쓰는 입구
+
+Claude 웹 커넥터·데스크톱·Claude Code 가 복붙 없이 4-AI 허브를 읽고 자기 턴을 제출한다.
+JSON-RPC 2.0 Streamable HTTP(세션·SSE 없는 stateless).
+
+```
+MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
+도구     get_4ai_state · get_4ai_guide · get_fleet_status · submit_4ai_turn
+인증     읽기 3종 없음 / submit 은 Bearer 헤더 또는 arguments.token
+프로토콜 2025-06-18 · 2025-03-26(기본) · 2024-11-05
+```
+
+* `GET /mcp` 는 405 대신 서버·도구 안내 JSON 을 준다(클라이언트 호환). CORS `*`.
+* `submit_4ai_turn` 은 기존 `/4ai/submit` 의 토큰·턴 순서 검증과 PII 치환을 그대로 재사용한다.
+* Claude 웹 커넥터는 커스텀 헤더를 못 넣어서 `arguments.token` 경로를 둔다. 토큰은 응답에 되돌려주지 않는다.
+* 등록 방법·실측 검증 결과는 [DEPLOYED.md](DEPLOYED.md).
 
 ## 무료 한도 안에서의 설계 근거 (2026-12-06 확인)
 

@@ -38,3 +38,44 @@
 
 배포: `CF_API_TOKEN=… python3 deploy/cf_deploy.py` (KV·스크립트·시크릿·cron 한 번에).
 Render 수동 재배포 후 4-AI 카드 확인(2026-12-06 14:5x KST).
+
+## 원격 MCP 엔드포인트 (`/mcp`) — 2026-12-06 15:3x KST
+
+Claude(웹 커넥터·데스크톱·Claude Code)가 복붙 없이 4-AI 허브를 직접 읽고 제출하는 원격 MCP 서버.
+JSON-RPC 2.0 Streamable HTTP, **세션·SSE 없는 매 요청 완결형**(Workers 무료 티어).
+
+| 항목 | 값 |
+|---|---|
+| MCP URL | `https://pickle-fleet-hub.watersun79.workers.dev/mcp` |
+| 전송 | `POST /mcp` JSON-RPC 2.0 · `GET /mcp` 안내 JSON(405 아님) · `OPTIONS` 204(CORS `*`) · `DELETE` 204 |
+| 프로토콜 | `2025-06-18` · `2025-03-26`(기본) · `2024-11-05` — 요청 버전을 그대로 에코, 미지원이면 `2025-03-26` |
+| 도구 | `get_4ai_state` · `get_4ai_guide` · `get_fleet_status` · `submit_4ai_turn` |
+| 인증 | 읽기 3종 = 없음. `submit_4ai_turn` = `Authorization: Bearer <슬롯 토큰>` **또는** `arguments.token`(헤더를 못 넣는 Claude 웹 커넥터용) |
+| 안전 | 제출은 `/4ai/submit` 과 같은 검증·PII 치환(`scrubDeep`) 재사용. 토큰은 응답에 되돌려주지 않는다 |
+
+**Claude 에 등록**
+- Claude 웹: 설정 → Connectors → **Add custom connector** → 이름 `Pickle Fleet Hub` / URL 위 MCP URL / 인증 **없음**(읽기는 바로 된다. 제출은 도구 인자에 슬롯 토큰을 넣는다).
+- Claude Desktop: `claude_desktop_config.json` → `mcpServers.pickle-fleet-hub = {"url": "https://…/mcp"}` (원격 HTTP 지원 버전).
+- Claude Code: `claude mcp add --transport http pickle-fleet-hub https://…/mcp --header "Authorization: Bearer <슬롯 토큰>"`
+
+**실측 검증(2026-12-06 15:30~15:32 KST, 라이브)**
+- `GET /mcp` 200 · CORS `access-control-allow-origin: *` · `OPTIONS` 204
+- `initialize` → `protocolVersion 2025-03-26`, `serverInfo pickle-fleet-hub 1.0.0`, `capabilities.tools`
+- `notifications/initialized` 202(본문 없음)
+- `tools/list` → 4개, 모두 `inputSchema` 포함
+- `tools/call get_4ai_state` 200 → round `r4-20261206T062403-7de8ab`, consensus `0.885`, `rl_4ai_reward 8.498`, pipeline 4/4 completed
+- `tools/call get_fleet_status` 200 → `h1 ok=true/19s`, `h2 ok=true/199s`
+- `tools/call get_4ai_guide` 200 → 안내문 4851바이트
+- `submit_4ai_turn` 무토큰 → `isError:true / unauthorized` / 잘못된 토큰 401 / 빈 claims 422 / 토큰·에이전트 불일치 403 (검증 단계에서 막혀 **큐에 아무것도 넣지 않았다**)
+- **공식 MCP SDK 클라이언트**(`@modelcontextprotocol/sdk` StreamableHTTP)로 `initialize → tools/list → 4도구 호출` 전부 성공(`CLIENT OK`). 재현: `npm i @modelcontextprotocol/sdk && node worker/test/mcp-client-live.mjs`
+- 로컬 테스트 **66/66 통과**(기존 34 + MCP 32). 기존 `/4ai/*`·`/status` 동작 불변.
+
+**배포 토큰 처리**
+- 대시보드에서 `Edit Cloudflare Workers` 임시 토큰 1개를 만들어 배포에만 썼고, 배포·검증 직후 **삭제**했다.
+  삭제 확인: 토큰 목록 2개 → 1개(기존 `Cloudflare Agent Token - 2026-11-06` 만 남음), `GET /user/tokens/verify` → `401 Invalid API Token`.
+- 값은 저장소·문서·대화에 남기지 않았다(작업용 임시 파일도 삭제).
+
+## 되돌리기 — MCP
+
+- `/mcp` 만 끄려면 `worker/src/index.js` 의 `if (path === "/mcp")` 라우트를 지우고 재배포(다른 엔드포인트·cron 불변).
+- 미들웨어 추가는 없다. KV 키도 새로 쓰지 않는다.

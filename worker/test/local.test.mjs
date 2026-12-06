@@ -189,6 +189,115 @@ check("4ai guide 게시", r.status === 200);
 r = await worker.fetch(new Request(base + "/4ai/guide"), fenv);
 check("4ai guide 공개 읽기", (await r.text()).includes("hello"));
 
+// 13) MCP 원격 서버(/mcp) — JSON-RPC 2.0 Streamable HTTP
+const MCPH = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+const mcpPost = (body, headers = MCPH) =>
+  worker.fetch(new Request(base + "/mcp", { method: "POST", headers, body: typeof body === "string" ? body : JSON.stringify(body) }), fenv);
+const rpc = (id, method, params) => ({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) });
+
+r = await worker.fetch(new Request(base + "/mcp", { method: "OPTIONS" }), fenv);
+check("mcp OPTIONS 204 + CORS", r.status === 204 && r.headers.get("access-control-allow-origin") === "*", `got ${r.status}`);
+
+r = await worker.fetch(new Request(base + "/mcp"), fenv);
+j = await r.json();
+check("mcp GET 안내(200, 405 아님)", r.status === 200 && String(j.transport).includes("streamable") && j.tools.length === 4, JSON.stringify(j).slice(0, 300));
+check("mcp GET 4도구 이름", j.tools.map((t) => t.name).join(",") === "get_4ai_state,get_4ai_guide,get_fleet_status,submit_4ai_turn");
+
+r = await mcpPost(rpc(1, "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "0" } }));
+j = await r.json();
+check("mcp initialize 2025-03-26 에코", j.result && j.result.protocolVersion === "2025-03-26", JSON.stringify(j).slice(0, 300));
+check("mcp initialize serverInfo/capabilities", j.result.serverInfo.name === "pickle-fleet-hub" && !!j.result.capabilities.tools && typeof j.result.instructions === "string");
+check("mcp initialize CORS", r.headers.get("access-control-allow-origin") === "*" && r.headers.get("content-type").includes("application/json"));
+
+r = await mcpPost(rpc(2, "initialize", { protocolVersion: "2024-11-05", capabilities: {} }));
+j = await r.json();
+check("mcp initialize 2024-11-05 에코", j.result.protocolVersion === "2024-11-05", JSON.stringify(j).slice(0, 200));
+r = await mcpPost(rpc(3, "initialize", { protocolVersion: "1999-01-01", capabilities: {} }));
+j = await r.json();
+check("mcp initialize 미지원 버전 → 기본값", j.result.protocolVersion === "2025-03-26", JSON.stringify(j).slice(0, 200));
+
+r = await mcpPost({ jsonrpc: "2.0", method: "notifications/initialized" });
+check("mcp notifications/initialized 202 본문없음", r.status === 202 && (await r.text()) === "", `got ${r.status}`);
+
+r = await mcpPost(rpc(4, "tools/list"));
+j = await r.json();
+check("mcp tools/list 4개", j.result.tools.length === 4);
+check("mcp tools/list 스키마", j.result.tools.every((t) => t.name && t.description && t.inputSchema && t.inputSchema.type === "object"));
+check("mcp submit 도구는 token 인자", JSON.stringify(j.result.tools.find((t) => t.name === "submit_4ai_turn").inputSchema).includes("token"));
+
+r = await mcpPost(rpc(5, "tools/call", { name: "get_4ai_state", arguments: {} }));
+j = await r.json();
+const stRes = j.result;
+check("mcp get_4ai_state", !!stRes && !stRes.isError && stRes.structuredContent.ok === true && stRes.structuredContent.round_id === "r4-1", JSON.stringify(j).slice(0, 300));
+check("mcp get_4ai_state 내용 파싱", JSON.parse(stRes.content[0].text).round_id === "r4-1" && stRes.content[0].type === "text");
+check("mcp get_4ai_state 합의·보상 요약", stRes.structuredContent.consensus_score === 0.5 && stRes.structuredContent.rl_4ai_reward === 4.5 && Array.isArray(stRes.structuredContent.history));
+
+r = await mcpPost(rpc(6, "tools/call", { name: "get_4ai_state", arguments: { include_full_state: true } }));
+j = await r.json();
+check("mcp get_4ai_state full", j.result.structuredContent.state && j.result.structuredContent.state.round_id === "r4-1");
+
+r = await mcpPost(rpc(7, "tools/call", { name: "get_4ai_guide", arguments: {} }));
+j = await r.json();
+check("mcp get_4ai_guide", j.result.structuredContent.guide_markdown.includes("hello") && j.result.structuredContent.submit_schema.claims.length === 1);
+
+// 호기 상태는 별도 KV(fenv)라 push 로 넣어 둔다
+for (const n of [{ id: "h1", cpu_pct: 88, mem_used_mb: 500, mem_total_mb: 960, tests_ok: true, load1: 1.2, "4ai_turn": "claude" }, { id: "h2", cpu_pct: 42 }]) {
+  await worker.fetch(new Request(base + "/push", { method: "POST", headers: { authorization: "Bearer test-token-123" }, body: JSON.stringify(n) }), fenv);
+}
+r = await mcpPost(rpc(8, "tools/call", { name: "get_fleet_status", arguments: {} }));
+j = await r.json();
+check("mcp get_fleet_status 두 노드", !!j.result.structuredContent.nodes.h1 && !!j.result.structuredContent.nodes.h2);
+check("mcp get_fleet_status 요약", j.result.structuredContent.summary.length === 2 && j.result.structuredContent.summary[0].cpu_pct === 88);
+r = await mcpPost(rpc(9, "tools/call", { name: "get_fleet_status", arguments: { node: "h2" } }));
+j = await r.json();
+check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredContent.nodes).join(",") === "h2");
+
+// submit_4ai_turn — 토큰 없음 → isError
+r = await mcpPost(rpc(10, "tools/call", { name: "submit_4ai_turn", arguments: { agent: "claude", claims: [{ key: "k", text: "v" }] } }));
+j = await r.json();
+check("mcp submit 무토큰 isError", j.result.isError === true && j.result.structuredContent.error === "unauthorized", JSON.stringify(j).slice(0, 300));
+
+// arguments.token 로 제출 → 큐 적재 + PII 치환 + 토큰 비노출
+r = await mcpPost(rpc(11, "tools/call", { name: "submit_4ai_turn", arguments: {
+  agent: "claude", token: "agent-claude-1", canonical_sha: "abc",
+  claims: [{ key: "mcp.test", text: "연락 010-1234-5678 메일 x@y.com", status: "확정", confidence: 0.9 }],
+} }));
+j = await r.json();
+check("mcp submit token 인자 정상", j.result.isError !== true && j.result.structuredContent.ok === true && j.result.structuredContent.agent === "claude", JSON.stringify(j).slice(0, 400));
+check("mcp submit 응답에 토큰 없음", !JSON.stringify(j).includes("agent-claude-1"));
+
+// Authorization 헤더 경로도 동작
+r = await mcpPost(rpc(12, "tools/call", { name: "submit_4ai_turn", arguments: { claims: [{ key: "mcp.hdr", text: "h" }] } }), { ...MCPH, authorization: "Bearer agent-gemini-1" });
+j = await r.json();
+check("mcp submit 헤더 인증", j.result.structuredContent.ok === true && j.result.structuredContent.agent === "gemini", JSON.stringify(j).slice(0, 400));
+
+// 본문 agent 와 토큰 불일치 → isError
+r = await mcpPost(rpc(13, "tools/call", { name: "submit_4ai_turn", arguments: { agent: "gemini", token: "agent-pickle-1", claims: [{ key: "k", text: "v" }] } }));
+j = await r.json();
+check("mcp submit 토큰/에이전트 불일치 isError", j.result.isError === true && j.result.structuredContent.error === "agent_token_mismatch", JSON.stringify(j).slice(0, 300));
+
+// 큐에 2건 적재 · PII 치환 확인
+r = await worker.fetch(new Request(base + "/4ai/inbox?ack=1&limit=10", { headers: { authorization: "Bearer oracle-token-456" } }), fenv);
+j = await r.json();
+check("mcp 제출이 오라클 인박스에 도착", j.items.length === 2 && j.items.some((i) => i.body.submission_id), JSON.stringify(j).slice(0, 300));
+check("mcp 제출 PII 치환", !JSON.stringify(j.items).includes("010-1234-5678") && !JSON.stringify(j.items).includes("x@y.com"));
+
+// 오류 처리
+r = await mcpPost(rpc(14, "tools/call", { name: "nope", arguments: {} }));
+j = await r.json();
+check("mcp 없는 도구 -32602", j.error && j.error.code === -32602);
+r = await mcpPost(rpc(15, "no/such/method"));
+j = await r.json();
+check("mcp 없는 메서드 -32601", j.error && j.error.code === -32601);
+r = await mcpPost("{not json");
+j = await r.json();
+check("mcp 잘못된 JSON -32700", j.error && j.error.code === -32700);
+r = await mcpPost([rpc(16, "ping"), rpc(17, "tools/list")]);
+j = await r.json();
+check("mcp 배치 2건", Array.isArray(j) && j.length === 2 && j[0].result && j[1].result.tools.length === 4);
+r = await worker.fetch(new Request(base + "/mcp/", { method: "POST", headers: MCPH, body: JSON.stringify(rpc(18, "ping")) }), fenv);
+check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result !== undefined);
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);
