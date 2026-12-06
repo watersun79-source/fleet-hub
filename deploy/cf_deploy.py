@@ -4,6 +4,7 @@ npx wrangler 없이 표준 라이브러리만 쓴다(작업공간 RAM 이 작아
 
   CF_API_TOKEN=... python3 deploy/cf_deploy.py            # 전체 배포
   CF_API_TOKEN=... python3 deploy/cf_deploy.py --status    # 현재 상태만
+  CF_API_TOKEN=... python3 deploy/cf_deploy.py --code-only # 코드 · 바인딩 · cron 만(시크릿은 그대로)
 
 토큰 필요 권한: Account > Workers Scripts:Edit, Workers KV Storage:Edit, Account Settings:Read
 (대시보드 템플릿 "Edit Cloudflare Workers" 로 충분)
@@ -68,6 +69,11 @@ def main() -> int:
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--account", default=os.environ.get("CF_ACCOUNT_ID", ""))
     ap.add_argument("--render-url", default=os.environ.get("RENDER_URL", ""))
+    ap.add_argument("--llm-daily-cap", default=os.environ.get("LLM_DAILY_CAP", "30"))
+    ap.add_argument("--code-only", action="store_true",
+                    help="스크립트 · 바인딩 · cron 만 올린다. 기존 시크릿(HUB_TOKEN · FOURAI_*)은 건드리지 않는다")
+    ap.add_argument("--new-hub-token", action="store_true",
+                    help="처음 배포일 때만: .hub-token 이 없으면 새 HUB_TOKEN 을 만든다")
     args = ap.parse_args()
 
     token = os.environ.get("CF_API_TOKEN", "")
@@ -130,7 +136,12 @@ def main() -> int:
         "bindings": [
             {"type": "kv_namespace", "name": "FLEET_KV", "namespace_id": kv_id},
             {"type": "plain_text", "name": "RENDER_URL", "text": args.render_url},
+            {"type": "plain_text", "name": "LLM_DAILY_CAP", "text": str(args.llm_daily_cap)},
+            # Workers AI — /4ai/v1/chat/completions 가 쓴다(하루 상한으로 무료 사용량 안).
+            {"type": "ai", "name": "AI"},
         ],
+        # 이미 저장된 시크릿은 새 버전에도 그대로 둔다 — 다시 넣지 않아도 끊기지 않는다.
+        "keep_bindings": ["secret_text", "secret_key"],
     }
     body, ctype = multipart(
         {"metadata": (json.dumps(metadata), "application/json")},
@@ -142,13 +153,21 @@ def main() -> int:
         return 1
     print("업로드 OK")
 
-    # 4) 시크릿 HUB_TOKEN
-    if not TOKEN_FILE.exists():
+    if args.code_only:
+        print("시크릿: 그대로 둠(--code-only)")
+        return _finish(acct, token, sub, kv_id)
+
+    # 4) 시크릿 HUB_TOKEN — 토큰 파일이 없으면 새로 만들지 않는다.
+    #    (새 토큰을 올리면 오라클 호기의 /push 가 401 로 끊긴다. 처음 배포일 때만 --new-hub-token.)
+    if not TOKEN_FILE.exists() and args.new_hub_token:
         TOKEN_FILE.write_text(secrets.token_hex(32))
         os.chmod(TOKEN_FILE, 0o600)
-    st, res = call("PUT", f"/accounts/{acct}/workers/scripts/{NAME}/secrets", token,
-                   {"name": "HUB_TOKEN", "text": TOKEN_FILE.read_text().strip(), "type": "secret_text"})
-    print("시크릿:", st, res.get("success"))
+    if TOKEN_FILE.exists():
+        st, res = call("PUT", f"/accounts/{acct}/workers/scripts/{NAME}/secrets", token,
+                       {"name": "HUB_TOKEN", "text": TOKEN_FILE.read_text().strip(), "type": "secret_text"})
+        print("시크릿:", st, res.get("success"))
+    else:
+        print("시크릿 HUB_TOKEN: 토큰 파일이 없어 그대로 둠")
 
     # 4b) 4-AI 허브 시크릿 — recovery/4ai-tokens.md(600) 의 값
     tok_path = Path("/workspace/recovery/4ai-tokens.md")
@@ -168,6 +187,10 @@ def main() -> int:
                        {"name": var, "text": fourai[key], "type": "secret_text"})
         print(f"시크릿 {var}:", st, bool(res.get("success")))
 
+    return _finish(acct, token, sub, kv_id)
+
+
+def _finish(acct: str, token: str, sub, kv_id: str) -> int:
     # 5) cron
     st, res = call("PUT", f"/accounts/{acct}/workers/scripts/{NAME}/schedules", token,
                    [{"cron": "*/5 * * * *"}])

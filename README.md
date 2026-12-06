@@ -27,7 +27,7 @@ GitHub Actions  ──push(선택)──┘        │  KV: node:h1, node:h2, la
 | 파일 | 역할 | 상태 |
 |---|---|---|
 | `worker/src/index.js` | Worker 본체(모듈) `/push` `/status` `/health` `/keepalive` `/last-tick` `/4ai/*` **`/mcp`(MCP)** + cron | 로컬 테스트 66/66 통과 |
-| `worker/wrangler.toml` | wrangler 설정(cron `*/5`, KV 바인딩 자리) | 준비 |
+| `worker/wrangler.toml` | wrangler 설정(cron `*/5`, KV 바인딩 자리, Workers AI 바인딩 `AI`, `LLM_DAILY_CAP`) | 준비 |
 | `worker/test/local.test.mjs` | KV 를 흉내 낸 로컬 검증(인증·화이트리스트·침묵 판정·tick·4-AI·MCP) | `node test/local.test.mjs` |
 | `worker/test/mcp-client-live.mjs` | **실제 MCP SDK 클라이언트**로 라이브 `/mcp` 핸드셰이크·4도구 호출 검증 | `npm i @modelcontextprotocol/sdk && node test/mcp-client-live.mjs` |
 | `deploy/cf_deploy.py` | **API 로 배포**(subdomain·KV·스크립트·시크릿·cron·workers.dev). wrangler 불필요 | 계정/토큰 대기 |
@@ -55,10 +55,29 @@ MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
 * Claude 웹 커넥터는 커스텀 헤더를 못 넣어서 `arguments.token` 경로를 둔다. 토큰은 응답에 되돌려주지 않는다.
 * 등록 방법·실측 검증 결과는 [DEPLOYED.md](DEPLOYED.md).
 
+## 무료 모델 중계 (`/4ai/v1/chat/completions`) — chatgpt 차례를 키 없이
+
+오라클 허브가 OpenAI 키 없이 chatgpt 차례를 채울 때 부른다. Cloudflare Workers AI 의 OpenAI 공개 모델
+`@cf/openai/gpt-oss-120b`(허용: `gpt-oss-120b` · `gpt-oss-20b`)를 OpenAI chat completions 모양으로 감싼다.
+
+| 항목 | 값 |
+|---|---|
+| 인증 | `Authorization: Bearer <FOURAI_ORACLE_TOKEN>`(오라클 허브만). 슬롯 토큰 · 무인증은 401 |
+| 입력 | `messages`(system · user · assistant, 최대 8개, 합계 40,000자), `max_tokens`(64~2048), `response_format: {type: "json_object"}` |
+| 출력 | `choices[0].message.content` — Workers AI 응답 모양(`response` · `choices` · `output`)을 한 모양으로 정리 |
+| 하루 상한 | `LLM_DAILY_CAP`(기본 30, UTC 기준, 0 이면 끔). 부르기 전에 세므로 실패한 호출도 센다. 넘으면 429 `daily_cap` |
+| 무료 근거 | gpt-oss-120b = 입력 100만 토큰당 31,818 뉴런 · 출력 68,182 뉴런. 한 번(입력 4천 · 출력 1천) ≈ 200 뉴런 → 30회 ≈ 6,000 뉴런, 무료 하루 10,000 뉴런 안 ([가격](https://developers.cloudflare.com/workers-ai/platform/pricing/)) |
+| 확인 | `GET /4ai/health` 의 `llm` = `{day, used, cap, ai_binding}` |
+
+배포: `CF_API_TOKEN=... python3 deploy/cf_deploy.py --code-only` — 스크립트 · 바인딩(`AI` · `LLM_DAILY_CAP`) · cron 만 올리고
+기존 시크릿은 `keep_bindings` 로 그대로 둔다. `.hub-token` 이 없는 곳에서 그냥 돌려도 새 HUB_TOKEN 을 만들지 않는다
+(만들면 오라클 `/push` 가 401 로 끊긴다 — 처음 배포만 `--new-hub-token`).
+
 ## 무료 한도 안에서의 설계 근거 (2026-12-06 확인)
 
 * Cloudflare Workers Free: 요청 10만/일, CPU 10ms/호출, **Cron 5개/계정**. 5분 cron = 288회/일.
   KV 쓰기 1천/일 → 노드 2대 × 288 = 576쓰기 + tick 288 ≈ 864/일로 한도 안. 카드 불필요.
+  무료 모델 중계의 사용량 카운터는 호출마다 1쓰기(하루 최대 `LLM_DAILY_CAP` = 30).
 * Render Free: 750 인스턴스시간/월, **15분 무트래픽이면 잠**, 결제수단 없으면 초과 시 과금 대신 정지. 카드 불필요.
   → 워커가 5분마다 ping 해 깨워 두면 750시간(≈31일) 안에서 상시 유지.
 * Railway Free: $5/월, 카드 불필요, 서비스는 **아웃바운드 5~10분 없으면 잠**, **크론·커스텀도메인은 Hobby($5/월) 전용**.

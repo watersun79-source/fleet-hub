@@ -323,6 +323,64 @@ check("mcp 배치 2건", Array.isArray(j) && j.length === 2 && j[0].result && j[
 r = await worker.fetch(new Request(base + "/mcp/", { method: "POST", headers: MCPH, body: JSON.stringify(rpc(18, "ping")) }), fenv);
 check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result !== undefined);
 
+// 13) 4-AI 무료 모델 중계(Workers AI) — 오라클 토큰 · 모델 허용 목록 · 응답 모양 정리 · 하루 상한
+{
+  const calls = [];
+  let reply = { response: "{\"claims\":[]}" };
+  const aienv = { ...fenv, FLEET_KV: makeKV(), LLM_DAILY_CAP: "2",
+    AI: { async run(model, input) { calls.push({ model, input }); if (reply instanceof Error) throw reply; return reply; } } };
+  const llm = (body, auth = "Bearer oracle-token-456", e = aienv) => worker.fetch(new Request(base + "/4ai/v1/chat/completions", {
+    method: "POST", headers: auth ? { authorization: auth } : {}, body: typeof body === "string" ? body : JSON.stringify(body) }), e);
+  const msgs = [{ role: "system", content: "s" }, { role: "user", content: "u" }];
+
+  r = await llm({ messages: msgs }, "Bearer agent-chatgpt-1");
+  check("llm 슬롯 토큰 거절 401", r.status === 401 && calls.length === 0, `got ${r.status}`);
+  r = await llm({ messages: msgs }, null);
+  check("llm 토큰 없음 401", r.status === 401);
+  r = await worker.fetch(new Request(base + "/4ai/v1/chat/completions"), aienv);
+  check("llm GET 405", r.status === 405);
+  r = await llm({ messages: msgs }, "Bearer oracle-token-456", { ...fenv, FLEET_KV: makeKV() });
+  check("llm AI 바인딩 없음 503", r.status === 503 && (await r.json()).error === "ai_binding_missing");
+  r = await llm({ model: "@cf/meta/llama-paid", messages: msgs });
+  check("llm 허용 밖 모델 400", r.status === 400 && calls.length === 0);
+  r = await llm({ messages: [{ role: "tool", content: "x" }] });
+  check("llm 이상한 role 400", r.status === 400);
+  r = await llm({ messages: [{ role: "user", content: "x".repeat(40001) }] });
+  check("llm 너무 긴 본문 413", r.status === 413 && calls.length === 0);
+
+  r = await llm({ messages: msgs, max_tokens: 99999, response_format: { type: "json_object" }, reasoning_effort: "low" });
+  j = await r.json();
+  check("llm response 문자열 → choices", r.status === 200 && j.choices[0].message.content === "{\"claims\":[]}", JSON.stringify(j));
+  check("llm 기본 모델 gpt-oss-120b", calls[0].model === "@cf/openai/gpt-oss-120b" && j.model === "@cf/openai/gpt-oss-120b");
+  check("llm max_tokens 상한 2048 · JSON 모드 전달", calls[0].input.max_tokens === 2048 && calls[0].input.response_format.type === "json_object");
+  check("llm 사용량 1/2", j.quota.used === 1 && j.quota.cap === 2);
+
+  reply = { choices: [{ message: { content: "A" } }] };
+  r = await llm({ messages: msgs });
+  j = await r.json();
+  check("llm choices 모양 그대로", r.status === 200 && j.choices[0].message.content === "A");
+
+  r = await llm({ messages: msgs });
+  j = await r.json();
+  check("llm 하루 상한 429 · 모델 안 부름", r.status === 429 && j.error === "daily_cap" && calls.length === 2, JSON.stringify(j));
+
+  const e2 = { ...aienv, FLEET_KV: makeKV(), LLM_DAILY_CAP: "" };
+  reply = { output: [{ type: "reasoning", content: [{ text: "생각" }] }, { type: "message", content: [{ type: "output_text", text: "B" }] }] };
+  r = await llm({ messages: msgs }, "Bearer oracle-token-456", e2);
+  j = await r.json();
+  check("llm output 배열에서 message 글만", r.status === 200 && j.choices[0].message.content === "B" && j.quota.cap === 30);
+  reply = new Error("boom");
+  r = await llm({ messages: msgs }, "Bearer oracle-token-456", e2);
+  j = await r.json();
+  check("llm 모델 오류 502 · 실패도 센다", r.status === 502 && j.error === "ai_error");
+  reply = {};
+  r = await llm({ messages: msgs }, "Bearer oracle-token-456", e2);
+  check("llm 빈 응답 502", r.status === 502);
+  r = await worker.fetch(new Request(base + "/4ai/health"), e2);
+  j = await r.json();
+  check("/4ai/health llm 사용량", j.llm && j.llm.used === 3 && j.llm.cap === 30 && j.llm.ai_binding === true, JSON.stringify(j.llm));
+}
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);
