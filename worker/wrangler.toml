@@ -13,8 +13,9 @@ crons = ["*/10 * * * *"]  # 2026-12-07: 5분 → 10분(KV 무료 쓰기 1,000/�
 # id = "PUT_KV_NAMESPACE_ID_HERE"
 
 [vars]
-# Render 무료 웹서비스 주소(배포 후 채운다). 비어 있으면 ping 생략.
-RENDER_URL = ""
+# Render 무료 웹서비스 주소(공개 상태판, DEPLOYED.md). 비어 있으면 깨우기 생략.
+# cf_deploy.py 는 명시값이 없으면 지금 올라가 있는 값을, 그것도 없으면 이 값을 쓴다.
+RENDER_URL = "https://pickle-fleet-view.onrender.com"
 # /4ai/v1/chat/completions 하루 호출 상한(UTC). 0 이면 끈다.
 LLM_DAILY_CAP = "30"
 

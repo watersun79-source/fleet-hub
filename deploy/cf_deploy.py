@@ -6,6 +6,10 @@ npx wrangler 없이 표준 라이브러리만 쓴다(작업공간 RAM 이 작아
   CF_API_TOKEN=... python3 deploy/cf_deploy.py --status    # 현재 상태만
   CF_API_TOKEN=... python3 deploy/cf_deploy.py --code-only # 코드 · 바인딩 · cron 만(시크릿은 그대로)
 
+변수(RENDER_URL · LLM_DAILY_CAP)는 명시값(--render-url · 환경 변수) > 지금 올라가 있는 값 >
+worker/wrangler.toml [vars] 순서로 정한다. 그래서 다시 배포해도 Render 주소가 지워지지 않는다.
+Render 깨우기를 끄려면 --render-url off.
+
 토큰 필요 권한: Account > Workers Scripts:Edit, Workers KV Storage:Edit, Account Settings:Read
 (대시보드 템플릿 "Edit Cloudflare Workers" 로 충분)
 """
@@ -14,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import sys
 import urllib.error
@@ -25,7 +30,9 @@ API = "https://api.cloudflare.com/client/v4"
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "worker" / "src" / "index.js"
 TOKEN_FILE = ROOT / ".hub-token"
+WRANGLER = ROOT / "worker" / "wrangler.toml"
 NAME = "pickle-fleet-hub"
+_OFF = ("off", "none", "-")
 
 
 def call(method: str, path: str, token: str, body=None, ctype="application/json", raw: bytes | None = None):
@@ -64,12 +71,47 @@ def multipart(fields: dict, files: dict):
     return bytes(out), f"multipart/form-data; boundary={boundary}"
 
 
+def toml_var(name: str) -> str:
+    """worker/wrangler.toml [vars] 의 문자열 값(없으면 "")."""
+    try:
+        txt = WRANGLER.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    m = re.search(r'^\s*' + re.escape(name) + r'\s*=\s*"([^"]*)"', txt, re.M)
+    return m.group(1) if m else ""
+
+
+def live_vars(acct: str, token: str) -> dict:
+    """지금 올라가 있는 스크립트의 plain_text 변수. 처음 배포거나 못 읽으면 빈 dict."""
+    st, res = call("GET", f"/accounts/{acct}/workers/scripts/{NAME}/settings", token)
+    if st != 200 or not isinstance(res, dict):
+        return {}
+    out = {}
+    for b in ((res.get("result") or {}).get("bindings") or []):
+        if b.get("type") == "plain_text" and isinstance(b.get("text"), str):
+            out[b.get("name")] = b["text"]
+    return out
+
+
+def pick_var(name: str, given, live: dict, default: str) -> tuple[str, str]:
+    """(값, 출처) — 명시값 > 지금 올라가 있는 값(비어 있지 않을 때) > wrangler.toml 기본값.
+    예전에는 명시값이 없으면 빈 값을 올려, --code-only 재배포마다 RENDER_URL 이 지워졌다."""
+    if given is not None and str(given).strip() != "":
+        g = str(given).strip()
+        return ("", "명시(off)") if g.lower() in _OFF else (g, "명시")
+    if live.get(name):
+        return live[name], "기존 값 유지"
+    return default, "wrangler.toml"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--account", default=os.environ.get("CF_ACCOUNT_ID", ""))
-    ap.add_argument("--render-url", default=os.environ.get("RENDER_URL", ""))
-    ap.add_argument("--llm-daily-cap", default=os.environ.get("LLM_DAILY_CAP", "30"))
+    ap.add_argument("--render-url", default=os.environ.get("RENDER_URL") or None,
+                    help="Render 주소. 안 주면 지금 값을 유지, 처음이면 wrangler.toml 값. off 면 끈다")
+    ap.add_argument("--llm-daily-cap", default=os.environ.get("LLM_DAILY_CAP") or None,
+                    help="/4ai/v1/chat/completions 하루 상한. 안 주면 지금 값을 유지, 처음이면 wrangler.toml 값")
     ap.add_argument("--code-only", action="store_true",
                     help="스크립트 · 바인딩 · cron 만 올린다. 기존 시크릿(HUB_TOKEN · FOURAI_*)은 건드리지 않는다")
     ap.add_argument("--new-hub-token", action="store_true",
@@ -129,14 +171,22 @@ def main() -> int:
     else:
         print(f"KV 기존: {kv_id}")
 
-    # 3) 스크립트 업로드(모듈 + 바인딩)
+    # 3) 스크립트 업로드(모듈 + 바인딩) — plain_text 변수는 지금 값을 이어받는다.
+    live = live_vars(acct, token)
+    render_url, render_src = pick_var("RENDER_URL", args.render_url, live, toml_var("RENDER_URL"))
+    if render_url and not render_url.startswith("https://"):
+        print(f"RENDER_URL 은 https 주소여야 한다: {render_url}", file=sys.stderr)
+        return 2
+    cap, cap_src = pick_var("LLM_DAILY_CAP", args.llm_daily_cap, live, toml_var("LLM_DAILY_CAP") or "30")
+    print(f"RENDER_URL: {render_url or '(없음 — Render 깨우기 꺼짐)'} ({render_src})")
+    print(f"LLM_DAILY_CAP: {cap} ({cap_src})")
     metadata = {
         "main_module": "index.js",
         "compatibility_date": "2026-11-01",
         "bindings": [
             {"type": "kv_namespace", "name": "FLEET_KV", "namespace_id": kv_id},
-            {"type": "plain_text", "name": "RENDER_URL", "text": args.render_url},
-            {"type": "plain_text", "name": "LLM_DAILY_CAP", "text": str(args.llm_daily_cap)},
+            {"type": "plain_text", "name": "RENDER_URL", "text": render_url},
+            {"type": "plain_text", "name": "LLM_DAILY_CAP", "text": str(cap)},
             # Workers AI — /4ai/v1/chat/completions 가 쓴다(하루 상한으로 무료 사용량 안).
             {"type": "ai", "name": "AI"},
         ],

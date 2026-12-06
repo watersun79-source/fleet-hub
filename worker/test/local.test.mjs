@@ -352,7 +352,9 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   j = await r.json();
   check("llm response 문자열 → choices", r.status === 200 && j.choices[0].message.content === "{\"claims\":[]}", JSON.stringify(j));
   check("llm 기본 모델 gpt-oss-120b", calls[0].model === "@cf/openai/gpt-oss-120b" && j.model === "@cf/openai/gpt-oss-120b");
-  check("llm max_tokens 상한 2048 · JSON 모드 전달", calls[0].input.max_tokens === 2048 && calls[0].input.response_format.type === "json_object");
+  check("llm max_tokens 상한 2048", calls[0].input.max_tokens === 2048);
+  check("llm gpt-oss 에는 JSON 모드(response_format)를 빼고 보냄(Workers AI JSON 모드 미지원)",
+    calls[0].input.response_format === undefined && j.json_mode === false, JSON.stringify(calls[0].input));
   check("llm 사용량 1/2", j.quota.used === 1 && j.quota.cap === 2);
 
   reply = { choices: [{ message: { content: "A" } }] };
@@ -499,8 +501,11 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     }
     check("같은 안내문은 한 번만 씀", s4.FLEET_KV.puts === 5);
 
-    // (f) 하루 모의 — 노드 2대 5분 push · cron 10분 · 허브 10분 게시(30분마다 진행 변화) · 제출 20건
-    const day = mk(countingKV());
+    // (f) 하루 모의 — 노드 2대 5분 push · cron 10분(Render 30분마다 깨우기) · 허브 10분 게시(30분마다 진행 변화) · 제출 20건
+    const day = { ...mk(countingKV()), RENDER_URL: "https://render.test" };
+    const realFetch = globalThis.fetch;
+    let dayPings = 0;
+    globalThis.fetch = async () => { dayPings++; return new Response("ok", { status: 200 }); };
     const start = fake = Date.UTC(2026, 11, 8, 0, 0, 0);
     let progress = 0, submitted = 0;
     for (let m = 0; m < 24 * 60; m += 5) {
@@ -519,11 +524,60 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
           body: JSON.stringify({ agent: "gemini", claims: [{ key: "k", text: "t", status: "확정" }] }) }), day);
       }
     }
+    globalThis.fetch = realFetch;
     const total = day.FLEET_KV.puts + day.FLEET_KV.deletes;
-    console.log(`     하루 모의 KV 쓰기: put ${day.FLEET_KV.puts} · delete ${day.FLEET_KV.deletes} (예전 코드 추정 ≈ 1,300)`);
+    console.log(`     하루 모의 KV 쓰기: put ${day.FLEET_KV.puts} · delete ${day.FLEET_KV.deletes} · Render 깨우기 ${dayPings}회 (예전 코드 추정 ≈ 1,300)`);
+    check("하루 모의 Render 깨우기 48회(30분마다) · render:last_ping_ts 안 씀",
+      dayPings === 48 && !day.FLEET_KV._m.has("render:last_ping_ts"), `pings=${dayPings}`);
     check("하루 모의 KV 쓰기 < 1,000(무료 한도) · 여유 25% 이상", day.FLEET_KV.puts < 750 && day.FLEET_KV.deletes < 750, `puts=${day.FLEET_KV.puts}`);
   } finally {
     Date.now = realNow;
+  }
+}
+
+// 14) Render 깨우기 — 크론 시각으로 30분마다, KV 는 성공 시각(render:last_ok)만
+{
+  const realFetch = globalThis.fetch;
+  const pings = [];
+  let up = true;
+  globalThis.fetch = async (u) => { pings.push(String(u)); return new Response(up ? "ok" : "down", { status: up ? 200 : 503 }); };
+  const kv = makeKV();
+  let puts = 0;
+  const put0 = kv.put.bind(kv);
+  kv.put = async (k, v) => { puts++; return put0(k, v); };
+  const renv = { FLEET_KV: kv, HUB_TOKEN: "test-token-123", RENDER_URL: "https://render.test" };
+  const at = (h, m) => Date.UTC(2026, 11, 8, h, m, 0);
+  const tickAt = async (ms) => { let p = null; await worker.scheduled({ scheduledTime: ms }, renv, { waitUntil: (x) => { p = x; } }); await p; return JSON.parse(kv._m.get("last_tick") || "null"); };
+  try {
+    let lt = await tickAt(at(22, 0));
+    check("Render: :00 크론에 깨움", pings.length === 1 && pings[0] === "https://render.test" && lt.render.ok === true, JSON.stringify(lt && lt.render));
+    check("Render: 성공 시각만 KV 에(last_ping_ts 안 씀)", kv._m.has("render:last_ok") && !kv._m.has("render:last_ping_ts"));
+    const p0 = puts;
+    await tickAt(at(22, 10));
+    await tickAt(at(22, 20));
+    check("Render: :10 · :20 은 안 깨움 · KV 쓰기 0", pings.length === 1 && puts === p0, `pings=${pings.length} puts=${puts - p0}`);
+    await tickAt(at(22, 30));
+    check("Render: :30 에 다시 깨움 · last_ok 1건만 씀", pings.length === 2 && puts === p0 + 1, `puts=${puts - p0}`);
+    up = false;
+    lt = await tickAt(at(23, 0));
+    check("Render: 실패로 바뀌면 last_tick 에 적음", lt.render_ok === false && lt.render.ok === false, JSON.stringify(lt));
+    const p1 = puts;
+    await tickAt(at(23, 30));
+    check("Render: 계속 실패면 다시 안 적음", puts === p1, `puts=${puts - p1}`);
+    up = true;
+    lt = await tickAt(at(24, 0));
+    check("Render: 회복되면 적음", lt.render_ok === true);
+    r = await worker.fetch(new Request(base + "/status"), renv);
+    j = await r.json();
+    check("/status render.url · last_ok_age_s", j.render && j.render.url === "https://render.test" && typeof j.render.last_ok_age_s === "number", JSON.stringify(j.render));
+    const none = { FLEET_KV: makeKV(), HUB_TOKEN: "x", RENDER_URL: "" };
+    let p = null;
+    await worker.scheduled({ scheduledTime: at(22, 0) }, none, { waitUntil: (x) => { p = x; } });
+    await p;
+    check("Render: 주소 없으면 skipped no RENDER_URL(옛 «throttled» 오해 없앰)",
+      JSON.parse(none.FLEET_KV._m.get("last_tick")).render.skipped === "no RENDER_URL");
+  } finally {
+    globalThis.fetch = realFetch;
   }
 }
 
