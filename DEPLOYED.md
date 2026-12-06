@@ -79,3 +79,17 @@ JSON-RPC 2.0 Streamable HTTP, **세션·SSE 없는 매 요청 완결형**(Worker
 
 - `/mcp` 만 끄려면 `worker/src/index.js` 의 `if (path === "/mcp")` 라우트를 지우고 재배포(다른 엔드포인트·cron 불변).
 - 미들웨어 추가는 없다. KV 키도 새로 쓰지 않는다.
+
+## /4ai/history 중복 제거 + /4ai/guide MCP 안내 — 2026-12-06 17:0x KST
+
+| 항목 | 내용 |
+|---|---|
+| 증상 | `/4ai/history` 가 같은 회차(`r4-20261206T070403-ab9575`)를 **5줄** 중복으로 돌려줬다. 원인은 오라클이 한 회차를 5분마다 `POST /4ai/state` 로 다시 밀 때마다 worker 가 무조건 `history.unshift` 했기 때문. |
+| 수정 | `worker/src/index.js` — `dedupeHistory()`(round_id+at 기준) 를 읽기·쓰기 양쪽에 적용. 같은 회차를 다시 게시하면 맨 앞 줄을 **교체**(중복 추가 없음). 기존 KV 에 쌓인 중복은 읽기에서 걸러진다(KV 손대지 않음). |
+| 시험 | `node --test test/local.test.mjs` → **68 passed, 0 failed**(기존 66 + 중복 2건). 회귀: 같은 회차 5회 게시 → 1줄 / KV 기존 중복 → 읽기에서 제거. |
+| 배포 | `CF_API_TOKEN=… python3 deploy/cf_deploy.py` (임시 토큰 `pickle-fleet-hub deploy 2026-12-06 evening`, 만료 7일 지정 → 배포·검증 직후 대시보드에서 **삭제**, 남은 토큰 1개 = 기존 `Cloudflare Agent Token - 2026-11-06`) |
+| 검증 | `GET /4ai/history?n=10` → 회차별 1줄(중복 0) · `/status` 두 노드 정상 · `/4ai/guide` 8,862B(MCP 절 포함) · `/mcp` initialize 200 |
+| 커밋 | `watersun79-source/fleet-hub` `2c33a38` |
+
+`/4ai/guide` 는 허브 콘텐츠(KV `4ai:guide`)라 배포와 별개로 오라클에서 재게시했다 —
+`python3 ~/4ai-hub/4ai.py guide --write 4ai-join-guide.md --publish` (guide.py 에 6장 "원격 MCP 로 붙는 길(`/mcp`)" 추가, 오라클 1·2호기 동일 사본 배포).
