@@ -24,3 +24,17 @@
 - 워커: 대시보드 Workers & Pages → pickle-fleet-hub 삭제, KV FLEET_KV 삭제.
 - 호기: `crontab -e` 에서 `# pickle-fleet-hub` 블록 두 줄 삭제, `~/pickle-memory/tools/fleet_push.py`·`~/.fleet-hub-token` 삭제.
 - Render: 서비스 Settings → Delete Service.
+
+## 4-AI 통합 협업 허브 (`/4ai/*`) — 2026-12-06
+
+| 항목 | 값 |
+|---|---|
+| 공개 읽기 | `https://pickle-fleet-hub.watersun79.workers.dev/4ai/state` · `/4ai/guide` · `/4ai/health` · `/4ai/history?n=5` |
+| 제출 | `POST /4ai/submit` (슬롯별 Bearer 토큰) — 본문 16KB, claims 1~20, 저장 전 PII 치환 |
+| 오라클 전용 | `GET /4ai/inbox?ack=1` · `POST /4ai/state` · `POST /4ai/guide` (Bearer `FOURAI_ORACLE_TOKEN`) |
+| 순서 | 1 ChatGPT → 2 Claude → 3 Gemini → 4 피클 (오케스트레이터가 최종 합의·보상 확정) |
+| 미러 | 오라클 `fleet_push` 가 `/status` 에 `4ai_round`·`4ai_turn`·`4ai_progress`·`4ai_consensus`·`4ai_reward` 를 싣고, Render 상태판이 `/4ai/state` 를 함께 읽어 4-AI 카드를 그린다 |
+| 시크릿 | `FOURAI_ORACLE_TOKEN`, `FOURAI_TOKEN_{CHATGPT,GEMINI,CLAUDE,PICKLE}` (Worker 시크릿·호기 `~/.4ai-keys.env` 에만) |
+
+배포: `CF_API_TOKEN=… python3 deploy/cf_deploy.py` (KV·스크립트·시크릿·cron 한 번에).
+Render 수동 재배포 후 4-AI 카드 확인(2026-12-06 14:5x KST).
