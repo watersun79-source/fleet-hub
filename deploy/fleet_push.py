@@ -18,6 +18,7 @@ import json
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import time
 import urllib.error
@@ -114,6 +115,17 @@ def read_4ai():
     return out
 
 
+def read_head() -> str:
+    """저장소의 현재 HEAD(12자) — 실패하면 빈 문자열."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", os.path.expanduser("~/pickle-memory/repo"), "rev-parse", "--short=12", "HEAD"],
+            capture_output=True, text=True, timeout=5)
+        return out.stdout.strip()[:12] if out.returncode == 0 else ""
+    except Exception:  # noqa: BLE001 - 상태 카드가 회차를 막지 않는다
+        return ""
+
+
 def build_payload(node_id: str, role: str) -> dict:
     used, total = read_mem()
     try:
@@ -149,7 +161,9 @@ def build_payload(node_id: str, role: str) -> dict:
         p["tests_ok"] = tests["ok"]
     if isinstance(workers.get("all_ok"), bool):
         p["workers_ok"] = workers["all_ok"]
-    head = sync.get("local_head") or ""
+    # HEAD 는 fleet-status.json(매시 sync 산출물)이 아니라 지금 저장소에서 직접 읽는다 —
+    # 5분 fastpull 로 커밋이 먼저 움직이면 허브 /status 의 head 가 최대 1시간 낡는다(2026-12-06 실측).
+    head = read_head() or sync.get("local_head") or ""
     if head:
         p["head"] = str(head)[:12]
     # 마지막 sync 시각(파일 mtime)으로 경과 초 계산
