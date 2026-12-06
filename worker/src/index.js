@@ -603,6 +603,108 @@ async function handleMcp(request, env) {
   return res ? mcpJson(res) : mcpNoContent(202);
 }
 
+// ── 4-AI 무료 모델 중계 (Cloudflare Workers AI) ─────────────────────────
+// 오라클 허브가 키 없이 chatgpt 차례를 채울 때 부른다(OpenAI 의 공개 모델 gpt-oss).
+// OpenAI chat completions 모양으로 받고 돌려준다 — 허브의 openai 어댑터가 그대로 쓴다.
+// 하루 호출 상한(UTC)으로 Workers AI 무료 사용량(하루 10,000 뉴런) 안에 묶는다.
+// 한 번 ≈ 입력 4천 · 출력 1천 토큰 ≈ 200 뉴런 → 상한 30회 ≈ 6,000 뉴런.
+const LLM_MODELS = ["@cf/openai/gpt-oss-120b", "@cf/openai/gpt-oss-20b"];
+const LLM_DEFAULT_CAP = 30;
+const LLM_MAX_CHARS = 40000;
+const LLM_MAX_TOKENS = 2048;
+
+function llmCap(env) {
+  if (env.LLM_DAILY_CAP === undefined || env.LLM_DAILY_CAP === "") return LLM_DEFAULT_CAP;
+  const n = Number(env.LLM_DAILY_CAP);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : LLM_DEFAULT_CAP;
+}
+
+function llmDay() { return new Date().toISOString().slice(0, 10); }
+
+async function llmQuota(env) {
+  const day = llmDay();
+  const used = Number((await env.FLEET_KV.get(`4ai:llm:${day}`)) || 0);
+  return { day, used, cap: llmCap(env), ai_binding: !!(env.AI && typeof env.AI.run === "function") };
+}
+
+// Workers AI 응답 모양이 모델마다 달라(choices · response · output) 본문 글만 꺼낸다.
+function llmText(res) {
+  if (!res) return "";
+  if (typeof res === "string") return res;
+  if (Array.isArray(res.choices) && res.choices[0]) {
+    const c = res.choices[0];
+    if (c.message && typeof c.message.content === "string") return c.message.content;
+    if (typeof c.text === "string") return c.text;
+  }
+  if (typeof res.response === "string") return res.response;
+  if (res.response && typeof res.response === "object") return JSON.stringify(res.response);
+  if (Array.isArray(res.output)) {
+    const parts = [];
+    for (const item of res.output) {
+      if (item && item.type === "message" && Array.isArray(item.content)) {
+        for (const part of item.content) if (part && typeof part.text === "string") parts.push(part.text);
+      }
+    }
+    if (parts.length) return parts.join("");
+  }
+  if (typeof res.output_text === "string") return res.output_text;
+  return "";
+}
+
+async function handleLlm(request, env) {
+  if (request.method !== "POST") return json({ error: "use POST" }, 405);
+  if (!tokenOk(request.headers.get("authorization"), env.FOURAI_ORACLE_TOKEN)) {
+    return json({ error: "unauthorized" }, 401);
+  }
+  if (!env.AI || typeof env.AI.run !== "function") return json({ error: "ai_binding_missing" }, 503);
+  const raw = await request.text();
+  if (raw.length > LLM_MAX_CHARS + 4000) return json({ error: "body_too_large" }, 413);
+  let body;
+  try { body = JSON.parse(raw); } catch { return json({ error: "bad_json" }, 400); }
+  const model = body && body.model ? String(body.model) : LLM_MODELS[0];
+  if (!LLM_MODELS.includes(model)) return json({ error: "model_not_allowed", allowed: LLM_MODELS }, 400);
+  const given = body && Array.isArray(body.messages) ? body.messages : [];
+  if (!given.length || given.length > 8) return json({ error: "bad_messages" }, 400);
+  const messages = [];
+  let chars = 0;
+  for (const m of given) {
+    const role = m && ["system", "user", "assistant"].includes(m.role) ? m.role : null;
+    if (!role || typeof m.content !== "string") return json({ error: "bad_messages" }, 400);
+    chars += m.content.length;
+    messages.push({ role, content: m.content });
+  }
+  if (chars > LLM_MAX_CHARS) return json({ error: "body_too_large" }, 413);
+
+  // 상한은 부르기 전에 센다 — 실패한 호출도 세어 고장 난 쪽이 무료 사용량을 태우지 못하게 한다.
+  const q = await llmQuota(env);
+  if (q.used >= q.cap) return json({ error: "daily_cap", day: q.day, used: q.used, cap: q.cap }, 429);
+  await env.FLEET_KV.put(`4ai:llm:${q.day}`, String(q.used + 1), { expirationTtl: 3 * 86400 });
+
+  const input = {
+    messages,
+    max_tokens: Math.max(64, Math.min(LLM_MAX_TOKENS, Math.floor(Number(body.max_tokens) || 1024))),
+  };
+  if (body.response_format && body.response_format.type === "json_object") {
+    input.response_format = { type: "json_object" };
+  }
+  let res;
+  try {
+    res = await env.AI.run(model, input);
+  } catch (e) {
+    return json({ error: "ai_error", detail: clip(e && e.message, 200) }, 502);
+  }
+  const content = llmText(res);
+  if (!content) return json({ error: "empty_response" }, 502);
+  return json({
+    id: `4ai-llm-${Date.now()}`,
+    object: "chat.completion",
+    model,
+    choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+    usage: res && typeof res.usage === "object" ? res.usage : null,
+    quota: { day: q.day, used: q.used + 1, cap: q.cap },
+  });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -626,7 +728,7 @@ export default {
       const raw = await env.FLEET_KV.get("4ai:state");
       let round = null;
       try { round = raw ? (JSON.parse(raw).round_id || null) : null; } catch { round = null; }
-      return json({ ok: true, ts: nowSec(), queued: queue.length, state_round: round });
+      return json({ ok: true, ts: nowSec(), queued: queue.length, state_round: round, llm: await llmQuota(env) });
     }
 
     if (path === "/4ai/guide") {
@@ -717,6 +819,8 @@ export default {
       }
       return json({ ok: true, items, remaining: Math.max(0, queue.length - take.length), ack });
     }
+    if (path === "/4ai/v1/chat/completions") return handleLlm(request, env);
+
     if (path === "/last-tick") {
       const raw = await env.FLEET_KV.get("last_tick");
       return json(raw ? JSON.parse(raw) : { error: "no tick yet" }, raw ? 200 : 404);

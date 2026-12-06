@@ -15,6 +15,12 @@ crons = ["*/5 * * * *"]
 [vars]
 # Render 무료 웹서비스 주소(배포 후 채운다). 비어 있으면 ping 생략.
 RENDER_URL = ""
+# /4ai/v1/chat/completions 하루 호출 상한(UTC). 0 이면 끈다.
+LLM_DAILY_CAP = "30"
+
+# Workers AI — 4-AI 허브 chatgpt 차례를 무료 공개 모델(gpt-oss)로 채운다.
+[ai]
+binding = "AI"
 
 # 선택: D1 이력(없어도 워커는 정상 동작)
 # [[d1_databases]]
