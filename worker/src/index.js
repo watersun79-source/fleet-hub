@@ -2,17 +2,23 @@
  * pickle-fleet-hub — Cloudflare Worker (Free plan)
  *
  * 역할: 오라클 1·2호기 / GitHub Actions 의 상태를 모아 두는 중계소.
- *  - POST /push   (Bearer HUB_TOKEN)  각 노드가 5분마다 자기 상태를 밀어 넣는다.
+ *  - POST /push   (Bearer HUB_TOKEN)  각 노드가 5~10분마다 자기 상태를 밀어 넣는다(KV 기록은 노드당 9분에 한 번).
  *  - GET  /status                     모아 둔 상태 + 마지막 수신 후 경과 초.
  *  - GET  /health                     살아있는지.
  *  - GET  /keepalive                  Render 무료 웹서비스 깨우기(ping) 1회.
- *  - cron (5분마다)                   Render ping + 노드 침묵 감시.
+ *  - cron (10분마다)                  Render ping + 노드 침묵 감시(기록은 바뀔 때 · 1시간마다).
  *  - POST /mcp    (MCP)               원격 MCP 서버(JSON-RPC 2.0 Streamable HTTP).
  *                                     initialize / tools/list / tools/call — Claude 웹 커넥터·데스크톱·Claude Code 가
  *                                     복붙 없이 4-AI 허브 상태를 읽고 턴을 제출한다.
  *
  * 개인정보 없음: 화이트리스트 필드만 저장한다(호스트 별칭·CPU·메모리·디스크·동기화 시각).
- * 무료 한도: 요청 10만/일, CPU 10ms/호출, KV 쓰기 1천/일 → 5분 cron(288회/일) × 노드 2대 = 576쓰기/일.
+ * 무료 한도: 요청 10만/일, CPU 10ms/호출, KV 쓰기 1천/일(00:00 UTC 초기화).
+ *   2026-12-07 05:52 KST 실측: 하루 쓰기 예산 ≈ 1,300건(노드 576 · tick 288 · 4ai 상태 288 · 빈 ack 144)
+ *   → fetch 경로 put 이 예외로 죽어 /push · POST /4ai/state 가 500(1101). 그래서
+ *   · 모든 KV 쓰기는 kvPut/kvDel 로 — 실패하면 1101 대신 503 + 실제 오류 문구(detail) + retry_after_s.
+ *   · 노드 기록 9분에 한 번(중요 필드가 바뀌면 바로), tick 기록은 바뀔 때 · 1시간마다, 4ai 상태는
+ *     pipeline_at 만 바뀐 게시를 건너뜀(30분 심장박동), history 는 줄이 바뀔 때만, 빈 ack 는 쓰지 않음.
+ *   예산(5분 push 기준): 노드 ≈ 320 · tick ≈ 30 · 4ai ≈ 150~250 · 제출·LLM ≈ 100 → 약 600~700/일.
  */
 
 const HUB_URL = "https://pickle-fleet-hub.watersun79.workers.dev";
@@ -143,6 +149,55 @@ async function nodeIds(env) {
   try { const a = JSON.parse(raw); return Array.isArray(a) ? a : []; } catch { return []; }
 }
 
+// ── KV 쓰기 — 무료 한도 안에서, 실패해도 Worker 가 예외(1101)로 죽지 않게 ───────────────
+const NODE_MIN_WRITE_S = 9 * 60;    // 같은 노드 기록은 9분에 한 번(5분 push 면 한 번 걸러, 10분 push 면 매번)
+const NODE_KEY_FIELDS = ["role", "workers_ok", "tests_ok", "head", "a1_ready", "note",
+  "4ai_round", "4ai_turn", "4ai_progress"];   // 이 값이 바뀌면 9분을 기다리지 않고 바로 쓴다
+const TICK_HEARTBEAT_S = 60 * 60;   // tick 기록은 침묵 목록 · DB 결과가 바뀌거나 1시간마다
+const STATE_HEARTBEAT_S = 30 * 60;  // 4ai 상태가 pipeline_at 만 다르면 30분에 한 번만 다시 쓴다
+let lastKvError = null;             // 이 isolate 가 본 마지막 KV 쓰기 오류(진단용 · 최선 노력)
+
+class KvWriteError extends Error {
+  constructor(info) { super(info.detail); this.name = "KvWriteError"; this.info = info; }
+}
+
+function kvQuotaError(msg) { return /limit exceeded|free usage limit|10048|quota/i.test(String(msg || "")); }
+
+function secondsToUtcMidnight(nowMs = Date.now()) {
+  const d = new Date(nowMs);
+  const next = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+  return Math.max(1, Math.ceil((next - nowMs) / 1000));
+}
+
+async function kvWrite(env, op, key, value, opts) {
+  try {
+    if (op === "delete") await env.FLEET_KV.delete(key);
+    else if (opts) await env.FLEET_KV.put(key, value, opts);
+    else await env.FLEET_KV.put(key, value);
+  } catch (e) {
+    const detail = scrubText(String((e && e.message) || e)).slice(0, 200);
+    lastKvError = { ts: nowSec(), op, key: String(key).split(":")[0], detail, quota: kvQuotaError(detail) };
+    throw new KvWriteError(lastKvError);
+  }
+}
+function kvPut(env, key, value, opts) { return kvWrite(env, "put", key, value, opts); }
+function kvDel(env, key) { return kvWrite(env, "delete", key); }
+
+function kvFailResponse(info) {
+  const retry = info.quota ? secondsToUtcMidnight() : 60;
+  const res = json({ ok: false, error: "kv_write_failed", op: info.op, key: info.key, detail: info.detail,
+    quota: info.quota, retry_after_s: retry }, 503);
+  res.headers.set("retry-after", String(retry));
+  return res;
+}
+
+function sameJson(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+function withoutPipelineAt(obj) {
+  if (!obj || typeof obj !== "object") return obj;
+  const { pipeline_at: _ignored, ...rest } = obj;
+  return rest;
+}
+
 async function fouraiSubmit(authHeader, body, env) {
   const who = agentForToken(authHeader, env);
   if (!who) return { status: 401, body: { error: "unauthorized" } };
@@ -160,14 +215,14 @@ async function fouraiSubmit(authHeader, body, env) {
   const subId = String(body.submission_id || `w-${recv}-${agent}-${Math.random().toString(16).slice(2, 8)}`).slice(0, 80);
   const clean = scrubDeep({ ...body, agent, submission_id: subId });
   const key = `4ai:q:${String(recv).padStart(10, "0")}-${agent}-${Math.random().toString(16).slice(2, 8)}`;
-  await env.FLEET_KV.put(key, JSON.stringify({ received_ts: recv, body: clean }));
+  await kvPut(env, key, JSON.stringify({ received_ts: recv, body: clean }));
   const queue = await fouraiQueue(env);
   queue.push(key);
   if (queue.length > FOURAI_QUEUE_CAP) {
     const drop = queue.splice(0, queue.length - FOURAI_QUEUE_CAP);
-    for (const k of drop) await env.FLEET_KV.delete(k);
+    for (const k of drop) await kvDel(env, k);
   }
-  await env.FLEET_KV.put("4ai:queue", JSON.stringify(queue));
+  await kvPut(env, "4ai:queue", JSON.stringify(queue));
   return { status: 200, body: { ok: true, submission_id: subId, agent, queued: true } };
 }
 
@@ -184,14 +239,24 @@ async function handlePush(request, env) {
   if (!/^[a-z0-9_-]{1,24}$/.test(id)) return json({ error: "bad_id" }, 400);
 
   const record = { ...rec, id, recv_ts: nowSec() };
-  await env.FLEET_KV.put(`node:${id}`, JSON.stringify(record));
+  let prev = null;
+  try { prev = JSON.parse((await env.FLEET_KV.get(`node:${id}`)) || "null"); } catch { prev = null; }
+  if (prev && typeof prev === "object") {
+    const age = record.recv_ts - (Number(prev.recv_ts) || 0);
+    const keyChanged = NODE_KEY_FIELDS.some((f) => !sameJson(prev[f], record[f]));
+    if (!keyChanged && age >= 0 && age < NODE_MIN_WRITE_S) {
+      // 같은 노드의 잦은 심장박동은 KV 에 쓰지 않는다 — 침묵 판정(20분)은 9분 기록으로 충분하다.
+      return json({ ok: true, id, stored: false, recv_ts: prev.recv_ts, next_write_in_s: NODE_MIN_WRITE_S - age });
+    }
+  }
+  await kvPut(env, `node:${id}`, JSON.stringify(record));
 
   const ids = await nodeIds(env);
   if (!ids.includes(id)) {
     ids.push(id);
-    await env.FLEET_KV.put("nodes", JSON.stringify(ids.sort()));
+    await kvPut(env, "nodes", JSON.stringify(ids.sort()));
   }
-  return json({ ok: true, id, recv_ts: record.recv_ts });
+  return json({ ok: true, id, stored: true, recv_ts: record.recv_ts });
 }
 
 async function buildStatus(env) {
@@ -225,7 +290,7 @@ async function pingRender(env) {
   try {
     const r = await fetch(env.RENDER_URL, { method: "GET", redirect: "follow" });
     const ms = Date.now() - started;
-    if (r.ok) await env.FLEET_KV.put("render:last_ok", String(nowSec()));
+    if (r.ok) { try { await kvPut(env, "render:last_ok", String(nowSec())); } catch { /* 깨우기는 이미 됐다 */ } }
     return { ok: r.ok, status: r.status, ms };
   } catch (e) {
     return { ok: false, error: String(e).slice(0, 160) };
@@ -241,7 +306,7 @@ async function tick(env) {
   const lastPing = Number((await env.FLEET_KV.get("render:last_ping_ts")) || 0);
   if (env.RENDER_URL && now - lastPing >= 1500) {
     res.render = await pingRender(env);
-    await env.FLEET_KV.put("render:last_ping_ts", String(now));
+    await kvPut(env, "render:last_ping_ts", String(now));
   } else {
     res.render = { skipped: "throttled", since_last_s: lastPing ? now - lastPing : null };
   }
@@ -261,7 +326,17 @@ async function tick(env) {
       res.db = String(e).slice(0, 160);
     }
   }
-  await env.FLEET_KV.put("last_tick", JSON.stringify(res));
+  // 4) 기록 — 침묵 목록 · DB 결과가 바뀌었거나 1시간이 지났을 때만(10분 cron 이 매번 쓰면 144건/일).
+  let prev = null;
+  try { prev = JSON.parse((await env.FLEET_KV.get("last_tick")) || "null"); } catch { prev = null; }
+  const changed = !prev || !sameJson(prev.stale, res.stale) || prev.db !== res.db ||
+    !!(res.render && res.render.ok !== undefined);
+  if (changed || now - (Number(prev.ts) || 0) >= TICK_HEARTBEAT_S) {
+    await kvPut(env, "last_tick", JSON.stringify(res));
+    res.stored = true;
+  } else {
+    res.stored = false;
+  }
   return res;
 }
 
@@ -678,7 +753,14 @@ async function handleLlm(request, env) {
   // 상한은 부르기 전에 센다 — 실패한 호출도 세어 고장 난 쪽이 무료 사용량을 태우지 못하게 한다.
   const q = await llmQuota(env);
   if (q.used >= q.cap) return json({ error: "daily_cap", day: q.day, used: q.used, cap: q.cap }, 429);
-  await env.FLEET_KV.put(`4ai:llm:${q.day}`, String(q.used + 1), { expirationTtl: 3 * 86400 });
+  let counted = true;
+  try {
+    await kvPut(env, `4ai:llm:${q.day}`, String(q.used + 1), { expirationTtl: 3 * 86400 });
+  } catch (e) {
+    // KV 한도로 못 세도 부른다 — Workers Free 는 AI 무료 사용량을 넘으면 과금 없이 오류로 끝난다.
+    if (!(e instanceof KvWriteError)) throw e;
+    counted = false;
+  }
 
   const input = {
     messages,
@@ -701,17 +783,16 @@ async function handleLlm(request, env) {
     model,
     choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
     usage: res && typeof res.usage === "object" ? res.usage : null,
-    quota: { day: q.day, used: q.used + 1, cap: q.cap },
+    quota: { day: q.day, used: q.used + 1, cap: q.cap, counted },
   });
 }
 
-export default {
-  async fetch(request, env) {
+async function route(request, env) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
 
     if (path === "/") return text("pickle-fleet-hub ok\n");
-    if (path === "/health") return json({ ok: true, ts: nowSec() });
+    if (path === "/health") return json({ ok: true, ts: nowSec(), kv_last_error: lastKvError });
     if (path === "/status") return json(await buildStatus(env));
     if (path === "/push") {
       if (request.method !== "POST") return json({ error: "use POST" }, 405);
@@ -740,8 +821,10 @@ export default {
         if (raw.length > 60000) return json({ error: "body_too_large" }, 413);
         let md = raw;
         try { const b = JSON.parse(raw); if (b && typeof b.markdown === "string") md = b.markdown; } catch { /* 원문 그대로 */ }
-        await env.FLEET_KV.put("4ai:guide", scrubText(md).slice(0, 60000));
-        return json({ ok: true, bytes: md.length });
+        const clean = scrubText(md).slice(0, 60000);
+        if ((await env.FLEET_KV.get("4ai:guide")) === clean) return json({ ok: true, bytes: md.length, stored: false });
+        await kvPut(env, "4ai:guide", clean);
+        return json({ ok: true, bytes: md.length, stored: true });
       }
       const md = await env.FLEET_KV.get("4ai:guide");
       return new Response(md || "# 4-AI hub\n\n참여 안내가 아직 게시되지 않았다. `GET /4ai/state` 로 상태를 읽어라.\n", {
@@ -760,7 +843,15 @@ export default {
         try { body = JSON.parse(raw); } catch { return json({ error: "bad_json" }, 400); }
         const state = scrubDeep(body && body.state ? body.state : body);
         if (!state || typeof state !== "object") return json({ error: "bad_state" }, 400);
-        await env.FLEET_KV.put("4ai:state", JSON.stringify(state).slice(0, FOURAI_STATE_MAX));
+        let prevState = null;
+        try { prevState = JSON.parse((await env.FLEET_KV.get("4ai:state")) || "null"); } catch { prevState = null; }
+        const prevAt = prevState && prevState.pipeline_at ? Date.parse(prevState.pipeline_at) : NaN;
+        const recent = Number.isFinite(prevAt) && Date.now() - prevAt >= 0 && Date.now() - prevAt < STATE_HEARTBEAT_S * 1000;
+        let stored = false;
+        if (!(prevState && recent && sameJson(withoutPipelineAt(prevState), withoutPipelineAt(state)))) {
+          await kvPut(env, "4ai:state", JSON.stringify(state).slice(0, FOURAI_STATE_MAX));
+          stored = true;
+        }
         const hist = await fouraiHistory(env);
         const entry = {
           round_id: state.round_id || null, at: state.at || null, quorum: state.quorum || null,
@@ -768,11 +859,14 @@ export default {
           conflicts: Array.isArray(state.conflicts) ? state.conflicts.length : null,
         };
         const head = hist[0];
-        if (head && head.round_id === entry.round_id && head.at === entry.at) hist[0] = entry;
-        else hist.unshift(entry);
-        await env.FLEET_KV.put("4ai:history",
-          JSON.stringify(dedupeHistory(hist).slice(0, FOURAI_HISTORY_CAP)));
-        return json({ ok: true, round_id: state.round_id || null });
+        let histStored = false;
+        if (!(head && sameJson(head, entry))) {   // 같은 줄이면 다시 쓰지 않는다
+          if (head && head.round_id === entry.round_id && head.at === entry.at) hist[0] = entry;
+          else hist.unshift(entry);
+          await kvPut(env, "4ai:history", JSON.stringify(dedupeHistory(hist).slice(0, FOURAI_HISTORY_CAP)));
+          histStored = true;
+        }
+        return json({ ok: true, round_id: state.round_id || null, stored, history_stored: histStored });
       }
       const raw = await env.FLEET_KV.get("4ai:state");
       if (!raw) return json({ ok: false, error: "no_state_yet" }, 404);
@@ -812,10 +906,10 @@ export default {
           items.push({ key: k, received_ts: rec.received_ts || null, body: rec.body || null });
         } catch { /* 깨진 항목은 버린다 */ }
       }
-      if (ack) {
-        for (const k of take) await env.FLEET_KV.delete(k);
+      if (ack && take.length) {   // 꺼낸 것이 없으면 큐를 다시 쓰지 않는다(빈 ack 하루 144건 절약)
+        for (const k of take) await kvDel(env, k);
         const rest = queue.slice(take.length);
-        await env.FLEET_KV.put("4ai:queue", JSON.stringify(rest));
+        await kvPut(env, "4ai:queue", JSON.stringify(rest));
       }
       return json({ ok: true, items, remaining: Math.max(0, queue.length - take.length), ack });
     }
@@ -842,9 +936,22 @@ export default {
       });
     }
     return json({ error: "not_found" }, 404);
+}
+
+export default {
+  async fetch(request, env) {
+    try {
+      return await route(request, env);
+    } catch (e) {
+      // 예외를 Cloudflare 1101 로 흘리지 않는다 — 원인 문구를 돌려줘 호기 로그만으로 가를 수 있게.
+      if (e instanceof KvWriteError) return kvFailResponse(e.info);
+      return json({ ok: false, error: "exception", detail: scrubText(String((e && e.message) || e)).slice(0, 200) }, 500);
+    }
   },
 
   async scheduled(_event, env, ctx) {
-    ctx.waitUntil(tick(env));
+    ctx.waitUntil(tick(env).catch((e) => {
+      if (!(e instanceof KvWriteError)) console.log("tick error", String((e && e.message) || e).slice(0, 200));
+    }));
   },
 };

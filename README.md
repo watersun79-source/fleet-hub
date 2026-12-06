@@ -12,7 +12,7 @@
 오라클 2호기 (h2) ──push(5분)──┤
                               ├─→ Cloudflare Worker  pickle-fleet-hub
 GitHub Actions  ──push(선택)──┘        │  KV: node:h1, node:h2, last_tick
-                                       │  cron */5: Render ping + 침묵 감시
+                                       │  cron */10: Render ping + 침묵 감시
                                        ↓
                               Render Free  pickle-fleet-view  (사람이 보는 상태판)
 ```
@@ -26,7 +26,7 @@ GitHub Actions  ──push(선택)──┘        │  KV: node:h1, node:h2, la
 
 | 파일 | 역할 | 상태 |
 |---|---|---|
-| `worker/src/index.js` | Worker 본체(모듈) `/push` `/status` `/health` `/keepalive` `/last-tick` `/4ai/*` **`/mcp`(MCP)** + cron | 로컬 테스트 66/66 통과 |
+| `worker/src/index.js` | Worker 본체(모듈) `/push` `/status` `/health` `/keepalive` `/last-tick` `/4ai/*` **`/mcp`(MCP)** + cron | 로컬 테스트 109/109 통과 |
 | `worker/wrangler.toml` | wrangler 설정(cron `*/5`, KV 바인딩 자리, Workers AI 바인딩 `AI`, `LLM_DAILY_CAP`) | 준비 |
 | `worker/test/local.test.mjs` | KV 를 흉내 낸 로컬 검증(인증·화이트리스트·침묵 판정·tick·4-AI·MCP) | `node test/local.test.mjs` |
 | `worker/test/mcp-client-live.mjs` | **실제 MCP SDK 클라이언트**로 라이브 `/mcp` 핸드셰이크·4도구 호출 검증 | `npm i @modelcontextprotocol/sdk && node test/mcp-client-live.mjs` |
@@ -75,9 +75,25 @@ MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
 
 ## 무료 한도 안에서의 설계 근거 (2026-12-06 확인)
 
-* Cloudflare Workers Free: 요청 10만/일, CPU 10ms/호출, **Cron 5개/계정**. 5분 cron = 288회/일.
-  KV 쓰기 1천/일 → 노드 2대 × 288 = 576쓰기 + tick 288 ≈ 864/일로 한도 안. 카드 불필요.
-  무료 모델 중계의 사용량 카운터는 호출마다 1쓰기(하루 최대 `LLM_DAILY_CAP` = 30).
+* Cloudflare Workers Free: 요청 10만/일, CPU 10ms/호출, **Cron 5개/계정**. 10분 cron = 144회/일.
+  KV 쓰기 1천/일(00:00 UTC 초기화). **2026-12-07 사고**: 노드 576 · tick 288 · 4-AI 상태 288 · 빈 ack 144
+  ≈ 1,300/일로 한도를 넘어 05:52 KST 부터 `/push` · `POST /4ai/state` 가 500(error code 1101)이었다.
+  그래서 지금은 쓰기를 줄이고, 실패해도 1101 대신 503 을 돌려준다.
+
+  | 쓰기 | 규칙 | 하루 |
+  |---|---|---|
+  | `node:<id>` | 9분에 한 번(`role` · `tests_ok` · `workers_ok` · `head` · `4ai_*` 차례가 바뀌면 바로) | ≈ 320 |
+  | `last_tick` | 침묵 목록 · DB 결과가 바뀌거나 1시간마다 | ≈ 30 |
+  | `4ai:state` | `pipeline_at` 만 다른 게시는 건너뜀(30분 심장박동) | ≈ 50~100 |
+  | `4ai:history` | 줄이 바뀔 때만 | ≈ 20 |
+  | `4ai:queue` · 제출 | 빈 ack 는 쓰지 않음, 제출마다 2 | ≈ 40~60 |
+  | `4ai:llm:<day>` | 무료 모델 중계 호출마다 1(하루 최대 `LLM_DAILY_CAP` = 30) | ≤ 30 |
+
+  하루 모의(`node test/local.test.mjs`, 노드 2대 5분 push · 허브 10분 게시 · 제출 20건): 옛 코드 put 1,338 → 지금 434.
+  KV 쓰기가 실패하면 응답은 `503 {"error":"kv_write_failed","detail":"<실제 오류 문구>","quota":true|false,"retry_after_s":…}`
+  (+ `Retry-After`). 한도 문구(`limit exceeded` · `10048`)면 다음 00:00 UTC 까지, 아니면 60초. 읽기(`GET`)는 그대로 된다.
+  그 밖의 예외도 1101 대신 `500 {"error":"exception","detail":…}` 로 돌려줘 호기 로그만으로 원인을 가를 수 있다.
+  `GET /health` 의 `kv_last_error` 는 그 isolate 가 본 마지막 쓰기 오류다(최선 노력).
 * Render Free: 750 인스턴스시간/월, **15분 무트래픽이면 잠**, 결제수단 없으면 초과 시 과금 대신 정지. 카드 불필요.
   → 워커가 5분마다 ping 해 깨워 두면 750시간(≈31일) 안에서 상시 유지.
 * Railway Free: $5/월, 카드 불필요, 서비스는 **아웃바운드 5~10분 없으면 잠**, **크론·커스텀도메인은 Hobby($5/월) 전용**.
@@ -112,5 +128,5 @@ RENDER_API_KEY=rnd_... python3 work/fleet-hub/deploy/render_deploy.py --hub http
 1. `GET https://<url>/health` → `{"ok":true}`
 2. `POST /push`(Bearer) → 200, 잘못된 토큰 → 401
 3. `GET /status` → `nodes.h1.ok=true`, `age_s < 300`
-4. cron: 5분 뒤 `/last-tick` 이 갱신
+4. cron: 침묵 목록이 바뀌거나 1시간 안에 `/last-tick` 이 갱신(10분 cron, 바뀐 것이 없으면 쓰지 않음)
 5. Render: `/status` 의 `render.last_ok_age_s` 가 300초 안쪽
