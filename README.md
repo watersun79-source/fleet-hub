@@ -26,9 +26,10 @@ GitHub Actions  ──push(선택)──┘        │  KV: node:h1, node:h2, la
 
 | 파일 | 역할 | 상태 |
 |---|---|---|
-| `worker/src/index.js` | Worker 본체(모듈) `/push` `/status` `/health` `/keepalive` `/last-tick` `/4ai/*` **`/mcp`(MCP)** + cron | 로컬 테스트 109/109 통과 |
+| `worker/src/index.js` | Worker 본체(모듈) `/push` `/status` `/health` `/keepalive` `/last-tick` `/4ai/*` **`/mcp`(MCP)** + cron | 로컬 테스트 120/120 통과 |
 | `worker/wrangler.toml` | wrangler 설정(cron `*/5`, KV 바인딩 자리, Workers AI 바인딩 `AI`, `LLM_DAILY_CAP`) | 준비 |
-| `worker/test/local.test.mjs` | KV 를 흉내 낸 로컬 검증(인증·화이트리스트·침묵 판정·tick·4-AI·MCP) | `node test/local.test.mjs` |
+| `worker/test/local.test.mjs` | KV 를 흉내 낸 로컬 검증(인증·화이트리스트·침묵 판정·tick·Render 깨우기·4-AI·MCP) | `node test/local.test.mjs` |
+| `deploy/test_cf_deploy.py` | 배포 스크립트 오프라인 검증(재배포해도 `RENDER_URL` · `LLM_DAILY_CAP` 유지) | `python3 deploy/test_cf_deploy.py` |
 | `worker/test/mcp-client-live.mjs` | **실제 MCP SDK 클라이언트**로 라이브 `/mcp` 핸드셰이크·4도구 호출 검증 | `npm i @modelcontextprotocol/sdk && node test/mcp-client-live.mjs` |
 | `deploy/cf_deploy.py` | **API 로 배포**(subdomain·KV·스크립트·시크릿·cron·workers.dev). wrangler 불필요 | 계정/토큰 대기 |
 | `deploy/deploy_cloudflare.sh` | 같은 일을 wrangler 로 하는 대안 | 계정/토큰 대기 |
@@ -63,14 +64,15 @@ MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
 | 항목 | 값 |
 |---|---|
 | 인증 | `Authorization: Bearer <FOURAI_ORACLE_TOKEN>`(오라클 허브만). 슬롯 토큰 · 무인증은 401 |
-| 입력 | `messages`(system · user · assistant, 최대 8개, 합계 40,000자), `max_tokens`(64~2048), `response_format: {type: "json_object"}` |
+| 입력 | `messages`(system · user · assistant, 최대 8개, 합계 40,000자), `max_tokens`(64~2048). `response_format` 은 받지만 gpt-oss 에는 넘기지 않는다 — Workers AI JSON 모드 지원 목록에 gpt-oss 가 없다([JSON Mode](https://developers.cloudflare.com/workers-ai/features/json-mode/)). 허브 어댑터가 본문에서 JSON 을 꺼낸다. 응답의 `json_mode` 로 확인 |
 | 출력 | `choices[0].message.content` — Workers AI 응답 모양(`response` · `choices` · `output`)을 한 모양으로 정리 |
 | 하루 상한 | `LLM_DAILY_CAP`(기본 30, UTC 기준, 0 이면 끔). 부르기 전에 세므로 실패한 호출도 센다. 넘으면 429 `daily_cap` |
 | 무료 근거 | gpt-oss-120b = 입력 100만 토큰당 31,818 뉴런 · 출력 68,182 뉴런. 한 번(입력 4천 · 출력 1천) ≈ 200 뉴런 → 30회 ≈ 6,000 뉴런, 무료 하루 10,000 뉴런 안 ([가격](https://developers.cloudflare.com/workers-ai/platform/pricing/)) |
 | 확인 | `GET /4ai/health` 의 `llm` = `{day, used, cap, ai_binding}` |
 
-배포: `CF_API_TOKEN=... python3 deploy/cf_deploy.py --code-only` — 스크립트 · 바인딩(`AI` · `LLM_DAILY_CAP`) · cron 만 올리고
-기존 시크릿은 `keep_bindings` 로 그대로 둔다. `.hub-token` 이 없는 곳에서 그냥 돌려도 새 HUB_TOKEN 을 만들지 않는다
+배포: `CF_API_TOKEN=... python3 deploy/cf_deploy.py --code-only` — 스크립트 · 바인딩(`AI` · `RENDER_URL` · `LLM_DAILY_CAP`) · cron 만 올리고
+기존 시크릿은 `keep_bindings` 로 그대로 둔다. `RENDER_URL` · `LLM_DAILY_CAP` 은 명시값(`--render-url` · 환경 변수) > 지금 올라가 있는 값 >
+`worker/wrangler.toml` 순서로 정한다(2026-12-06 14:30~14:55 KST 사이 재배포가 빈 `RENDER_URL` 을 올려 Render 깨우기가 16시간 멈춘 뒤로). 끄려면 `--render-url off`. `.hub-token` 이 없는 곳에서 그냥 돌려도 새 HUB_TOKEN 을 만들지 않는다
 (만들면 오라클 `/push` 가 401 로 끊긴다 — 처음 배포만 `--new-hub-token`).
 
 ## 무료 한도 안에서의 설계 근거 (2026-12-06 확인)
@@ -88,8 +90,9 @@ MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
   | `4ai:history` | 줄이 바뀔 때만 | ≈ 20 |
   | `4ai:queue` · 제출 | 빈 ack 는 쓰지 않음, 제출마다 2 | ≈ 40~60 |
   | `4ai:llm:<day>` | 무료 모델 중계 호출마다 1(하루 최대 `LLM_DAILY_CAP` = 30) | ≤ 30 |
+  | `render:last_ok` | Render 깨우기 성공마다 1. 깨우기는 10분 크론의 :00 · :30 회차(크론 시각으로 정해 `render:last_ping_ts` 는 안 씀) | ≤ 48 |
 
-  하루 모의(`node test/local.test.mjs`, 노드 2대 5분 push · 허브 10분 게시 · 제출 20건): 옛 코드 put 1,338 → 지금 434.
+  하루 모의(`node test/local.test.mjs`, 노드 2대 5분 push · 허브 10분 게시 · Render 30분 깨우기 · 제출 20건): 옛 코드 put 1,338 → 지금 482.
   KV 쓰기가 실패하면 응답은 `503 {"error":"kv_write_failed","detail":"<실제 오류 문구>","quota":true|false,"retry_after_s":…}`
   (+ `Retry-After`). 한도 문구(`limit exceeded` · `10048`)면 다음 00:00 UTC 까지, 아니면 60초. 읽기(`GET`)는 그대로 된다.
   그 밖의 예외도 1101 대신 `500 {"error":"exception","detail":…}` 로 돌려줘 호기 로그만으로 원인을 가를 수 있다.
@@ -110,7 +113,7 @@ python3 work/fleet-hub/deploy/install_oracle.py 132.145.127.123 h1 oracle-1 http
 python3 work/fleet-hub/deploy/install_oracle.py 168.110.58.196  h2 oracle-2 https://<url> 4
 # 3) Render (Render API 키가 있으면 한 줄)
 RENDER_API_KEY=rnd_... python3 work/fleet-hub/deploy/render_deploy.py --hub https://<url>
-# 4) 워커의 RENDER_URL 채우고 재배포 → /status 에 render.last_ok_age_s 가 5분 내로 찍히는지 확인
+# 4) 워커의 RENDER_URL 확인(재배포는 지금 값을 유지, 없으면 wrangler.toml 값) → /status 에 render.last_ok_age_s 가 30분 안으로 찍히는지 확인
 ```
 
 ### Render — 대시보드로 직접 할 때(= API 키를 안 줄 경우)
@@ -129,4 +132,4 @@ RENDER_API_KEY=rnd_... python3 work/fleet-hub/deploy/render_deploy.py --hub http
 2. `POST /push`(Bearer) → 200, 잘못된 토큰 → 401
 3. `GET /status` → `nodes.h1.ok=true`, `age_s < 300`
 4. cron: 침묵 목록이 바뀌거나 1시간 안에 `/last-tick` 이 갱신(10분 cron, 바뀐 것이 없으면 쓰지 않음)
-5. Render: `/status` 의 `render.last_ok_age_s` 가 300초 안쪽
+5. Render: `/status` 의 `render.url` 이 있고 `render.last_ok_age_s` 가 1,800초(30분 깨우기) 안쪽

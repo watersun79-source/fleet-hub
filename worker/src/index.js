@@ -154,6 +154,7 @@ const NODE_MIN_WRITE_S = 9 * 60;    // 같은 노드 기록은 9분에 한 번(5
 const NODE_KEY_FIELDS = ["role", "workers_ok", "tests_ok", "head", "a1_ready", "note",
   "4ai_round", "4ai_turn", "4ai_progress"];   // 이 값이 바뀌면 9분을 기다리지 않고 바로 쓴다
 const TICK_HEARTBEAT_S = 60 * 60;   // tick 기록은 침묵 목록 · DB 결과가 바뀌거나 1시간마다
+const RENDER_EVERY_S = 30 * 60;     // Render 깨우기 간격 — 크론 시각으로 정해 KV 에 따로 적지 않는다
 const STATE_HEARTBEAT_S = 30 * 60;  // 4ai 상태가 pipeline_at 만 다르면 30분에 한 번만 다시 쓴다
 let lastKvError = null;             // 이 isolate 가 본 마지막 KV 쓰기 오류(진단용 · 최선 노력)
 
@@ -297,18 +298,25 @@ async function pingRender(env) {
   }
 }
 
-async function tick(env) {
+// 이 크론 시각에 Render 를 깨울 차례인가 — 10분 크론의 :00 · :30 회차(30분에 1번).
+// 예전에는 마지막 깨운 시각을 KV(render:last_ping_ts)에 적어 간격을 쟀는데, 그게 하루 58건을 썼다.
+function renderDue(slotSec) {
+  return Math.floor(slotSec / 600) % Math.round(RENDER_EVERY_S / 600) === 0;
+}
+
+async function tick(env, slotSec) {
   const res = { ts: nowSec(), render: null, stale: [], db: null };
   // 1) Render 무료 웹서비스는 15분 무트래픽이면 잔다.
   //    워크스페이스 무료 인스턴스 시간이 750h/월 하나뿐이라 상시 가동(720h)은 다른 서비스를 굶긴다.
-  //    그래서 25분에 1번만 깨워 콜드스타트를 줄이고, 소모는 월 30시간 안쪽으로 둔다.
+  //    그래서 30분에 1번만 깨워 콜드스타트를 줄이고, 소모는 월 30시간 안쪽으로 둔다.
   const now = res.ts;
-  const lastPing = Number((await env.FLEET_KV.get("render:last_ping_ts")) || 0);
-  if (env.RENDER_URL && now - lastPing >= 1500) {
+  const slot = Number.isFinite(slotSec) ? slotSec : now;
+  if (!env.RENDER_URL) {
+    res.render = { skipped: "no RENDER_URL" };
+  } else if (renderDue(slot)) {
     res.render = await pingRender(env);
-    await kvPut(env, "render:last_ping_ts", String(now));
   } else {
-    res.render = { skipped: "throttled", since_last_s: lastPing ? now - lastPing : null };
+    res.render = { skipped: "not_due", every_s: RENDER_EVERY_S };
   }
 
   // 2) 노드 침묵 감시
@@ -329,8 +337,11 @@ async function tick(env) {
   // 4) 기록 — 침묵 목록 · DB 결과가 바뀌었거나 1시간이 지났을 때만(10분 cron 이 매번 쓰면 144건/일).
   let prev = null;
   try { prev = JSON.parse((await env.FLEET_KV.get("last_tick")) || "null"); } catch { prev = null; }
+  // Render 는 깨울 때마다가 아니라 성공 · 실패가 뒤바뀔 때만 적는다(성공 시각은 render:last_ok 가 맡는다).
+  const pinged = !!(res.render && res.render.ok !== undefined);
+  res.render_ok = pinged ? !!res.render.ok : (prev && prev.render_ok !== undefined ? prev.render_ok : null);
   const changed = !prev || !sameJson(prev.stale, res.stale) || prev.db !== res.db ||
-    !!(res.render && res.render.ok !== undefined);
+    (prev.render_ok ?? null) !== res.render_ok;
   if (changed || now - (Number(prev.ts) || 0) >= TICK_HEARTBEAT_S) {
     await kvPut(env, "last_tick", JSON.stringify(res));
     res.stored = true;
@@ -684,6 +695,10 @@ async function handleMcp(request, env) {
 // 하루 호출 상한(UTC)으로 Workers AI 무료 사용량(하루 10,000 뉴런) 안에 묶는다.
 // 한 번 ≈ 입력 4천 · 출력 1천 토큰 ≈ 200 뉴런 → 상한 30회 ≈ 6,000 뉴런.
 const LLM_MODELS = ["@cf/openai/gpt-oss-120b", "@cf/openai/gpt-oss-20b"];
+// Workers AI JSON 모드(response_format) 지원 목록에 gpt-oss 가 없다(문서 «JSON Mode», 2026-09).
+// 없는 모델에 보내면 «JSON Mode couldn't be met» 로 실패할 수 있어 빼고 보낸다 —
+// 허브 어댑터는 본문에서 JSON 을 꺼내므로(extract_json) 지시문만으로 충분하다.
+const LLM_JSON_MODE_MODELS = [];
 const LLM_DEFAULT_CAP = 30;
 const LLM_MAX_CHARS = 40000;
 const LLM_MAX_TOKENS = 2048;
@@ -766,7 +781,8 @@ async function handleLlm(request, env) {
     messages,
     max_tokens: Math.max(64, Math.min(LLM_MAX_TOKENS, Math.floor(Number(body.max_tokens) || 1024))),
   };
-  if (body.response_format && body.response_format.type === "json_object") {
+  const wantJson = !!(body.response_format && body.response_format.type === "json_object");
+  if (wantJson && LLM_JSON_MODE_MODELS.includes(model)) {
     input.response_format = { type: "json_object" };
   }
   let res;
@@ -783,6 +799,7 @@ async function handleLlm(request, env) {
     model,
     choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
     usage: res && typeof res.usage === "object" ? res.usage : null,
+    json_mode: !!input.response_format,
     quota: { day: q.day, used: q.used + 1, cap: q.cap, counted },
   });
 }
@@ -949,8 +966,9 @@ export default {
     }
   },
 
-  async scheduled(_event, env, ctx) {
-    ctx.waitUntil(tick(env).catch((e) => {
+  async scheduled(event, env, ctx) {
+    const slot = event && Number.isFinite(event.scheduledTime) ? Math.floor(event.scheduledTime / 1000) : undefined;
+    ctx.waitUntil(tick(env, slot).catch((e) => {
       if (!(e instanceof KvWriteError)) console.log("tick error", String((e && e.message) || e).slice(0, 200));
     }));
   },
