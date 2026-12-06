@@ -381,6 +381,152 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   check("/4ai/health llm 사용량", j.llm && j.llm.used === 3 && j.llm.cap === 30 && j.llm.ai_binding === true, JSON.stringify(j.llm));
 }
 
+// 13) KV 쓰기 한도 · 쓰기 절감 — 2026-12-07 05:52 KST 실측(/push · POST /4ai/state 500 error code 1101)
+{
+  function countingKV({ failPut = null } = {}) {
+    const m = new Map();
+    const kv = {
+      _m: m, puts: 0, deletes: 0,
+      async get(k) { return m.has(k) ? m.get(k) : null; },
+      async put(k, v) { if (failPut) throw new Error(failPut); kv.puts++; m.set(k, String(v)); },
+      async delete(k) { if (failPut) throw new Error(failPut); kv.deletes++; m.delete(k); },
+    };
+    return kv;
+  }
+  const H = (tok) => ({ authorization: `Bearer ${tok}`, "content-type": "application/json" });
+  const mk = (kv) => ({ FLEET_KV: kv, HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456",
+    FOURAI_TOKEN_GEMINI: "agent-gemini-1", RENDER_URL: "" });
+  const push = (e, body) => worker.fetch(new Request(base + "/push", { method: "POST", headers: H("test-token-123"), body: JSON.stringify(body) }), e);
+  const postState = (e, state) => worker.fetch(new Request(base + "/4ai/state", { method: "POST", headers: H("oracle-token-456"), body: JSON.stringify({ state }) }), e);
+  const tickOnce = async (e) => { let p = null; await worker.scheduled({}, e, { waitUntil: (x) => { p = x; } }); return p; };
+
+  // (a) 한도 초과 — 1101 대신 503 + 실제 문구 + Retry-After, 읽기는 그대로
+  const dead = mk(countingKV({ failPut: "KV put() limit exceeded for the day." }));
+  dead.FLEET_KV._m.set("4ai:state", JSON.stringify({ round_id: "r-old", pipeline_at: "2026-12-07T05:34:04+09:00" }));
+  r = await push(dead, { id: "probe", cpu_pct: 1 });
+  j = await r.json();
+  check("한도 초과 push → 503 kv_write_failed(1101 아님)", r.status === 503 && j.error === "kv_write_failed" && j.quota === true, JSON.stringify(j));
+  check("503 에 실제 오류 문구 · 다음 초기화까지 Retry-After", j.detail.includes("limit exceeded") && Number(r.headers.get("retry-after")) === j.retry_after_s && j.retry_after_s > 0 && j.retry_after_s <= 86400);
+  r = await postState(dead, { round_id: "r-new", at: "x" });
+  j = await r.json();
+  check("한도 초과 POST /4ai/state → 503", r.status === 503 && j.op === "put" && j.key === "4ai", JSON.stringify(j));
+  r = await worker.fetch(new Request(base + "/4ai/state"), dead);
+  j = await r.json();
+  check("한도 초과여도 GET /4ai/state 읽기 전용으로 동작", r.status === 200 && j.round_id === "r-old");
+  r = await worker.fetch(new Request(base + "/status"), dead);
+  check("한도 초과여도 GET /status 200", r.status === 200);
+  let threw = false;
+  try { await tickOnce(dead); } catch { threw = true; }
+  check("한도 초과여도 cron tick 이 예외를 던지지 않음", !threw);
+  r = await worker.fetch(new Request(base + "/health"), dead);
+  j = await r.json();
+  check("/health 에 마지막 KV 쓰기 오류", j.kv_last_error && j.kv_last_error.quota === true, JSON.stringify(j));
+  const other = mk(countingKV({ failPut: "network connection lost" }));
+  r = await push(other, { id: "h1", cpu_pct: 1 });
+  j = await r.json();
+  check("한도 밖 KV 오류는 quota=false · 60초 뒤 재시도", r.status === 503 && j.quota === false && j.retry_after_s === 60, JSON.stringify(j));
+  const broken = { ...mk(countingKV()), FLEET_KV: { async get() { throw new Error("boom-get"); } } };
+  r = await worker.fetch(new Request(base + "/status"), broken);
+  j = await r.json();
+  check("그 밖의 예외도 1101 대신 500 JSON + 문구", r.status === 500 && j.error === "exception" && j.detail.includes("boom-get"), JSON.stringify(j));
+
+  // (b) 노드 기록 — 9분에 한 번, 중요 필드가 바뀌면 바로
+  const realNow = Date.now;
+  let fake = Date.UTC(2026, 11, 7, 0, 0, 0);
+  Date.now = () => fake;
+  try {
+    const e = mk(countingKV());
+    r = await push(e, { id: "h1", cpu_pct: 90, head: "abc", "4ai_turn": "chatgpt" });
+    j = await r.json();
+    const w0 = e.FLEET_KV.puts;
+    check("첫 push 는 기록", j.stored === true && w0 === 2, `puts=${w0}`);
+    fake += 5 * 60 * 1000;
+    r = await push(e, { id: "h1", cpu_pct: 95, head: "abc", "4ai_turn": "chatgpt" });
+    j = await r.json();
+    check("5분 뒤 같은 push 는 KV 에 안 씀", j.stored === false && e.FLEET_KV.puts === w0 && j.next_write_in_s === 240, JSON.stringify(j));
+    r = await worker.fetch(new Request(base + "/status"), e);
+    j = await r.json();
+    check("안 쓴 동안에도 침묵 아님(age 300 < 1200)", j.nodes.h1.ok === true && j.nodes.h1.age_s === 300);
+    fake += 60 * 1000;
+    r = await push(e, { id: "h1", cpu_pct: 95, head: "abc", "4ai_turn": "claude" });
+    j = await r.json();
+    check("4ai 차례가 바뀌면 바로 기록", j.stored === true && e.FLEET_KV.puts === w0 + 1);
+    fake += 9 * 60 * 1000;
+    r = await push(e, { id: "h1", cpu_pct: 80, head: "abc", "4ai_turn": "claude" });
+    j = await r.json();
+    check("9분 지나면 다시 기록", j.stored === true);
+
+    // (c) tick — 바뀔 때 · 1시간마다만
+    const t = mk(countingKV());
+    await tickOnce(t);
+    const tw = t.FLEET_KV.puts;
+    fake += 10 * 60 * 1000;
+    await tickOnce(t);
+    check("tick: 바뀐 것 없으면 안 씀", t.FLEET_KV.puts === tw, `puts=${t.FLEET_KV.puts}`);
+    t.FLEET_KV._m.set("nodes", JSON.stringify(["h9"]));
+    t.FLEET_KV._m.set("node:h9", JSON.stringify({ id: "h9", recv_ts: Math.floor(fake / 1000) - 3600 }));
+    await tickOnce(t);
+    check("tick: 침묵 목록이 바뀌면 씀", t.FLEET_KV.puts === tw + 1);
+    fake += 61 * 60 * 1000;
+    await tickOnce(t);
+    check("tick: 1시간 심장박동", t.FLEET_KV.puts === tw + 2);
+
+    // (d) 4ai 상태 — pipeline_at 만 다르면 30분 안에는 안 씀 · history 는 줄이 바뀔 때만
+    const s4 = mk(countingKV());
+    const iso = (ms) => new Date(ms).toISOString();
+    const st = { round_id: "r1", at: "a1", quorum: "2/4", consensus_score: 0.8, rl_4ai_reward: 7, conflicts: [], pipeline: { progress: "0/4" } };
+    r = await postState(s4, { ...st, pipeline_at: iso(fake) });
+    j = await r.json();
+    check("상태 첫 게시는 state · history 둘 다", j.stored && j.history_stored && s4.FLEET_KV.puts === 2, JSON.stringify(j));
+    fake += 10 * 60 * 1000;
+    r = await postState(s4, { ...st, pipeline_at: iso(fake) });
+    j = await r.json();
+    check("pipeline_at 만 바뀐 게시는 쓰지 않음", !j.stored && !j.history_stored && s4.FLEET_KV.puts === 2, JSON.stringify(j));
+    r = await postState(s4, { ...st, pipeline: { progress: "1/4" }, pipeline_at: iso(fake) });
+    j = await r.json();
+    check("진행이 바뀌면 state 만 씀(history 줄은 그대로)", j.stored && !j.history_stored && s4.FLEET_KV.puts === 3, JSON.stringify(j));
+    fake += 31 * 60 * 1000;
+    r = await postState(s4, { ...st, pipeline: { progress: "1/4" }, pipeline_at: iso(fake) });
+    j = await r.json();
+    check("30분 지나면 같은 상태도 심장박동으로 씀", j.stored === true && s4.FLEET_KV.puts === 4);
+
+    // (e) 빈 ack 는 쓰지 않는다 · 같은 안내문은 다시 쓰지 않는다
+    r = await worker.fetch(new Request(base + "/4ai/inbox?ack=1", { headers: H("oracle-token-456") }), s4);
+    j = await r.json();
+    check("빈 큐 ack → KV 쓰기 0", j.ok && j.items.length === 0 && s4.FLEET_KV.puts === 4 && s4.FLEET_KV.deletes === 0);
+    for (let i = 0; i < 2; i++) {
+      await worker.fetch(new Request(base + "/4ai/guide", { method: "POST", headers: H("oracle-token-456"), body: JSON.stringify({ markdown: "# 안내" }) }), s4);
+    }
+    check("같은 안내문은 한 번만 씀", s4.FLEET_KV.puts === 5);
+
+    // (f) 하루 모의 — 노드 2대 5분 push · cron 10분 · 허브 10분 게시(30분마다 진행 변화) · 제출 20건
+    const day = mk(countingKV());
+    const start = fake = Date.UTC(2026, 11, 8, 0, 0, 0);
+    let progress = 0, submitted = 0;
+    for (let m = 0; m < 24 * 60; m += 5) {
+      fake = start + m * 60 * 1000;
+      const turn = ["chatgpt", "claude", "gemini", "pickle"][Math.floor(m / 30) % 4];
+      for (const id of ["h1", "h2"]) await push(day, { id, cpu_pct: 90 + (m % 7), head: "e45ab37", "4ai_turn": turn, "4ai_progress": `${Math.floor(m / 30) % 4}/4` });
+      if (m % 10 === 0) {
+        await tickOnce(day);
+        if (m % 30 === 0) progress++;
+        await postState(day, { ...st, round_id: `r${Math.floor(m / 120)}`, pipeline: { progress }, pipeline_at: iso(fake) });
+        await worker.fetch(new Request(base + "/4ai/inbox?ack=1", { headers: H("oracle-token-456") }), day);
+      }
+      if (m % 70 === 0 && submitted < 20) {
+        submitted++;
+        await worker.fetch(new Request(base + "/4ai/submit", { method: "POST", headers: H("agent-gemini-1"),
+          body: JSON.stringify({ agent: "gemini", claims: [{ key: "k", text: "t", status: "확정" }] }) }), day);
+      }
+    }
+    const total = day.FLEET_KV.puts + day.FLEET_KV.deletes;
+    console.log(`     하루 모의 KV 쓰기: put ${day.FLEET_KV.puts} · delete ${day.FLEET_KV.deletes} (예전 코드 추정 ≈ 1,300)`);
+    check("하루 모의 KV 쓰기 < 1,000(무료 한도) · 여유 25% 이상", day.FLEET_KV.puts < 750 && day.FLEET_KV.deletes < 750, `puts=${day.FLEET_KV.puts}`);
+  } finally {
+    Date.now = realNow;
+  }
+}
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);

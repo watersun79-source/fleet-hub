@@ -5,7 +5,7 @@ workers_dev = true
 
 # Free 플랜: cron 트리거는 계정당 5개, 이 워커는 1개만 쓴다.
 [triggers]
-crons = ["*/5 * * * *"]
+crons = ["*/10 * * * *"]  # 2026-12-07: 5분 → 10분(KV 무료 쓰기 1,000/일 절약)
 
 # KV 네임스페이스를 만든 뒤 아래 id 를 채운다:  npx wrangler kv namespace create FLEET_KV
 # [[kv_namespaces]]

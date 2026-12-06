@@ -193,7 +193,7 @@ def main() -> int:
 def _finish(acct: str, token: str, sub, kv_id: str) -> int:
     # 5) cron
     st, res = call("PUT", f"/accounts/{acct}/workers/scripts/{NAME}/schedules", token,
-                   [{"cron": "*/5 * * * *"}])
+                   [{"cron": "*/10 * * * *"}])  # 10분(KV 무료 쓰기 한도 절약)
     print("cron:", st, res.get("success"), json.dumps(res.get("result"))[:200])
 
     # 6) workers.dev 열기
