@@ -150,6 +150,24 @@ def main() -> int:
                    {"name": "HUB_TOKEN", "text": TOKEN_FILE.read_text().strip(), "type": "secret_text"})
     print("시크릿:", st, res.get("success"))
 
+    # 4b) 4-AI 허브 시크릿 — recovery/4ai-tokens.md(600) 의 값
+    tok_path = Path("/workspace/recovery/4ai-tokens.md")
+    fourai = {}
+    if tok_path.exists():
+        try:
+            fourai = json.loads(tok_path.read_text(encoding="utf-8").split("\n\n")[-1])
+        except (ValueError, IndexError):
+            fourai = {}
+    mapping = {"FOURAI_ORACLE_TOKEN": "oracle", "FOURAI_TOKEN_CHATGPT": "chatgpt",
+               "FOURAI_TOKEN_GEMINI": "gemini", "FOURAI_TOKEN_CLAUDE": "claude",
+               "FOURAI_TOKEN_PICKLE": "pickle"}
+    for var, key in mapping.items():
+        if not fourai.get(key):
+            continue
+        st, res = call("PUT", f"/accounts/{acct}/workers/scripts/{NAME}/secrets", token,
+                       {"name": var, "text": fourai[key], "type": "secret_text"})
+        print(f"시크릿 {var}:", st, bool(res.get("success")))
+
     # 5) cron
     st, res = call("PUT", f"/accounts/{acct}/workers/scripts/{NAME}/schedules", token,
                    [{"cron": "*/5 * * * *"}])

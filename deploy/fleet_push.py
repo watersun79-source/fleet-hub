@@ -30,6 +30,7 @@ ALLOWED = {
     "id", "role", "cpu_pct", "mem_used_mb", "mem_total_mb", "load1",
     "disk_pct", "uptime_s", "workers_ok", "tests_ok", "head", "sync_age_s",
     "a1_ready", "note",
+    "4ai_round", "4ai_turn", "4ai_progress", "4ai_consensus", "4ai_reward", "4ai_agents",
 }
 
 
@@ -87,6 +88,32 @@ def read_fleet_status():
         return {}
 
 
+def read_4ai():
+    """4-AI 허브 상태 요약 — 현재 턴·합의·보상(개인정보 없음)."""
+    try:
+        with open("/home/ubuntu/4ai-hub/state.json") as f:
+            st = json.load(f)
+    except Exception:
+        return {}
+    pl = st.get("pipeline") or {}
+    rw = st.get("reward") or {}
+    out = {}
+    if st.get("round_id"):
+        out["4ai_round"] = str(st["round_id"])[:60]
+    if pl.get("current"):
+        out["4ai_turn"] = str(pl["current"])[:20]
+    if pl.get("progress"):
+        out["4ai_progress"] = str(pl["progress"])[:10]
+    if st.get("consensus_score") is not None:
+        out["4ai_consensus"] = float(st["consensus_score"])
+    if st.get("rl_4ai_reward") is not None:
+        out["4ai_reward"] = float(st["rl_4ai_reward"])
+    agents = (rw.get("live_agents") or []) + (rw.get("local_agents") or [])
+    if agents:
+        out["4ai_agents"] = ",".join(sorted(set(agents)))[:60]
+    return out
+
+
 def build_payload(node_id: str, role: str) -> dict:
     used, total = read_mem()
     try:
@@ -133,6 +160,7 @@ def build_payload(node_id: str, role: str) -> dict:
         pass
     if os.path.exists(os.path.expanduser("~/a1-created.flag")):
         p["a1_ready"] = True
+    p.update(read_4ai())
     return {k: v for k, v in p.items() if k in ALLOWED and v is not None}
 
 

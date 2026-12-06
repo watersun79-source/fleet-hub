@@ -6,6 +6,20 @@ import http from "node:http";
 const PORT = process.env.PORT || 10000;
 const HUB_URL = (process.env.HUB_URL || "").replace(/\/+$/, "");
 
+async function fetch4ai() {
+  if (!HUB_URL) return null;
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 8000);
+    const r = await fetch(HUB_URL + "/4ai/state", { signal: ctrl.signal });
+    clearTimeout(t);
+    if (!r.ok) return null;
+    return await r.json();
+  } catch (e) {
+    return null;
+  }
+}
+
 async function fetchStatus() {
   if (!HUB_URL) return { error: "HUB_URL not set" };
   try {
@@ -22,7 +36,37 @@ async function fetchStatus() {
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-function page(status) {
+function fourCard(st) {
+  const pl = st.pipeline || {};
+  const order = pl.order || ["chatgpt", "claude", "gemini", "pickle"];
+  const turns = pl.turns || [];
+  const byAgent = Object.fromEntries(turns.map((t) => [t.agent, t]));
+  const chips = order.map((a, i) => {
+    const t = byAgent[a] || {};
+    const current = pl.current === a;
+    const done = t.status === "handed_off" || t.status === "submitted" || t.status === "skipped";
+    const bg = done ? "#34c759" : current ? "#ff9f0a" : "#d1d1d6";
+    return `<span class="chip" style="border-color:${bg}">
+      <span class="dot" style="background:${bg}"></span>${i + 1}. ${esc(a)}
+      <span class="muted">${esc(t.status || "waiting")}</span></span>`;
+  }).join(" ");
+  const conf = (st.confirmed || []).slice(0, 3).map((c) =>
+    `<li>${esc(c.text || c.key)} <span class="muted">(${esc((c.agents || []).join(","))})</span></li>`).join("");
+  const rw = st.rl_4ai_reward;
+  const reward = rw == null ? "-" : `${rw}/9`;
+  const when = st.at ? esc(st.at) : "-";
+  return `<div class="card">
+  <h2>4-AI 협업 <span class="muted">1 ChatGPT → 2 Claude → 3 Gemini → 4 피클</span></h2>
+  <div class="chips">${chips}</div>
+  <div class="kv"><span class="muted">진행</span><span>${esc(pl.progress || "-")} · 현재 ${esc(pl.current || "완료")}</span></div>
+  <div class="kv"><span class="muted">합의 점수</span><span>${st.consensus_score == null ? "-" : esc(st.consensus_score)}</span></div>
+  <div class="kv"><span class="muted">강화학습 보상</span><span>${esc(reward)}</span></div>
+  <div class="kv"><span class="muted">회차</span><span>${esc(st.round_id || "-")} · ${when}</span></div>
+  ${conf ? `<ul class="conf">${conf}</ul>` : ""}
+</div>`;
+}
+
+function page(status, four) {
   const nodes = status.nodes || {};
   const rows = Object.entries(nodes).map(([id, n]) => {
     const dot = n.ok ? "#34c759" : "#ff3b30";
@@ -61,6 +105,11 @@ function page(status) {
   .kv{display:flex;justify-content:space-between;font-size:14px;padding:6px 0}
   .muted{color:#8e8e93}
   .err{color:#ff3b30;font-size:13px;word-break:break-all}
+  h2{font-size:16px;margin:0 0 10px}
+  h2 .muted{font-size:12px;font-weight:400}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+  .chip{display:inline-flex;align-items:center;gap:6px;border:1px solid #d1d1d6;border-radius:999px;padding:4px 10px;font-size:13px}
+  .conf{margin:8px 0 0 18px;padding:0;font-size:13px;line-height:1.5}
 </style></head><body>
 <h1>PICKLE FLEET</h1>
 <div class="sub">오라클 1·2호기 · GitHub Actions 상태 중계</div>
@@ -71,6 +120,7 @@ ${status.error ? `<div class="card err">허브 응답 오류: ${esc(status.error
     ${rows || `<tr><td colspan="8" class="muted">아직 들어온 상태가 없습니다.</td></tr>`}
   </table>
 </div>
+${four ? fourCard(four) : `<div class="card"><div class="kv"><span class="muted">4-AI 협업</span><span>아직 상태 없음</span></div></div>`}
 <div class="card">
   <div class="kv"><span class="muted">Render 깨우기</span><span>${esc(render)}</span></div>
   <div class="kv"><span class="muted">허브 시각(KST)</span><span>${esc(when)}</span></div>
@@ -84,7 +134,7 @@ http.createServer(async (req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     return res.end(JSON.stringify({ ok: true, ts: Math.floor(Date.now() / 1000) }));
   }
-  const status = await fetchStatus();
+  const [status, four] = await Promise.all([fetchStatus(), fetch4ai()]);
   res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-  res.end(page(status));
+  res.end(page(status, four));
 }).listen(PORT, "0.0.0.0", () => console.log(`fleet-view on ${PORT} hub=${HUB_URL || "(unset)"}`));
