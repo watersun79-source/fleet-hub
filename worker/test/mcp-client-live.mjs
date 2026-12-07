@@ -18,7 +18,7 @@ const info = client.getServerVersion();
 console.log("server:", info.name, info.version, JSON.stringify(client.getServerCapabilities()));
 const tools = (await client.listTools()).tools;
 console.log("tools:", tools.map((t) => t.name).join(","));
-if (tools.length !== 4) throw new Error(`도구 4개가 아니다: ${tools.length}`);
+if (tools.length !== 5) throw new Error(`도구 5개가 아니다: ${tools.length}`);
 
 const state = JSON.parse((await client.callTool({ name: "get_4ai_state", arguments: { history_limit: 2 } })).content[0].text);
 console.log("state:", state.round_id, "consensus", state.consensus_score, "reward", state.rl_4ai_reward, "queued", state.queued);

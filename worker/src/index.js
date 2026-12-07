@@ -472,6 +472,22 @@ const MCP_TOOLS = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
+  {
+    name: "get_4ai_brief",
+    title: "허브 한 장 요약(감시용)",
+    description:
+      "4-AI 허브 전체를 ~1KB 한 장으로 돌려준다: level(ok·warn·critical)과 이유, 호기별 생존·시험·HEAD, " +
+      "배포(build·in_sync·selfupdate), 허브 의사 코드, 파이프라인 진행, 무료 한도 사용량, 어제 하루 요약(daily). " +
+      "매시 감시는 이것 하나로 충분하다 — get_4ai_state(include_full_state) · get_fleet_status 는 level 이 ok 가 아닐 때만. 인증 불필요.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        include_daily: { type: "boolean", default: true, description: "false 면 어제 하루 요약(daily)을 뺀다(더 짧게)" },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
 ];
 
 async function toolGet4aiState(args, env) {
@@ -541,6 +557,61 @@ async function toolGet4aiGuide(env) {
   return toolResult(payload);
 }
 
+// 한 장 요약 — 피클 AI 의 매시 감시가 get_4ai_state(전체 ~32KB) + get_fleet_status 대신 이것 하나(~1KB)를
+// 읽게 한다(2026-12-08). KV 읽기만(쓰기 0). 같은 내용은 /status · /4ai/state 로 이미 공개돼 있어 인증이 없다.
+const BRIEF_STATE_STALE_S = 50 * 60;  // 회차 게시는 10분 크론 + 30분 심장박동 — 50분 넘게 묵으면 위급
+async function buildBrief(env, includeDaily = true) {
+  const st = await buildStatus(env);
+  let state = null;
+  try { state = JSON.parse((await env.FLEET_KV.get("4ai:state")) || "null"); } catch { state = null; }
+  const hub = state && state.hub && typeof state.hub === "object" ? state.hub : {};
+  const pl = state && state.pipeline && typeof state.pipeline === "object" ? state.pipeline : {};
+  const nodes = {};
+  for (const [id, n] of Object.entries(st.nodes)) {
+    nodes[id] = {
+      ok: n.ok === true, age_s: n.age_s, tests_ok: n.tests_ok ?? null,
+      head: n.head ? String(n.head).slice(0, 12) : null, cpu_pct: n.cpu_pct ?? null, disk_pct: n.disk_pct ?? null,
+    };
+  }
+  const quota = {};
+  for (const [k, q] of Object.entries(hub.quota && typeof hub.quota === "object" ? hub.quota : {})) {
+    if (q && typeof q === "object") quota[k] = `${q.used}/${q.limit} ${q.state}${q.rest_until ? " ~" + q.rest_until : ""}`;
+  }
+  const at = state && state.pipeline_at ? Date.parse(state.pipeline_at) : NaN;
+  const stateAge = Number.isFinite(at) ? Math.max(0, Math.round((Date.now() - at) / 1000)) : null;
+  const doctor = hub.doctor && typeof hub.doctor === "object"
+    ? { level: hub.doctor.level ?? null, codes: Array.isArray(hub.doctor.codes) ? hub.doctor.codes.slice(0, 10) : [] }
+    : null;
+  const why = [];
+  for (const [id, n] of Object.entries(nodes)) if (!n.ok) why.push(`node_silent:${id}`);
+  if (!state) why.push("no_state");
+  else if (stateAge === null || stateAge > BRIEF_STATE_STALE_S) why.push("state_stale");
+  let level = why.length ? "critical" : "ok";
+  if (level === "ok" && doctor && (doctor.level === "warn" || doctor.level === "critical")) level = doctor.level;
+  const last = hub.last_selfupdate && typeof hub.last_selfupdate === "object" ? hub.last_selfupdate : {};
+  const out = {
+    ok: true, now: st.now, level, why,
+    nodes,
+    hub: {
+      build: hub.build ?? null, in_sync: hub.in_sync ?? null,
+      selfupdate: last.action ? `${last.action} ${last.at || ""}`.trim() : null, lease: hub.lease ?? null,
+    },
+    doctor,
+    pipeline: {
+      round_id: state ? state.round_id ?? null : null, progress: pl.progress ?? null, current: pl.current ?? null,
+      state_age_s: stateAge,
+    },
+    quota,
+    render_age_s: st.render ? st.render.last_ok_age_s ?? null : null,
+  };
+  if (includeDaily) out.daily = hub.daily ?? null;
+  return out;
+}
+
+async function toolGet4aiBrief(args, env) {
+  return toolResult({ hub: HUB_URL, fetched_at: new Date().toISOString(), ...(await buildBrief(env, args.include_daily !== false)) });
+}
+
 async function toolGetFleetStatus(args, env) {
   const st = await buildStatus(env);
   const pick = typeof args.node === "string" ? String(args.node).toLowerCase() : "";
@@ -605,6 +676,7 @@ async function mcpCallTool(name, args, request, env) {
     case "get_4ai_state": return await toolGet4aiState(args, env);
     case "get_4ai_guide": return await toolGet4aiGuide(env);
     case "get_fleet_status": return await toolGetFleetStatus(args, env);
+    case "get_4ai_brief": return await toolGet4aiBrief(args, env);
     case "submit_4ai_turn": return await toolSubmit4aiTurn(args, request, env);
     default: throw new Error(`unknown tool: ${name}`);
   }
@@ -630,6 +702,7 @@ async function mcpOne(msg, request, env) {
           "4-AI 협업 허브(오라클 1·2호기 + Cloudflare Worker)의 원격 MCP 서버다. " +
           "먼저 get_4ai_state 로 지금 차례(pipeline.current)와 pipeline_handoff 를 읽고, " +
           "규칙은 get_4ai_guide, 호기 상태는 get_fleet_status 로 본다. " +
+          "감시만 할 때는 get_4ai_brief 하나(~1KB: 호기 생존·시험, 배포, 허브 의사 코드, 한도, 어제 하루 요약)로 충분하다. " +
           "내 턴이면 submit_4ai_turn 으로 claims 를 낸다(슬롯 토큰 필요 — arguments.token 또는 Authorization 헤더). " +
           "개인정보(전화·주민번호·카드·이메일·이름·주소)는 쓰지 않는다. 결제·발송·광고 동의는 하지 않는다.",
       });
@@ -811,6 +884,7 @@ async function route(request, env) {
     if (path === "/") return text("pickle-fleet-hub ok\n");
     if (path === "/health") return json({ ok: true, ts: nowSec(), kv_last_error: lastKvError });
     if (path === "/status") return json(await buildStatus(env));
+    if (path === "/4ai/brief") return json(await buildBrief(env, url.searchParams.get("daily") !== "0"));
     if (path === "/push") {
       if (request.method !== "POST") return json({ error: "use POST" }, 405);
       return handlePush(request, env);
