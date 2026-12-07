@@ -225,8 +225,8 @@ check("mcp OPTIONS 204 + CORS", r.status === 204 && r.headers.get("access-contro
 
 r = await worker.fetch(new Request(base + "/mcp"), fenv);
 j = await r.json();
-check("mcp GET 안내(200, 405 아님)", r.status === 200 && String(j.transport).includes("streamable") && j.tools.length === 4, JSON.stringify(j).slice(0, 300));
-check("mcp GET 4도구 이름", j.tools.map((t) => t.name).join(",") === "get_4ai_state,get_4ai_guide,get_fleet_status,submit_4ai_turn");
+check("mcp GET 안내(200, 405 아님)", r.status === 200 && String(j.transport).includes("streamable") && j.tools.length === 5, JSON.stringify(j).slice(0, 300));
+check("mcp GET 5도구 이름", j.tools.map((t) => t.name).join(",") === "get_4ai_state,get_4ai_guide,get_fleet_status,submit_4ai_turn,get_4ai_brief");
 
 r = await mcpPost(rpc(1, "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "0" } }));
 j = await r.json();
@@ -246,7 +246,7 @@ check("mcp notifications/initialized 202 본문없음", r.status === 202 && (awa
 
 r = await mcpPost(rpc(4, "tools/list"));
 j = await r.json();
-check("mcp tools/list 4개", j.result.tools.length === 4);
+check("mcp tools/list 5개", j.result.tools.length === 5);
 check("mcp tools/list 스키마", j.result.tools.every((t) => t.name && t.description && t.inputSchema && t.inputSchema.type === "object"));
 check("mcp submit 도구는 token 인자", JSON.stringify(j.result.tools.find((t) => t.name === "submit_4ai_turn").inputSchema).includes("token"));
 
@@ -276,6 +276,43 @@ check("mcp get_fleet_status 요약", j.result.structuredContent.summary.length =
 r = await mcpPost(rpc(9, "tools/call", { name: "get_fleet_status", arguments: { node: "h2" } }));
 j = await r.json();
 check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredContent.nodes).join(",") === "h2");
+
+// get_4ai_brief · /4ai/brief — 매시 감시를 ~1KB 한 장으로(KV 쓰기 0)
+{
+  const saved = await fenv.FLEET_KV.get("4ai:state");
+  await fenv.FLEET_KV.put("4ai:state", JSON.stringify({
+    round_id: "r-brief", pipeline_at: new Date().toISOString(),
+    pipeline: { progress: "2/4", current: "gemini", turns: [] },
+    confirmed: Array.from({ length: 30 }, (_, i) => ({ key: `k${i}`, text: "x".repeat(300) })),
+    hub: {
+      build: "abc123def456", in_sync: true, last_selfupdate: { at: "2026-12-08T05:00:00+00:00", action: "updated" },
+      doctor: { level: "warn", codes: ["warn:tests_failing:h1"] },
+      quota: { claude_routine_runs: { used: 5, limit: 22, state: "green" },
+               gemini_flash: { used: 18, limit: 18, state: "resting", rest_until: "2026-12-08T08:00+00:00" } },
+      daily: { day: "2026-12-07", pipelines: 40, turns: { claude: { done: 20, overdue: 9 } } },
+    },
+  }));
+  r = await worker.fetch(new Request(base + "/4ai/brief"), fenv);
+  const raw = await r.text();
+  j = JSON.parse(raw);
+  check("brief 200 · 작다(2KB 미만, 전체 상태는 9KB+)", r.status === 200 && raw.length < 2000, `len=${raw.length}`);
+  check("brief 수준: 노드 침묵이면 critical, 아니면 의사 warn", j.level === (j.why.length ? "critical" : "warn") && !j.why.includes("state_stale"), JSON.stringify(j.why));
+  check("brief 배포 · 의사 · 파이프라인", j.hub.build === "abc123def456" && j.hub.selfupdate.startsWith("updated") && j.doctor.codes[0] === "warn:tests_failing:h1" && j.pipeline.current === "gemini");
+  check("brief 한도 한 줄", j.quota.claude_routine_runs === "5/22 green" && j.quota.gemini_flash.startsWith("18/18 resting ~"));
+  check("brief 노드 요약", !!j.nodes.h1 && "age_s" in j.nodes.h1 && "tests_ok" in j.nodes.h1);
+  check("brief 어제 요약", j.daily && j.daily.day === "2026-12-07");
+  r = await worker.fetch(new Request(base + "/4ai/brief?daily=0"), fenv);
+  j = await r.json();
+  check("brief daily=0 이면 뺀다", !("daily" in j));
+  r = await mcpPost(rpc(30, "tools/call", { name: "get_4ai_brief", arguments: { include_daily: false } }));
+  j = await r.json();
+  check("mcp get_4ai_brief", j.result && !j.result.isError && j.result.structuredContent.hub.in_sync === true && !("daily" in j.result.structuredContent), JSON.stringify(j).slice(0, 300));
+  await fenv.FLEET_KV.put("4ai:state", JSON.stringify({ round_id: "r-old", pipeline_at: "2026-12-01T00:00:00+09:00" }));
+  r = await worker.fetch(new Request(base + "/4ai/brief"), fenv);
+  j = await r.json();
+  check("brief 묵은 상태는 critical", j.level === "critical" && j.why.includes("state_stale"), JSON.stringify(j.why));
+  if (saved === null) fenv.FLEET_KV._m.delete("4ai:state"); else await fenv.FLEET_KV.put("4ai:state", saved);
+}
 
 // submit_4ai_turn — 토큰 없음 → isError
 r = await mcpPost(rpc(10, "tools/call", { name: "submit_4ai_turn", arguments: { agent: "claude", claims: [{ key: "k", text: "v" }] } }));
@@ -319,7 +356,7 @@ j = await r.json();
 check("mcp 잘못된 JSON -32700", j.error && j.error.code === -32700);
 r = await mcpPost([rpc(16, "ping"), rpc(17, "tools/list")]);
 j = await r.json();
-check("mcp 배치 2건", Array.isArray(j) && j.length === 2 && j[0].result && j[1].result.tools.length === 4);
+check("mcp 배치 2건", Array.isArray(j) && j.length === 2 && j[0].result && j[1].result.tools.length === 5);
 r = await worker.fetch(new Request(base + "/mcp/", { method: "POST", headers: MCPH, body: JSON.stringify(rpc(18, "ping")) }), fenv);
 check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result !== undefined);
 

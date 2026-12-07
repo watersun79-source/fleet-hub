@@ -46,8 +46,11 @@ JSON-RPC 2.0 Streamable HTTP(세션·SSE 없는 stateless).
 
 ```
 MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
-도구     get_4ai_state · get_4ai_guide · get_fleet_status · submit_4ai_turn
-인증     읽기 3종 없음 / submit 은 Bearer 헤더 또는 arguments.token
+도구     get_4ai_state · get_4ai_guide · get_fleet_status · submit_4ai_turn · get_4ai_brief
+인증     읽기 4종 없음 / submit 은 Bearer 헤더 또는 arguments.token
+감시     get_4ai_brief(= GET /4ai/brief, ~1KB): level(ok·warn·critical)+이유, 호기 생존·시험, 배포, 허브 의사 코드,
+         파이프라인, 무료 한도, 어제 하루 요약(hub.daily). 매시 감시는 이것 하나 — KV 읽기만(쓰기 0).
+         ?daily=0 · include_daily:false 로 어제 요약을 뺀다.
 프로토콜 2025-06-18 · 2025-03-26(기본) · 2024-11-05
 ```
 
