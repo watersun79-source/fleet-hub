@@ -507,6 +507,88 @@ const MCP_TOOLS = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
+  {
+    name: "browse",
+    title: "원격 브라우저(본문 글만)",
+    description:
+      "웹 페이지를 서버에서 열어 본문 글(과 링크)만 돌려준다 — 화면 · 이미지 없이라 피클 원격 브라우저보다 한도를 훨씬 덜 쓴다. " +
+      "find 로 필요한 줄만, max_chars 로 길이를 줄인다. mode: auto(기본, JS 페이지면 오라클 Chromium) · fetch · render. " +
+      "actions 로 클릭 · 입력 · 스크롤(로그인 · 결제 · 가입 · 글 올리기는 하지 않는다). 같은 주소는 10분 캐시. 인증: 슬롯 토큰.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "http(s) 주소" },
+        find: { type: "string", description: "이 낱말이 든 줄(앞뒤 한 줄)만. 여러 개는 공백 · 쉼표 · | 로(OR)" },
+        max_chars: { type: "integer", minimum: 200, maximum: 12000, default: 3000 },
+        links: { type: "boolean", default: false, description: "링크 목록도(find 가 있으면 일치하는 것만)" },
+        mode: { type: "string", enum: ["auto", "fetch", "render"], default: "auto" },
+        actions: {
+          type: "array", maxItems: 8,
+          description: "render 전에 차례로: {click: 선택자} · {fill: [선택자, 글]} · {press: 키} · {wait: ms} · {scroll: 횟수} · {select: [선택자, 값]}",
+          items: { type: "object" },
+        },
+        fresh: { type: "boolean", default: false, description: "true 면 캐시를 건너뛴다" },
+        token: { type: "string", description: "슬롯 토큰(헤더를 못 쓸 때만)" },
+      },
+      required: ["url"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: "get_shared_memory",
+    title: "4-AI 공용 기억 읽기",
+    description:
+      "어느 AI · 앱에서든 같은 기억 — HOT(지금 요약) + 색인(WARM) 검색 + 최근 메모(remember)를 마크다운으로 돌려준다. " +
+      "대화 시작 때 한 번 읽는다. query 로 색인에서 관련 줄만. 인증 불필요.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "색인 검색어(공백으로 여러 개)" },
+        max_chars: { type: "integer", minimum: 500, maximum: 20000, default: 6000 },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: "remember",
+    title: "공용 기억에 메모 남기기",
+    description:
+      "사용자의 새 지시 · 결정 · 바뀐 사실을 공용 기억에 남긴다. 다른 AI 가 get_shared_memory 로 바로 보고, " +
+      "피클이 정식 기억(HOT · WARM)에 옮긴다. 개인정보(전화 · 주민번호 · 카드 · 이메일 · 주소)는 쓰지 않는다. 인증: 슬롯 토큰.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        text: { type: "string", maxLength: 1000, description: "한두 문장" },
+        type: { type: "string", enum: ["rule", "decision", "state", "event", "note"], default: "note" },
+        token: { type: "string", description: "슬롯 토큰(헤더를 못 쓸 때만)" },
+      },
+      required: ["text"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "kaggle",
+    title: "캐글 무료 노트북으로 파이썬 실행",
+    description:
+      "action=run: code 를 캐글 비공개 스크립트로 올려 돌린다(gpu 가능, 주 30시간 무료) → slug. " +
+      "action=status: slug 의 상태와 끝났으면 출력 끝부분. 오라클에 캐글 토큰이 있어야 한다. 인증: 슬롯 토큰.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["run", "status"], default: "run" },
+        code: { type: "string", description: "run: 파이썬 코드" },
+        gpu: { type: "boolean", default: false },
+        internet: { type: "boolean", default: true },
+        slug: { type: "string", description: "status: run 이 돌려준 slug" },
+        token: { type: "string", description: "슬롯 토큰(헤더를 못 쓸 때만)" },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  },
 ];
 
 async function toolGet4aiState(args, env) {
@@ -656,6 +738,8 @@ async function buildBrief(env, includeDaily = true, preState, preStatus) {
   };
   out.auto_healed = briefHeal(hub);
   out.pickle_inbox = briefInbox(hub, hub.pickle_inbox ? await readPickleAck(env) : null);
+  out.relay = hub.relay && typeof hub.relay === "object"
+    ? { node: hub.relay.node ?? null, connected: hub.relay.connected ?? null, browser: hub.relay.browser ?? null } : null;
   if (includeDaily) out.daily = hub.daily ?? null;
   return out;
 }
@@ -763,6 +847,10 @@ async function mcpCallTool(name, args, request, env) {
     case "get_4ai_brief": return await toolGet4aiBrief(args, env);
     case "submit_4ai_turn": return await toolSubmit4aiTurn(args, request, env);
     case "ack_pickle_inbox": return await toolAckPickleInbox(args, request, env);
+    case "browse": return await toolBrowse(args, request, env);
+    case "get_shared_memory": return await toolGetSharedMemory(args, env);
+    case "remember": return await toolRemember(args, request, env);
+    case "kaggle": return await toolKaggle(args, request, env);
     default: throw new Error(`unknown tool: ${name}`);
   }
 }
@@ -789,6 +877,8 @@ async function mcpOne(msg, request, env) {
           "규칙은 get_4ai_guide, 호기 상태는 get_fleet_status 로 본다. " +
           "감시만 할 때는 get_4ai_brief 하나(호기 생존·시험, 배포, 허브 의사 코드, 한도, 어제 하루 요약, 자가 치유 auto_healed, " +
           "피클 인수인계 pickle_inbox)로 충분하다. pickle_inbox 를 읽었으면 ack_pickle_inbox {node, seq: ack_upto} 로 받는다. " +
+          "대화 시작 때 get_shared_memory 로 공용 기억을 읽고, 사용자의 새 지시 · 결정은 remember 로 남긴다. " +
+          "웹 확인은 browse(find 로 필요한 줄만) — 원격 브라우저 화면보다 한도를 훨씬 덜 쓴다. 계산 · 학습은 kaggle. " +
           "내 턴이면 submit_4ai_turn 으로 claims 를 낸다(슬롯 토큰 필요 — arguments.token 또는 Authorization 헤더). " +
           "개인정보(전화·주민번호·카드·이메일·이름·주소)는 쓰지 않는다. 결제·발송·광고 동의는 하지 않는다.",
       });
@@ -824,7 +914,7 @@ async function handleMcp(request, env) {
       protocolVersions: MCP_SUPPORTED,
       methods: ["initialize", "notifications/initialized", "ping", "tools/list", "tools/call"],
       tools: MCP_TOOLS.map((t) => ({ name: t.name, title: t.title, description: clip(t.description, 200) })),
-      auth: { read: "none", submit_4ai_turn: "Authorization: Bearer <슬롯 토큰> 또는 arguments.token" },
+      auth: { read: "none", "submit_4ai_turn · ack_pickle_inbox · browse · remember · kaggle": "Authorization: Bearer <슬롯 토큰> 또는 arguments.token" },
       hint: "MCP 클라이언트(Claude 웹 커넥터 · 데스크톱 · Claude Code)에 이 URL 을 Streamable HTTP MCP 서버로 등록한다.",
     });
   }
@@ -1408,6 +1498,566 @@ footer a { color: var(--accent); text-decoration: none; }
 </html>
 `;
 
+// ── 원격 브라우저 · 공용 기억 · 캐글 중계 (Durable Object BrowserRelay) ─────────────────────
+// 피클 · ChatGPT · Claude · Gemini 앱이 MCP browse · kaggle · remember · get_shared_memory 를 부른다.
+//  · browse: 먼저 이 Worker 가 가볍게 받아 본문만 뽑는다(edge). JS 로 그리는 페이지 · 클릭 · 입력 · edge 가 막히면
+//    Durable Object 를 거쳐 오라클 1·2호기의 relay_worker(헤드리스 Chromium)가 연다. 결과는 글 · 링크만, find ·
+//    max_chars 로 더 줄여 넘긴다 — 피클 원격 브라우저(화면 통째)보다 한도를 훨씬 덜 쓴다.
+//  · 오라클은 /relay/connect 로 WebSocket 을 밖으로 연다(인바운드 포트 없음). 쉬는 동안 DO 는 잠들고(hibernation)
+//    오라클의 "ping" 은 자동 응답이라 요청으로 세지 않는다.
+//  · KV 를 쓰지 않는다(무료 쓰기 1,000/일 보호): 캐시 · 하루 횟수 · 메모는 DO 의 SQLite 저장소(무료 플랜 가능).
+//  · 공용 기억 읽기는 공개 저장소의 HOT.md · WARM.md(raw.githubusercontent, 5분 캐시) + 최근 메모(DO).
+const RELAY_JOB_TIMEOUT_MS = 50000;
+const RELAY_CACHE_S = 600;
+const RELAY_CACHE_MAX = 40;
+const RELAY_CACHE_TEXT = 20000;
+const RELAY_DAILY_CAPS = { browse: 400, kaggle_run: 20, kaggle_status: 300 };
+const NOTE_MAX = 1000;
+const NOTES_KEEP = 300;
+const NOTES_SHOW = 12;
+const NOTE_TYPES = ["rule", "decision", "state", "event", "note"];
+const BROWSE_MAX_CHARS = 12000;
+const BROWSE_DEFAULT_CHARS = 3000;
+const BROWSE_LINKS = 25;
+const EDGE_FETCH_BYTES = 400000;
+const BROWSE_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 pickle-4ai";
+const MEMORY_RAW = "https://raw.githubusercontent.com/watersun79-source/ai-token-optimization/main/";
+const MEMORY_WARM_HITS = 12;
+const MEMORY_WARM_RECENT = 8;
+const RELAY_NODE_RE = /^h[12]$/;
+const JS_HINT_RE = /enable javascript|javascript (is )?(required|disabled)|자바스크립트|you need to enable/i;
+
+function dayUtc() { return new Date().toISOString().slice(0, 10); }
+function clampInt(v, lo, hi, dflt) {
+  const n = Math.floor(Number(v));
+  return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : dflt;
+}
+
+function relayStub(env) {
+  if (!env.RELAY) return null;
+  return env.RELAY.get(env.RELAY.idFromName("main"));
+}
+
+async function relayCall(env, path, body) {
+  const stub = relayStub(env);
+  if (!stub) return { ok: false, error: "relay_not_deployed" };
+  const init = body === undefined ? undefined
+    : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
+  const r = await stub.fetch("https://relay" + path, init);
+  try { return await r.json(); } catch (_) { return { ok: false, error: `relay_http_${r.status}` }; }
+}
+
+export class BrowserRelay {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+    this.waiters = new Map();
+    this.busy = new Map();
+    try {
+      if (typeof WebSocketRequestResponsePair !== "undefined") {
+        state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+      }
+    } catch (_) { /* 자동 응답이 없으면 webSocketMessage 가 pong 한다 */ }
+  }
+
+  nodes() {
+    const out = [];
+    for (const ws of this.state.getWebSockets()) {
+      let a = null;
+      try { a = ws.deserializeAttachment(); } catch (_) { a = null; }
+      if (a && a.node) out.push({ ws, a });
+    }
+    return out;
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    try {
+      if (url.pathname === "/connect") return this.connect(request, url);
+      const body = request.method === "POST" ? await request.json().catch(() => ({})) : {};
+      if (url.pathname === "/job") return json(await this.job(body || {}));
+      if (url.pathname === "/note") return json(await this.addNote(body || {}));
+      if (url.pathname === "/notes") return json(await this.notes(body || {}));
+      if (url.pathname === "/status") return json(await this.status());
+    } catch (e) {
+      return json({ ok: false, error: "relay_exception", detail: scrubText(String((e && e.message) || e)).slice(0, 160) }, 500);
+    }
+    return json({ ok: false, error: "not_found" }, 404);
+  }
+
+  connect(request, url) {
+    if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket") {
+      return json({ ok: false, error: "websocket_only" }, 426);
+    }
+    const node = url.searchParams.get("node") || "";
+    if (!RELAY_NODE_RE.test(node)) return json({ ok: false, error: "bad_node" }, 400);
+    for (const { ws, a } of this.nodes()) {
+      if (a.node === node) { try { ws.close(1012, "replaced"); } catch (_) { /* 이미 닫힘 */ } }
+    }
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    this.state.acceptWebSocket(server, [node]);
+    server.serializeAttachment({ node, since: nowSec(), caps: [], mem_mb: null });
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  pick(job, wantRender) {
+    const need = job.startsWith("kaggle") ? "kaggle" : "fetch";
+    const free = (x) => (this.busy.get(x.a.node) || 0);
+    const cands = this.nodes().filter(({ a }) => Array.isArray(a.caps) && a.caps.includes(need));
+    if (!cands.length) return null;
+    const render = (x) => (Array.isArray(x.a.caps) && x.a.caps.includes("render") ? 1 : 0);
+    cands.sort((x, y) => free(x) - free(y)
+      || (wantRender ? render(y) - render(x) : 0)
+      || (Number(y.a.mem_mb) || 0) - (Number(x.a.mem_mb) || 0)
+      || (Number(y.a.since) || 0) - (Number(x.a.since) || 0));
+    return cands[0];
+  }
+
+  async job(body) {
+    const job = String(body.job || "");
+    const args = body.args && typeof body.args === "object" ? body.args : {};
+    if (!Object.prototype.hasOwnProperty.call(RELAY_DAILY_CAPS, job)) return { ok: false, error: "unknown_job" };
+    const t = nowSec();
+    const ck = job === "browse" && !args.actions ? `c:${args.mode || "auto"}:${String(args.url || "").slice(0, 500)}` : null;
+    if (ck && body.fresh !== true) {
+      const c = await this.state.storage.get(ck);
+      if (c && t - c.ts < RELAY_CACHE_S) return { ...c.res, cached: true, cache_age_s: t - c.ts };
+    }
+    const dk = "d:" + dayUtc();
+    const counts = (await this.state.storage.get(dk)) || {};
+    if ((counts[job] || 0) >= RELAY_DAILY_CAPS[job]) return { ok: false, error: "daily_cap", cap: RELAY_DAILY_CAPS[job] };
+    const target = this.pick(job, !!(args.actions || args.mode === "render"));
+    if (!target) return { ok: false, error: "no_worker" };
+    const node = target.a.node;
+    if ((this.busy.get(node) || 0) > 0) return { ok: false, error: "busy", node };
+    const id = crypto.randomUUID();
+    const timeoutMs = clampInt(body.timeout_ms, 1000, RELAY_JOB_TIMEOUT_MS, RELAY_JOB_TIMEOUT_MS);
+    const done = new Promise((resolve) => {
+      const timer = setTimeout(() => { this.waiters.delete(id); resolve({ ok: false, error: "timeout" }); }, timeoutMs);
+      this.waiters.set(id, { resolve, timer });
+    });
+    this.busy.set(node, 1);
+    try {
+      target.ws.send(JSON.stringify({ type: "job", id, job, args }));
+    } catch (_) {
+      const w = this.waiters.get(id);
+      if (w) { clearTimeout(w.timer); this.waiters.delete(id); }
+      this.busy.set(node, 0);
+      return { ok: false, error: "send_failed", node };
+    }
+    const m = await done;
+    this.busy.set(node, 0);
+    const fresh = !Object.keys(counts).length;
+    counts[job] = (counts[job] || 0) + 1;
+    await this.state.storage.put(dk, counts);
+    if (fresh) await this.dropOldDays();
+    const res = m && m.result && typeof m.result === "object" ? { ...m.result } : { ok: !!(m && m.ok), error: m && m.error };
+    res.node = node;
+    if (ck && res.ok) await this.cachePut(ck, res, t);
+    return res;
+  }
+
+  async cachePut(key, res, t) {
+    const slim = { ...res };
+    if (typeof slim.text === "string" && slim.text.length > RELAY_CACHE_TEXT) slim.text = slim.text.slice(0, RELAY_CACHE_TEXT);
+    await this.state.storage.put(key, { ts: t, res: slim });
+    let idx = (await this.state.storage.get("cidx")) || [];
+    idx = idx.filter((k) => k !== key);
+    idx.push(key);
+    while (idx.length > RELAY_CACHE_MAX) await this.state.storage.delete(idx.shift());
+    await this.state.storage.put("cidx", idx);
+  }
+
+  async dropOldDays() {
+    const keep = new Set([0, 1, 2].map((d) => "d:" + new Date(Date.now() - d * 86400000).toISOString().slice(0, 10)));
+    const all = await this.state.storage.list({ prefix: "d:" });
+    for (const k of all.keys()) if (!keep.has(k)) await this.state.storage.delete(k);
+  }
+
+  memoryNode() {
+    const c = this.nodes().filter(({ a }) => Array.isArray(a.caps) && a.caps.includes("memory"));
+    c.sort((x, y) => String(x.a.node).localeCompare(String(y.a.node)));  // 1호기 먼저(피클 큐의 주 호기)
+    return c[0] || null;
+  }
+
+  async addNote(body) {
+    const text = scrubText(String(body.text || "")).replace(/\s+/g, " ").trim().slice(0, NOTE_MAX);
+    if (text.length < 2) return { ok: false, error: "empty" };
+    const type = NOTE_TYPES.includes(body.type) ? body.type : "note";
+    const agent = String(body.agent || "?").replace(/[^a-z0-9_-]/gi, "").slice(0, 12) || "?";
+    const nowMs = Date.now();
+    let idx = (await this.state.storage.get("nidx")) || [];
+    for (const old of idx.slice(-20)) {  // 같은 AI 가 같은 글을 1시간 안에 또 남기면 한 번만
+      const n = await this.state.storage.get("n:" + old);
+      if (n && n.agent === agent && n.text === text && nowMs / 1000 - n.ts < 3600) return { ok: true, id: n.id, duplicate: true };
+    }
+    const id = `${String(nowMs).padStart(13, "0")}-${crypto.randomUUID().slice(0, 6)}`;
+    const note = { id, ts: Math.floor(nowMs / 1000), agent, type, text, delivered: false };
+    await this.state.storage.put("n:" + id, note);
+    idx.push(id);
+    while (idx.length > NOTES_KEEP) await this.state.storage.delete("n:" + idx.shift());
+    await this.state.storage.put("nidx", idx);
+    const target = this.memoryNode();
+    let sent = null;
+    if (target) {
+      try { target.ws.send(JSON.stringify({ type: "memory", notes: [note] })); sent = target.a.node; } catch (_) { sent = null; }
+    }
+    return { ok: true, id, type, sent_to: sent };
+  }
+
+  async notes(body) {
+    const limit = clampInt(body.limit, 1, 50, NOTES_SHOW);
+    const idx = (await this.state.storage.get("nidx")) || [];
+    const out = [];
+    for (const id of idx.slice(-limit).reverse()) {
+      const n = await this.state.storage.get("n:" + id);
+      if (n) out.push(n);
+    }
+    return { ok: true, total: idx.length, notes: out };
+  }
+
+  async flushNotes(ws) {
+    const idx = (await this.state.storage.get("nidx")) || [];
+    const pend = [];
+    for (const id of idx.slice(-60)) {
+      const n = await this.state.storage.get("n:" + id);
+      if (n && !n.delivered) pend.push(n);
+    }
+    if (pend.length) { try { ws.send(JSON.stringify({ type: "memory", notes: pend.slice(-20) })); } catch (_) { /* 다음 hello 에 */ } }
+  }
+
+  async status() {
+    const counts = (await this.state.storage.get("d:" + dayUtc())) || {};
+    const idx = (await this.state.storage.get("nidx")) || [];
+    return {
+      ok: true,
+      nodes: this.nodes().map(({ a }) => ({ node: a.node, caps: a.caps || [], mem_mb: a.mem_mb ?? null, since: a.since ?? null,
+        busy: (this.busy.get(a.node) || 0) > 0 })),
+      today: counts, caps: RELAY_DAILY_CAPS, notes: idx.length,
+    };
+  }
+
+  async webSocketMessage(ws, message) {
+    if (typeof message !== "string") return;
+    if (message === "ping") { try { ws.send("pong"); } catch (_) { /* 닫힘 */ } return; }
+    let m;
+    try { m = JSON.parse(message); } catch (_) { return; }
+    if (!m || typeof m !== "object") return;
+    let a = {};
+    try { a = ws.deserializeAttachment() || {}; } catch (_) { a = {}; }
+    if (m.type === "hello") {
+      const caps = Array.isArray(m.caps) ? m.caps.filter((c) => typeof c === "string").slice(0, 8).map((c) => c.slice(0, 12)) : [];
+      ws.serializeAttachment({ ...a, caps, mem_mb: Number.isFinite(m.mem_mb) ? m.mem_mb : null,
+        code: String(m.code || "").slice(0, 16), hello: nowSec() });
+      if (caps.includes("memory")) await this.flushNotes(ws);
+      return;
+    }
+    if (m.type === "result") {
+      if (Number.isFinite(m.mem_mb)) ws.serializeAttachment({ ...a, mem_mb: m.mem_mb });
+      const id = String(m.id || "");
+      const w = this.waiters.get(id);
+      if (w) { clearTimeout(w.timer); this.waiters.delete(id); w.resolve(m); }
+      return;
+    }
+    if (m.type === "memory_ack" && Array.isArray(m.ids)) {
+      for (const id of m.ids.slice(0, 50)) {
+        const key = "n:" + String(id).slice(0, 40);
+        const n = await this.state.storage.get(key);
+        if (n && !n.delivered) { n.delivered = true; n.delivered_to = String(m.node || a.node || "").slice(0, 4); await this.state.storage.put(key, n); }
+      }
+    }
+  }
+
+  async webSocketClose(ws) { try { ws.close(1000, "bye"); } catch (_) { /* 이미 닫힘 */ } }
+  async webSocketError(ws) { try { ws.close(1011, "error"); } catch (_) { /* 이미 닫힘 */ } }
+}
+
+// ── edge 받기 · HTML → 글 ───────────────────────────────────────────────────────────
+function decodeEntities(s) {
+  const named = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " ", middot: "·", hellip: "…", ndash: "–", mdash: "—", copy: "©", rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“" };
+  return s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) => {
+    if (e[0] === "#") {
+      const n = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      return Number.isFinite(n) && n > 0 && n < 0x110000 ? String.fromCodePoint(n) : m;
+    }
+    return named[e.toLowerCase()] ?? m;
+  });
+}
+
+function tidyText(s) {
+  return s.replace(/[ \t\f\v ​]+/g, " ").replace(/ *\n */g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function htmlToText(html, base) {
+  const title = decodeEntities(((html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || "").replace(/\s+/g, " ").trim()).slice(0, 200);
+  let s = html.replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<(script|style|noscript|svg|template|iframe|object|canvas|head)\b[\s\S]*?<\/\1\s*>/gi, " ");
+  const links = [];
+  const seen = new Set();
+  s.replace(/<a\b[^>]*?href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (m, href, inner) => {
+    if (links.length >= 80 || /^(#|javascript:|mailto:|tel:)/i.test(href)) return m;
+    let abs;
+    try { abs = new URL(decodeEntities(href), base).toString(); } catch (_) { return m; }
+    const t = decodeEntities(inner.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim().slice(0, 100);
+    if (t && !seen.has(abs)) { seen.add(abs); links.push([t, abs]); }
+    return m;
+  });
+  s = s.replace(/<(br|hr)\b[^>]*>/gi, "\n")
+    .replace(/<li\b[^>]*>/gi, "\n- ")
+    .replace(/<h[1-3]\b[^>]*>/gi, "\n# ")
+    .replace(/<\/?(p|div|section|article|main|header|footer|nav|aside|ul|ol|li|table|tr|h[1-6]|pre|blockquote|form|dl|dt|dd|figure|figcaption|details|summary)\b[^>]*>/gi, "\n")
+    .replace(/<[^>]+>/g, " ");
+  return { title, text: tidyText(decodeEntities(s)), links };
+}
+
+function edgeUrlOk(url) {
+  let u;
+  try { u = new URL(url); } catch (_) { return false; }
+  if (u.protocol !== "https:" && u.protocol !== "http:") return false;
+  if (u.username || u.password) return false;
+  const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) return false;
+  if (/^(127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(h)) return false;
+  if (h === "::1" || /^f[cd]/.test(h) || /^fe80:/.test(h)) return false;
+  return true;
+}
+
+async function edgeFetch(url) {
+  const t0 = Date.now();
+  let r;
+  try {
+    r = await fetch(url, {
+      redirect: "follow",
+      headers: { "user-agent": BROWSE_UA, accept: "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.3", "accept-language": "ko,en;q=0.8" },
+      cf: { cacheTtl: 300 },
+    });
+  } catch (e) {
+    return { ok: false, error: "edge_fetch:" + String((e && e.message) || e).slice(0, 80) };
+  }
+  const ctype = (r.headers.get("content-type") || "").toLowerCase();
+  const chunks = [];
+  let size = 0;
+  if (r.body) {
+    const reader = r.body.getReader();
+    while (size < EDGE_FETCH_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      size += value.byteLength;
+    }
+    try { await reader.cancel(); } catch (_) { /* 끝 */ }
+  }
+  const buf = new Uint8Array(Math.min(size, EDGE_FETCH_BYTES));
+  let off = 0;
+  for (const c of chunks) {
+    const take = Math.min(c.byteLength, buf.length - off);
+    buf.set(c.subarray(0, take), off);
+    off += take;
+    if (off >= buf.length) break;
+  }
+  const head = new TextDecoder().decode(buf.subarray(0, 2048));  // 메타 charset 찾기 — ASCII 라 utf-8 로 충분
+  const cs = ((ctype.match(/charset=([\w-]+)/) || head.match(/<meta[^>]+charset=["']?([\w-]+)/i) || [])[1] || "utf-8").toLowerCase();
+  let dec;
+  try { dec = new TextDecoder(cs); } catch (_) { dec = new TextDecoder("utf-8"); }
+  const body = dec.decode(buf);
+  const base = { ok: true, status: r.status, final_url: r.url || url, via: "edge", ms: Date.now() - t0, source_truncated: size > EDGE_FETCH_BYTES };
+  if (ctype.includes("html") || (!ctype && /^\s*<(!doctype|html)/i.test(body))) {
+    const out = htmlToText(body, r.url || url);
+    return { ...base, ...out, js_hint: JS_HINT_RE.test(body.slice(0, 200000)) && out.text.length < 1500,
+      app_shell: out.text.length < 300 && /<script\b/i.test(body) };
+  }
+  if (ctype.startsWith("text/") || ctype.includes("json") || ctype.includes("xml")) {
+    return { ...base, title: "", text: tidyText(body), links: [] };
+  }
+  return { ok: false, error: `unsupported_type:${ctype.split(";")[0] || "?"}`, status: r.status };
+}
+
+function needsOracle(res) {
+  if (!res || !res.ok) return true;
+  if (res.status >= 400) return true;
+  return !!res.js_hint || !!res.app_shell || !(res.text || "").trim();  // 짧아도 스크립트 없는 정적 페이지는 edge 로 끝
+}
+
+function findLines(text, find) {
+  const terms = String(find).toLowerCase().split(/\s*[|,]\s*|\s+/).filter((x) => x.length >= 1).slice(0, 10);
+  if (!terms.length) return { text, matched: null };
+  const lines = text.split("\n");
+  const keep = new Set();
+  let matched = 0;
+  lines.forEach((ln, i) => {
+    const low = ln.toLowerCase();
+    if (terms.some((t) => low.includes(t))) {
+      matched++;
+      for (const j of [i - 1, i, i + 1]) if (j >= 0 && j < lines.length) keep.add(j);
+    }
+  });
+  const out = [];
+  let prev = -2;
+  for (const i of [...keep].sort((a, b) => a - b)) {
+    if (i !== prev + 1 && out.length) out.push("…");
+    if (lines[i].trim()) out.push(lines[i]);
+    prev = i;
+  }
+  return { text: out.join("\n"), matched, terms };
+}
+
+const BROWSE_HINTS = {
+  unauthorized: "슬롯 토큰(arguments.token 또는 Authorization: Bearer)이 필요하다",
+  no_worker: "오라클 중계가 붙어 있지 않다 — 1호기 회차(10분)가 relay_worker 를 다시 띄운다. 잠시 뒤 다시",
+  relay_not_deployed: "Worker 에 BrowserRelay(Durable Object)가 아직 배포되지 않았다",
+  busy: "오라클이 다른 페이지를 여는 중 — 몇 초 뒤 다시",
+  timeout: "50초 안에 못 열었다 — mode:fetch 로 가볍게, 또는 잠시 뒤 다시",
+  daily_cap: "오늘 중계 상한에 닿았다(UTC 자정 초기화)",
+  browser_missing: "Chromium 설치 중 — 가벼운 받기(mode:fetch)는 된다",
+};
+
+function browseHint(err) {
+  const key = String(err || "").split(":")[0];
+  return BROWSE_HINTS[key] || (key === "blocked" ? "사설망 · 메타데이터 주소는 열지 않는다" : undefined);
+}
+
+function browseResult(res, args, url) {
+  if (!res || !res.ok) {
+    const err = (res && res.error) || "failed";
+    return toolResult({ ok: false, error: err, hint: browseHint(err), url }, true);
+  }
+  const max = clampInt(args.max_chars, 200, BROWSE_MAX_CHARS, BROWSE_DEFAULT_CHARS);
+  let body = res.text || "";
+  const total = body.length;
+  let f = { matched: null };
+  if (args.find) { f = findLines(body, args.find); body = f.text; }
+  const shown = body.slice(0, max);
+  const meta = [`${res.final_url || url}`, `${res.status ?? "?"}`, `${res.via || "?"}${res.node ? "@" + res.node : ""}`];
+  if (res.cached) meta.push(`캐시 ${res.cache_age_s ?? 0}s`);
+  const lines = [`# ${res.title || "(제목 없음)"}`, meta.join(" · ")];
+  if (res.note) lines.push(`참고: ${res.note}`);
+  if (f.matched !== null) lines.push(`find: ${f.matched}줄 일치`);
+  let out = lines.join("\n") + "\n\n" + (shown || (f.matched === 0 ? "(일치하는 줄 없음)" : "(본문 없음)"));
+  if (body.length > max) out += `\n\n[${body.length}자 중 ${max}자 — find 나 max_chars 로 좁혀라]`;
+  else if (f.matched !== null && total > body.length) out += `\n\n[전체 ${total}자 중 일치 줄만]`;
+  if (args.links && Array.isArray(res.links)) {
+    let links = res.links;
+    if (f.terms) links = links.filter(([t, h]) => f.terms.some((x) => `${t} ${h}`.toLowerCase().includes(x)));
+    out += "\n\n링크:\n" + links.slice(0, BROWSE_LINKS).map(([t, h]) => `- ${t} → ${h}`).join("\n");
+  }
+  if (Array.isArray(res.actions_done) && res.actions_done.length) out += `\n\n동작: ${res.actions_done.join(", ")}`;
+  return { content: [{ type: "text", text: out }], isError: false };
+}
+
+function relayAgent(request, env, args) {
+  const headerTok = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+  const argTok = typeof args.token === "string" ? args.token.trim() : "";
+  const tok = headerTok || argTok;
+  if (!tok) return null;
+  const agent = agentForToken(`Bearer ${tok}`, env);
+  if (agent) return agent;
+  if (tokenOk(`Bearer ${tok}`, env.FOURAI_ORACLE_TOKEN)) return "oracle";
+  return null;
+}
+
+async function toolBrowse(args, request, env) {
+  if (!relayAgent(request, env, args)) return browseResult({ ok: false, error: "unauthorized" }, args, "");
+  const url = String(args.url || "").trim();
+  if (!/^https?:\/\//i.test(url) || url.length > 2000) return browseResult({ ok: false, error: "bad_url" }, args, url);
+  if (!edgeUrlOk(url)) return browseResult({ ok: false, error: "blocked:private" }, args, url);
+  const mode = ["auto", "fetch", "render"].includes(args.mode) ? args.mode : "auto";
+  const actions = Array.isArray(args.actions) && args.actions.length ? args.actions.slice(0, 8) : null;
+  let edge = null;
+  if (!actions && mode !== "render") {
+    edge = await edgeFetch(url);
+    if (edge.ok && (mode === "fetch" ? edge.status < 400 : !needsOracle(edge))) return browseResult(edge, args, url);
+  }
+  const relayed = await relayCall(env, "/job", {
+    job: "browse", args: { url, mode: actions ? "render" : mode, ...(actions ? { actions } : {}) }, fresh: args.fresh === true,
+  });
+  if (relayed.ok) return browseResult(relayed, args, url);
+  if (edge && edge.ok) return browseResult({ ...edge, note: `오라클 중계 ${relayed.error} — edge 결과` }, args, url);
+  return browseResult(relayed.error === "relay_not_deployed" && edge ? edge : relayed, args, url);
+}
+
+async function rawMemory(name) {
+  try {
+    const r = await fetch(MEMORY_RAW + name, { cf: { cacheTtl: 300, cacheEverything: true } });
+    return r.ok ? await r.text() : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function kst(ts) {
+  return new Date((Number(ts) + 9 * 3600) * 1000).toISOString().slice(5, 16).replace("T", " ");
+}
+
+async function sharedMemory(env, query, maxChars) {
+  const [hot, warm, notes] = await Promise.all([
+    rawMemory("HOT.md"), rawMemory("WARM.md"), env.RELAY ? relayCall(env, "/notes", { limit: NOTES_SHOW }) : null,
+  ]);
+  const entries = (warm || "").split("\n").filter((l) => /^W-\d+\|/.test(l));
+  const q = String(query || "").trim().toLowerCase();
+  let warmTitle, picked;
+  if (q) {
+    const terms = q.split(/\s+/).filter(Boolean).slice(0, 8);
+    picked = entries.map((l, i) => ({ l, i, s: terms.filter((t) => l.toLowerCase().includes(t)).length }))
+      .filter((x) => x.s > 0).sort((a, b) => b.s - a.s || b.i - a.i).slice(0, MEMORY_WARM_HITS).map((x) => x.l);
+    warmTitle = `## 색인(WARM) 검색 "${clip(query, 60)}" — ${picked.length}건`;
+  } else {
+    picked = entries.slice(-MEMORY_WARM_RECENT);
+    warmTitle = `## 색인(WARM) 최근 ${picked.length}건 (전체 ${entries.length} — query 로 찾는다)`;
+  }
+  const warmLines = picked.map((l) => { const p = l.split("|"); return `- ${p[0]} ${String(p[1] || "").slice(0, 10)} ${p[2]}: ${p[3]}`; });
+  const parts = [
+    "# 4-AI 공용 기억",
+    "어느 AI · 앱이든 같은 기억이다. 대화 시작 때 한 번 읽고, 사용자의 새 지시 · 결정은 remember 로 남긴다.",
+    "## 지금(HOT)", hot ? hot.trim() : "(HOT.md 를 못 읽었다)",
+    warmTitle, warmLines.join("\n") || "(없음)",
+  ];
+  if (notes && notes.ok) {
+    const nl = (notes.notes || []).map((n) => `- [${kst(n.ts)} ${n.agent}·${n.type}${n.delivered ? "" : " ·피클 대기"}] ${n.text}`);
+    parts.push(`## 최근 메모(remember) ${nl.length}/${notes.total}`, nl.join("\n") || "(없음)");
+  }
+  let text = parts.join("\n\n");
+  const max = clampInt(maxChars, 500, 20000, 6000);
+  if (text.length > max) text = text.slice(0, max) + "\n…(잘림 — query 로 좁혀라)";
+  return { ok: !!hot, text, warm_total: entries.length, notes_total: notes && notes.ok ? notes.total : null };
+}
+
+async function toolGetSharedMemory(args, env) {
+  const m = await sharedMemory(env, args.query, args.max_chars);
+  return { content: [{ type: "text", text: m.text }], isError: !m.ok };
+}
+
+async function toolRemember(args, request, env) {
+  const agent = relayAgent(request, env, args);
+  if (!agent) return toolResult({ ok: false, error: "unauthorized", hint: BROWSE_HINTS.unauthorized }, true);
+  const res = await relayCall(env, "/note", { text: args.text, type: args.type, agent });
+  if (res.ok) res.next = "다른 AI 는 get_shared_memory 로 바로 본다. 피클이 정식 기억(HOT · WARM)에 옮긴다.";
+  return toolResult(res, !res.ok);
+}
+
+async function toolKaggle(args, request, env) {
+  if (!relayAgent(request, env, args)) return toolResult({ ok: false, error: "unauthorized", hint: BROWSE_HINTS.unauthorized }, true);
+  const action = args.action === "status" ? "status" : "run";
+  const body = action === "run"
+    ? { job: "kaggle_run", args: { code: String(args.code || "").slice(0, 100000), gpu: args.gpu === true, internet: args.internet !== false } }
+    : { job: "kaggle_status", args: { slug: String(args.slug || "").slice(0, 120) } };
+  const res = await relayCall(env, "/job", body);
+  if (!res.ok && !res.hint) res.hint = browseHint(res.error);
+  return toolResult(res, !res.ok);
+}
+
+const MEMORY_SETUP = `# 4-AI 공용 기억 — 앱 연결
+
+읽기(인증 없음): ${HUB_URL}/memory  (?q=검색어)
+MCP: ${HUB_URL}/mcp  — get_shared_memory · remember · browse · kaggle
+
+## 앱별 지침에 넣을 문장(ChatGPT 맞춤 지침 · Gemini Gem · Claude 프로젝트 지침)
+대화를 시작하면 ${HUB_URL}/memory 를 먼저 읽고 그 기억대로 답한다.
+사용자가 새 지시 · 결정을 말하면 MCP remember 로 남긴다(MCP 가 없는 앱은 다음 대화에서 피클에게 전한다).
+웹 확인은 MCP browse 를 쓰고 find 로 필요한 줄만 받는다.
+개인정보(전화 · 주민번호 · 카드 · 이메일 · 주소)는 기억에 쓰지 않는다.
+`;
+
 async function route(request, env) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
@@ -1424,6 +2074,33 @@ async function route(request, env) {
 
     // ── MCP 원격 서버 ──────────────────────────────────────────────────
     if (path === "/mcp") return handleMcp(request, env);
+
+    // ── 원격 브라우저 중계 · 공용 기억 ─────────────────────────────────────
+    if (path === "/relay/connect") {
+      const auth = request.headers.get("authorization");
+      if (!tokenOk(auth, env.FOURAI_ORACLE_TOKEN) && !tokenOk(auth, env.HUB_TOKEN)) return json({ error: "unauthorized" }, 401);
+      const stub = relayStub(env);
+      if (!stub) return json({ ok: false, error: "relay_not_deployed" }, 404);
+      return stub.fetch(new Request("https://relay/connect" + url.search, request));
+    }
+    if (path === "/relay/status") return json(await relayCall(env, "/status"));
+    if (path === "/memory") {
+      const m = await sharedMemory(env, url.searchParams.get("q") || "", url.searchParams.get("max") || 8000);
+      if (url.searchParams.get("format") === "json") return json(m, m.ok ? 200 : 502);
+      return new Response(m.text, { status: m.ok ? 200 : 502, headers: { "content-type": "text/markdown; charset=utf-8", "cache-control": "no-store", "access-control-allow-origin": "*" } });
+    }
+    if (path === "/memory/setup") return new Response(MEMORY_SETUP, { headers: { "content-type": "text/markdown; charset=utf-8" } });
+    if (path === "/memory/note") {
+      if (request.method !== "POST") return json({ error: "use POST" }, 405);
+      const raw = await request.text();
+      if (raw.length > 4096) return json({ error: "too_large" }, 413);
+      let body = {};
+      try { body = JSON.parse(raw); } catch (_) { return json({ error: "bad_json" }, 400); }
+      const agent = relayAgent(request, env, {});
+      if (!agent) return json({ error: "unauthorized" }, 401);
+      const res = await relayCall(env, "/note", { text: body.text, type: body.type, agent });
+      return json(res, res.ok ? 200 : (res.error === "relay_not_deployed" ? 503 : 400));
+    }
 
     // ── 4-AI 통합 협업 허브 ─────────────────────────────────────────────
     if (path === "/4ai/health") {

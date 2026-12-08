@@ -33,6 +33,9 @@ TOKEN_FILE = ROOT / ".hub-token"
 WRANGLER = ROOT / "worker" / "wrangler.toml"
 NAME = "pickle-fleet-hub"
 _OFF = ("off", "none", "-")
+# 원격 브라우저 · 공용 기억 메모 중계(Durable Object). 무료 플랜은 SQLite 저장소 클래스만 — 처음 한 번 이주가 필요하다.
+RELAY_CLASS = "BrowserRelay"
+RELAY_TAG = "v1-relay"
 
 
 def call(method: str, path: str, token: str, body=None, ctype="application/json", raw: bytes | None = None):
@@ -93,6 +96,27 @@ def live_vars(acct: str, token: str) -> dict:
     return out
 
 
+def live_migration_tag(acct: str, token: str):
+    """올라가 있는 스크립트의 Durable Object 이주 태그. 스크립트가 없으면 "", 못 읽으면 None."""
+    st, res = call("GET", f"/accounts/{acct}/workers/scripts", token)
+    if st != 200 or not isinstance(res, dict):
+        return None
+    for item in res.get("result") or []:
+        if isinstance(item, dict) and item.get("id") == NAME:
+            return item.get("migration_tag") or ""
+    return ""
+
+
+def relay_metadata(tag) -> dict | None:
+    """이주 태그가 RELAY_TAG 가 아니면 SQLite 클래스 만들기 이주를 붙인다(한 번만)."""
+    if tag == RELAY_TAG:
+        return None
+    mig = {"new_tag": RELAY_TAG, "new_sqlite_classes": [RELAY_CLASS]}
+    if tag:
+        mig["old_tag"] = tag
+    return mig
+
+
 def pick_var(name: str, given, live: dict, default: str) -> tuple[str, str]:
     """(값, 출처) — 명시값 > 지금 올라가 있는 값(비어 있지 않을 때) > wrangler.toml 기본값.
     예전에는 명시값이 없으면 빈 값을 올려, --code-only 재배포마다 RENDER_URL 이 지워졌다."""
@@ -114,6 +138,8 @@ def main() -> int:
                     help="/4ai/v1/chat/completions 하루 상한. 안 주면 지금 값을 유지, 처음이면 wrangler.toml 값")
     ap.add_argument("--code-only", action="store_true",
                     help="스크립트 · 바인딩 · cron 만 올린다. 기존 시크릿(HUB_TOKEN · FOURAI_*)은 건드리지 않는다")
+    ap.add_argument("--no-relay", action="store_true",
+                    help="원격 브라우저 중계(Durable Object BrowserRelay) 바인딩 없이 올린다")
     ap.add_argument("--new-hub-token", action="store_true",
                     help="처음 배포일 때만: .hub-token 이 없으면 새 HUB_TOKEN 을 만든다")
     args = ap.parse_args()
@@ -193,11 +219,27 @@ def main() -> int:
         # 이미 저장된 시크릿은 새 버전에도 그대로 둔다 — 다시 넣지 않아도 끊기지 않는다.
         "keep_bindings": ["secret_text", "secret_key"],
     }
-    body, ctype = multipart(
-        {"metadata": (json.dumps(metadata), "application/json")},
-        {"index.js": ("index.js", SCRIPT.read_bytes(), "application/javascript+module")},
-    )
-    st, res = call("PUT", f"/accounts/{acct}/workers/scripts/{NAME}", token, ctype=ctype, raw=body)
+    if not args.no_relay:
+        metadata["bindings"].append({"type": "durable_object_namespace", "name": "RELAY", "class_name": RELAY_CLASS})
+        mig = relay_metadata(live_migration_tag(acct, token))
+        if mig:
+            metadata["migrations"] = mig
+        print(f"중계 DO: {RELAY_CLASS} (이주 {'추가 ' + mig['new_tag'] if mig else '이미 적용'})")
+
+    def upload(meta):
+        body, ctype = multipart(
+            {"metadata": (json.dumps(meta), "application/json")},
+            {"index.js": ("index.js", SCRIPT.read_bytes(), "application/javascript+module")},
+        )
+        return call("PUT", f"/accounts/{acct}/workers/scripts/{NAME}", token, ctype=ctype, raw=body)
+
+    st, res = upload(metadata)
+    if (st != 200 or not res.get("success")) and "migrations" in metadata \
+            and "migration" in json.dumps(res, ensure_ascii=False).lower():
+        # 태그를 못 읽어 이미 적용된 이주를 또 붙였을 때 — 이주 없이 한 번 더
+        print("이주가 이미 적용된 것 같다 — 이주 없이 다시 올린다")
+        metadata.pop("migrations")
+        st, res = upload(metadata)
     if st != 200 or not res.get("success"):
         print(f"업로드 실패 {st} {json.dumps(res, ensure_ascii=False)[:1200]}", file=sys.stderr)
         return 1

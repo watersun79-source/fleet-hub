@@ -27,8 +27,9 @@ TOML_URL = "https://pickle-fleet-view.onrender.com"
 
 
 class FakeApi:
-    def __init__(self, live_bindings=None, settings_status=200):
+    def __init__(self, live_bindings=None, settings_status=200, tag=None):
         self.live = live_bindings
+        self.tag = tag
         self.settings_status = settings_status
         self.calls = []
 
@@ -40,16 +41,21 @@ class FakeApi:
             return 200, {"result": {"subdomain": "sub"}}
         if "storage/kv/namespaces" in path:
             return 200, {"result": [{"title": "FLEET_KV", "id": "kv1"}]}
+        if path.endswith("/workers/scripts") and method == "GET":
+            return 200, {"success": True, "result": [{"id": cfd.NAME, "migration_tag": self.tag}] if self.tag is not None else []}
         if path.endswith("/settings") and method == "GET":
             if self.live is None:
                 return 404, {"success": False, "errors": [{"message": "not found"}]}
             return self.settings_status, {"success": True, "result": {"bindings": self.live}}
         return 200, {"success": True, "result": {}}
 
-    def uploaded(self) -> dict:
+    def metadata(self) -> dict:
         raw = [c[3] for c in self.calls if c[0] == "PUT" and c[1].endswith(f"/scripts/{cfd.NAME}")][0]
         meta = raw.split(b'name="metadata"')[1].split(b"\r\n\r\n", 1)[1].split(b"\r\n--", 1)[0]
-        return {b["name"]: b for b in json.loads(meta)["bindings"]}
+        return json.loads(meta)
+
+    def uploaded(self) -> dict:
+        return {b["name"]: b for b in self.metadata()["bindings"]}
 
     def secret_puts(self) -> int:
         return sum(1 for c in self.calls if c[1].endswith("/secrets"))
@@ -144,6 +150,29 @@ class CfDeployVars(unittest.TestCase):
         self.assertEqual(b["AI"]["type"], "ai")
         cron = [c for c in api.calls if c[1].endswith("/schedules")][0][2]
         self.assertEqual(cron, [{"cron": "*/10 * * * *"}])
+
+
+    def test_relay_durable_object_binding_and_first_migration(self):
+        api = FakeApi([])  # 스크립트 목록에 아직 이주 태그가 없다
+        self.deploy(api)
+        b = api.uploaded()
+        self.assertEqual(b["RELAY"], {"type": "durable_object_namespace", "name": "RELAY", "class_name": "BrowserRelay"})
+        self.assertEqual(api.metadata()["migrations"], {"new_tag": "v1-relay", "new_sqlite_classes": ["BrowserRelay"]})
+
+    def test_relay_migration_only_once_and_chains_old_tag(self):
+        api = FakeApi([], tag="v1-relay")
+        self.deploy(api)
+        self.assertNotIn("migrations", api.metadata())
+        self.assertIn("RELAY", api.uploaded())
+        api = FakeApi([], tag="v0")
+        self.deploy(api)
+        self.assertEqual(api.metadata()["migrations"]["old_tag"], "v0")
+
+    def test_no_relay_flag(self):
+        api = FakeApi([])
+        self.deploy(api, "--no-relay")
+        self.assertNotIn("RELAY", api.uploaded())
+        self.assertNotIn("migrations", api.metadata())
 
 
 if __name__ == "__main__":
