@@ -31,6 +31,8 @@
 | 항목 | 값 |
 |---|---|
 | 공개 읽기 | `https://pickle-fleet-hub.watersun79.workers.dev/4ai/state` · `/4ai/guide` · `/4ai/health` · `/4ai/history?n=5` · `/4ai/brief`(감시용 한 장, 다음 배포부터) |
+| 모바일 관제 | `/4ai/dash` — 밝은 iOS 카드 화면(라운드 · 1·2호기 CPU/메모리/디스크/시험 · 오늘 무료 몫 소진율 · 자가 치유 · 피클 인수인계, 60초 갱신). 숫자는 `/4ai/dash.json`(KV 읽기만) |
+| 피클 받기 | `POST /4ai/pickle/ack {node, seq}` (Bearer `FOURAI_TOKEN_PICKLE` 또는 오라클 토큰) · MCP `ack_pickle_inbox` — `/4ai/health` 의 `pickle_ack` 로 오라클이 그 순번까지 지운다 |
 | 제출 | `POST /4ai/submit` (슬롯별 Bearer 토큰) — 본문 16KB, claims 1~20, 저장 전 PII 치환 |
 | 오라클 전용 | `GET /4ai/inbox?ack=1` · `POST /4ai/state` · `POST /4ai/guide` (Bearer `FOURAI_ORACLE_TOKEN`) |
 | 순서 | 1 ChatGPT → 2 Claude → 3 Gemini → 4 피클 (오케스트레이터가 최종 합의·보상 확정) |

@@ -225,8 +225,8 @@ check("mcp OPTIONS 204 + CORS", r.status === 204 && r.headers.get("access-contro
 
 r = await worker.fetch(new Request(base + "/mcp"), fenv);
 j = await r.json();
-check("mcp GET 안내(200, 405 아님)", r.status === 200 && String(j.transport).includes("streamable") && j.tools.length === 5, JSON.stringify(j).slice(0, 300));
-check("mcp GET 5도구 이름", j.tools.map((t) => t.name).join(",") === "get_4ai_state,get_4ai_guide,get_fleet_status,submit_4ai_turn,get_4ai_brief");
+check("mcp GET 안내(200, 405 아님)", r.status === 200 && String(j.transport).includes("streamable") && j.tools.length === 6, JSON.stringify(j).slice(0, 300));
+check("mcp GET 6도구 이름", j.tools.map((t) => t.name).join(",") === "get_4ai_state,get_4ai_guide,get_fleet_status,submit_4ai_turn,get_4ai_brief,ack_pickle_inbox");
 
 r = await mcpPost(rpc(1, "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "0" } }));
 j = await r.json();
@@ -246,7 +246,7 @@ check("mcp notifications/initialized 202 본문없음", r.status === 202 && (awa
 
 r = await mcpPost(rpc(4, "tools/list"));
 j = await r.json();
-check("mcp tools/list 5개", j.result.tools.length === 5);
+check("mcp tools/list 6개", j.result.tools.length === 6);
 check("mcp tools/list 스키마", j.result.tools.every((t) => t.name && t.description && t.inputSchema && t.inputSchema.type === "object"));
 check("mcp submit 도구는 token 인자", JSON.stringify(j.result.tools.find((t) => t.name === "submit_4ai_turn").inputSchema).includes("token"));
 
@@ -314,6 +314,90 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   if (saved === null) fenv.FLEET_KV._m.delete("4ai:state"); else await fenv.FLEET_KV.put("4ai:state", saved);
 }
 
+// 자가 치유(auto_healed) · 피클 인수인계(pickle_inbox) · 받기(ack) · 모바일 대시보드(/4ai/dash)
+{
+  const saved = await fenv.FLEET_KV.get("4ai:state");
+  const savedAck = await fenv.FLEET_KV.get("4ai:pickle_ack");
+  await fenv.FLEET_KV.put("4ai:state", JSON.stringify({
+    round_id: "r-heal", pipeline_at: new Date().toISOString(), rl_4ai_reward: 7.5, reward_max: 9,
+    pipeline: { order: ["chatgpt", "claude", "gemini", "pickle"], status: "running", progress: "2/4", current: "gemini", question: "q",
+      turns: [{ agent: "chatgpt", status: "skipped", skip_reason: "backoff;skip_now", completed_at: "2026-12-08T18:00:00+09:00" },
+              { agent: "claude", status: "done", completed_at: "2026-12-08T18:10:00+09:00" },
+              { agent: "gemini", status: "waiting" }, { agent: "pickle", status: "waiting" }] },
+    hub: {
+      quota: { claude_routine_runs: { used: 5, limit: 22, state: "green" } },
+      heal: { count_24h: { bridge_timeout: 2 }, recurring: ["bridge_timeout"], flags: { bridge_backoff: "2026-12-08T10:00:00+00:00" },
+              last: [1, 2, 3, 4, 5].map((i) => ({ at: "2026-12-08T09:0" + i + ":00+00:00", code: "bridge_timeout", action: "bridge_backoff:10m", ok: true, n: 1 })) },
+      pickle_inbox: { node: "h1", pending: 9, by_level: { info: 8, critical: 1 }, ack_upto: 6, acked: 0, dropped: 0,
+                      items: [{ seq: 1, at: "2026-12-08T09:00:00+00:00", kind: "heal", level: "info", text: "x", n: 1 }],
+                      urgent: [{ seq: 9, at: "2026-12-08T09:30:00+00:00", kind: "doctor", level: "critical", text: "y", n: 1 }] },
+    },
+  }));
+  r = await worker.fetch(new Request(base + "/4ai/brief"), fenv);
+  j = await r.json();
+  check("brief auto_healed: 수 · 되풀이 · 깃발 · 마지막 3건", j.auto_healed && j.auto_healed.count_24h.bridge_timeout === 2 &&
+    j.auto_healed.recurring[0] === "bridge_timeout" && !!j.auto_healed.flags.bridge_backoff && j.auto_healed.last.length === 3, JSON.stringify(j.auto_healed));
+  check("brief pickle_inbox + 받기 안내", j.pickle_inbox && j.pickle_inbox.pending === 9 && j.pickle_inbox.ack_received === null &&
+    j.pickle_inbox.ack_hint.includes('seq: 6') && j.pickle_inbox.urgent[0].level === "critical", JSON.stringify(j.pickle_inbox));
+
+  const ackPost = (body, tok) => worker.fetch(new Request(base + "/4ai/pickle/ack", {
+    method: "POST", headers: tok ? { authorization: `Bearer ${tok}` } : {}, body: JSON.stringify(body),
+  }), fenv);
+  r = await ackPost({ node: "h1", seq: 3 });
+  check("ack 토큰 없으면 401", r.status === 401);
+  r = await ackPost({ node: "h1", seq: 3 }, "agent-chatgpt-1");
+  check("ack 피클 아닌 슬롯은 401", r.status === 401);
+  r = await ackPost({ node: "h9", seq: 3 }, "agent-pickle-1");
+  check("ack 잘못된 호기 400", r.status === 400);
+  r = await ackPost({ node: "h1", seq: 0 }, "agent-pickle-1");
+  check("ack 잘못된 순번 400", r.status === 400);
+  r = await ackPost({ node: "h1", seq: 3 }, "agent-pickle-1");
+  j = await r.json();
+  check("ack 저장", r.status === 200 && j.stored === true && j.seq === 3 && JSON.parse(fenv.FLEET_KV._m.get("4ai:pickle_ack")).h1 === 3, JSON.stringify(j));
+  let size0 = fenv.FLEET_KV._m.get("4ai:pickle_ack");
+  r = await ackPost({ node: "h1", seq: 2 }, "agent-pickle-1");
+  j = await r.json();
+  check("ack 낮거나 같은 순번은 다시 쓰지 않는다", j.stored === false && fenv.FLEET_KV._m.get("4ai:pickle_ack") === size0);
+  r = await ackPost({ node: "h1", seq: 9 }, "agent-pickle-1");
+  j = await r.json();
+  check("ack 공개 묶음 밖(9 > ack_upto 6)은 6으로 — 보지 못한 항목을 지우지 않게", j.seq === 6 && j.capped === true && j.stored === true, JSON.stringify(j));
+  r = await ackPost({ node: "h2", seq: 4 }, "oracle-token-456");
+  j = await r.json();
+  check("ack 오라클 토큰도 된다(다른 호기는 줄이지 않음)", j.ok && j.seq === 4 && j.capped === false);
+  r = await worker.fetch(new Request(base + "/4ai/health"), fenv);
+  j = await r.json();
+  check("/4ai/health pickle_ack", j.pickle_ack && j.pickle_ack.h1 === 6 && j.pickle_ack.h2 === 4, JSON.stringify(j));
+  r = await worker.fetch(new Request(base + "/4ai/brief"), fenv);
+  j = await r.json();
+  check("brief 받은 순번 표시", j.pickle_inbox.ack_received === 6);
+
+  r = await mcpPost(rpc(40, "tools/call", { name: "ack_pickle_inbox", arguments: { node: "h1", seq: 5, token: "agent-gemini-1" } }));
+  j = await r.json();
+  check("mcp ack_pickle_inbox 피클 토큰만", j.result && j.result.isError === true && j.result.structuredContent.error === "unauthorized", JSON.stringify(j).slice(0, 300));
+  await fenv.FLEET_KV.delete("4ai:pickle_ack");
+  r = await mcpPost(rpc(41, "tools/call", { name: "ack_pickle_inbox", arguments: { node: "h1", seq: 5, token: "agent-pickle-1" } }));
+  j = await r.json();
+  check("mcp ack_pickle_inbox 저장 · 토큰 되돌리지 않음", j.result && !j.result.isError && j.result.structuredContent.seq === 5 &&
+    !JSON.stringify(j).includes("agent-pickle-1"), JSON.stringify(j).slice(0, 300));
+
+  r = await worker.fetch(new Request(base + "/4ai/dash"), fenv);
+  const html = await r.text();
+  check("/4ai/dash HTML · CSP · 캐시 없음", r.status === 200 && r.headers.get("content-type").startsWith("text/html") &&
+    r.headers.get("content-security-policy").includes("default-src 'none'") && r.headers.get("cache-control") === "no-store");
+  check("/4ai/dash 카드 · 같은 출처 JSON · innerHTML 없음", html.includes("4-AI 라운드") && html.includes("오라클 1·2호기") &&
+    html.includes("자가 치유") && html.includes("피클 인수인계") && html.includes('fetch("/4ai/dash.json"') && !html.includes("innerHTML"));
+  check("/4ai/dash 비밀값 · 외부 주소 없음", !html.includes("token") && !/https?:\/\/(?!www\.w3\.org)/.test(html));
+  r = await worker.fetch(new Request(base + "/4ai/dash.json"), fenv);
+  j = await r.json();
+  check("/4ai/dash.json 라운드 · 차례", j.round.order.length === 4 && j.round.turns[0].reason === "backoff;skip_now" && j.round.reward === 7.5, JSON.stringify(j.round));
+  check("/4ai/dash.json 한도 · 호기 · 치유 · 큐 · llm", j.quota_detail.claude_routine_runs.used === 5 && "h1" in j.node_detail &&
+    j.heal.last.length === 5 && j.pickle_inbox.pending === 9 && typeof j.llm.used === "number" && !("daily" in j), JSON.stringify(Object.keys(j)));
+  check("/4ai/dash.json 호기 메모리 %", j.node_detail.h1.mem_pct === Math.round(1000 * 500 / 960) / 10 && j.node_detail.h2.mem_pct === null, JSON.stringify(j.node_detail));
+
+  if (saved === null) fenv.FLEET_KV._m.delete("4ai:state"); else await fenv.FLEET_KV.put("4ai:state", saved);
+  if (savedAck === null) fenv.FLEET_KV._m.delete("4ai:pickle_ack"); else await fenv.FLEET_KV.put("4ai:pickle_ack", savedAck);
+}
+
 // submit_4ai_turn — 토큰 없음 → isError
 r = await mcpPost(rpc(10, "tools/call", { name: "submit_4ai_turn", arguments: { agent: "claude", claims: [{ key: "k", text: "v" }] } }));
 j = await r.json();
@@ -356,7 +440,7 @@ j = await r.json();
 check("mcp 잘못된 JSON -32700", j.error && j.error.code === -32700);
 r = await mcpPost([rpc(16, "ping"), rpc(17, "tools/list")]);
 j = await r.json();
-check("mcp 배치 2건", Array.isArray(j) && j.length === 2 && j[0].result && j[1].result.tools.length === 5);
+check("mcp 배치 2건", Array.isArray(j) && j.length === 2 && j[0].result && j[1].result.tools.length === 6);
 r = await worker.fetch(new Request(base + "/mcp/", { method: "POST", headers: MCPH, body: JSON.stringify(rpc(18, "ping")) }), fenv);
 check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result !== undefined);
 

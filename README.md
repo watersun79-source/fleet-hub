@@ -46,11 +46,15 @@ JSON-RPC 2.0 Streamable HTTP(세션·SSE 없는 stateless).
 
 ```
 MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
-도구     get_4ai_state · get_4ai_guide · get_fleet_status · submit_4ai_turn · get_4ai_brief
-인증     읽기 4종 없음 / submit 은 Bearer 헤더 또는 arguments.token
-감시     get_4ai_brief(= GET /4ai/brief, ~1KB): level(ok·warn·critical)+이유, 호기 생존·시험, 배포, 허브 의사 코드,
-         파이프라인, 무료 한도, 어제 하루 요약(hub.daily). 매시 감시는 이것 하나 — KV 읽기만(쓰기 0).
+도구     get_4ai_state · get_4ai_guide · get_fleet_status · submit_4ai_turn · get_4ai_brief · ack_pickle_inbox
+인증     읽기 4종 없음 / submit 은 Bearer 헤더 또는 arguments.token / ack_pickle_inbox 는 피클 슬롯 토큰
+감시     get_4ai_brief(= GET /4ai/brief): level(ok·warn·critical)+이유, 호기 생존·시험, 배포, 허브 의사 코드,
+         파이프라인, 무료 한도, 어제 하루 요약(hub.daily), 자가 치유 auto_healed(hub.heal), 피클 인수인계
+         pickle_inbox(hub.pickle_inbox). 매시 감시는 이것 하나 — KV 읽기만(쓰기 0).
          ?daily=0 · include_daily:false 로 어제 요약을 뺀다.
+받기     pickle_inbox 를 읽었으면 ack_pickle_inbox {node, seq: ack_upto} — 공개 묶음 밖 순번은 ack_upto 로 줄인다
+         (보지 못한 항목은 지워지지 않는다). 오라클이 /4ai/health 의 pickle_ack 를 읽어 그 순번까지 지운다.
+관제     GET /4ai/dash — 사람용 모바일 카드 화면(같은 숫자, 60초 갱신).
 프로토콜 2025-06-18 · 2025-03-26(기본) · 2024-11-05
 ```
 
