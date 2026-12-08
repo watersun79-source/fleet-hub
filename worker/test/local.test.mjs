@@ -763,6 +763,10 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
         { status: 200, headers: { "content-type": "text/html" } });
     }
     if (url.startsWith("https://tiny.test/")) return new Response("<title>작은</title><p>짧은 정적 글</p>", { status: 200, headers: { "content-type": "text/html" } });
+    if (url.startsWith("https://analytics.test/")) {
+      return new Response("<title>Example Domain</title><p>This domain is for use in documentation examples without needing permission.</p><script src=/s.js></script>",
+        { status: 200, headers: { "content-type": "text/html" } });
+    }
     if (url.startsWith("https://pdf.test/")) return new Response("%PDF", { status: 200, headers: { "content-type": "application/pdf" } });
     throw new Error("unexpected fetch " + url);
   };
@@ -787,6 +791,8 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     check("browse max_chars 로 자르고 알림", t.includes("자 중 200자"), t.slice(-80));
     out = await call("browse", { url: "https://tiny.test/", token: tok });
     check("짧은 정적 페이지는 edge 로 끝(오라클 안 부름)", !out.isError && out.content[0].text.includes("· edge") && !out.content[0].text.includes("참고"), out.content[0].text);
+    out = await call("browse", { url: "https://analytics.test/", token: tok });
+    check("분석용 <script> 하나 달린 짧은 정적 페이지도 edge 로 끝", !out.isError && out.content[0].text.includes("· edge") && out.content[0].text.includes("documentation"), out.content[0].text);
     // 사설 주소 · 형식
     out = await call("browse", { url: "http://169.254.169.254/latest", token: tok });
     check("browse 메타데이터 주소 막음", out.isError && out.content[0].text.includes("blocked"));

@@ -1865,12 +1865,21 @@ async function edgeFetch(url) {
   if (ctype.includes("html") || (!ctype && /^\s*<(!doctype|html)/i.test(body))) {
     const out = htmlToText(body, r.url || url);
     return { ...base, ...out, js_hint: JS_HINT_RE.test(body.slice(0, 200000)) && out.text.length < 1500,
-      app_shell: out.text.length < 300 && /<script\b/i.test(body) };
+      app_shell: appShell(out.text, body) };
   }
   if (ctype.startsWith("text/") || ctype.includes("json") || ctype.includes("xml")) {
     return { ...base, title: "", text: tidyText(body), links: [] };
   }
   return { ok: false, error: `unsupported_type:${ctype.split(";")[0] || "?"}`, status: r.status };
+}
+
+// JS 앱이 그릴 자리가 있거나 글이 거의 없을 때만 껍데기 — 짧은 정적 페이지 끝의 분석용 <script> 하나로는 오라클을 부르지 않는다
+// (2026-12-09 실측: example.com 이 <script src=/s.js> 를 달자 매번 오라클 Chromium 으로 갔다). 오라클 browse.py 와 같은 규칙.
+const MOUNT_HINT_RE = /id=["']?(root|app|__next|__nuxt|svelte|main-app)["'\s>]|<app-root|ng-version=|data-reactroot/i;
+function appShell(text, html) {
+  const n = String(text || "").trim().length;
+  if (n >= 300 || !/<script\b/i.test(html)) return false;
+  return n < 40 || MOUNT_HINT_RE.test(html.slice(0, 200000));
 }
 
 function needsOracle(res) {
