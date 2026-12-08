@@ -1,6 +1,6 @@
 // 로컬 검증: KV/DB 를 흉내 내고 워커의 fetch/scheduled 를 그대로 돌린다.
 // 실행: node test/local.test.mjs
-import worker from "../src/index.js";
+import worker, { BrowserRelay } from "../src/index.js";
 
 function makeKV() {
   const m = new Map();
@@ -225,8 +225,8 @@ check("mcp OPTIONS 204 + CORS", r.status === 204 && r.headers.get("access-contro
 
 r = await worker.fetch(new Request(base + "/mcp"), fenv);
 j = await r.json();
-check("mcp GET 안내(200, 405 아님)", r.status === 200 && String(j.transport).includes("streamable") && j.tools.length === 6, JSON.stringify(j).slice(0, 300));
-check("mcp GET 6도구 이름", j.tools.map((t) => t.name).join(",") === "get_4ai_state,get_4ai_guide,get_fleet_status,submit_4ai_turn,get_4ai_brief,ack_pickle_inbox");
+check("mcp GET 안내(200, 405 아님)", r.status === 200 && String(j.transport).includes("streamable") && j.tools.length === 10, JSON.stringify(j).slice(0, 300));
+check("mcp GET 10도구 이름", j.tools.map((t) => t.name).join(",") === "get_4ai_state,get_4ai_guide,get_fleet_status,submit_4ai_turn,get_4ai_brief,ack_pickle_inbox,browse,get_shared_memory,remember,kaggle");
 
 r = await mcpPost(rpc(1, "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "0" } }));
 j = await r.json();
@@ -246,7 +246,7 @@ check("mcp notifications/initialized 202 본문없음", r.status === 202 && (awa
 
 r = await mcpPost(rpc(4, "tools/list"));
 j = await r.json();
-check("mcp tools/list 6개", j.result.tools.length === 6);
+check("mcp tools/list 10개", j.result.tools.length === 10);
 check("mcp tools/list 스키마", j.result.tools.every((t) => t.name && t.description && t.inputSchema && t.inputSchema.type === "object"));
 check("mcp submit 도구는 token 인자", JSON.stringify(j.result.tools.find((t) => t.name === "submit_4ai_turn").inputSchema).includes("token"));
 
@@ -440,7 +440,7 @@ j = await r.json();
 check("mcp 잘못된 JSON -32700", j.error && j.error.code === -32700);
 r = await mcpPost([rpc(16, "ping"), rpc(17, "tools/list")]);
 j = await r.json();
-check("mcp 배치 2건", Array.isArray(j) && j.length === 2 && j[0].result && j[1].result.tools.length === 6);
+check("mcp 배치 2건", Array.isArray(j) && j.length === 2 && j[0].result && j[1].result.tools.length === 10);
 r = await worker.fetch(new Request(base + "/mcp/", { method: "POST", headers: MCPH, body: JSON.stringify(rpc(18, "ping")) }), fenv);
 check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result !== undefined);
 
@@ -697,6 +697,200 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     await p;
     check("Render: 주소 없으면 skipped no RENDER_URL(옛 «throttled» 오해 없앰)",
       JSON.parse(none.FLEET_KV._m.get("last_tick")).render.skipped === "no RENDER_URL");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}
+
+// 14) 원격 브라우저 중계(BrowserRelay DO) · edge 받기 · 공용 기억 · remember · kaggle — 밖으로 나가지 않는다(가짜 fetch · 가짜 소켓)
+{
+  class FakeSocket {
+    constructor() { this.att = null; this.sent = []; this.closed = false; this.onSend = null; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att; }
+    send(s) { if (this.closed) throw new Error("closed"); this.sent.push(s); if (this.onSend) this.onSend(s, this); }
+    close() { this.closed = true; }
+  }
+  function makeDoState() {
+    const m = new Map();
+    const sockets = [];
+    return {
+      _m: m, _sockets: sockets,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list({ prefix = "" } = {}) { return new Map([...m.entries()].filter(([k]) => k.startsWith(prefix)).sort()); },
+      },
+      acceptWebSocket(ws) { sockets.push(ws); },
+      getWebSockets() { return sockets.filter((w) => !w.closed); },
+      setWebSocketAutoResponse() {},
+    };
+  }
+  const st = makeDoState();
+  const relay = new BrowserRelay(st, {});
+  const renv = {
+    ...fenv,
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (input, init) => relay.fetch(new Request(input, init)) }) },
+  };
+  // 오라클 호기 하나를 붙인다(connect 의 101 응답은 Node 에서 만들 수 없어 수락 · 첨부만 흉내)
+  function attach(node, caps, reply) {
+    const ws = new FakeSocket();
+    st.acceptWebSocket(ws);
+    ws.serializeAttachment({ node, since: Math.floor(Date.now() / 1000), caps: [], mem_mb: null });
+    ws.onSend = (raw, sock) => {
+      const msg = JSON.parse(raw);
+      if (msg.type === "job" && reply) setTimeout(() => relay.webSocketMessage(sock, JSON.stringify(reply(msg))), 0);
+    };
+    return ws;
+  }
+  const realFetch = globalThis.fetch;
+  const fetched = [];
+  const HOT = "version: 1.6.0\n# HOT\n- 말투: 반말\n- 웹은 browse";
+  const WARM = "# WARM\nW-0001|2026-11-29T18:38|rule|전화·문자 먼저 허락|R#3\nW-0130|2026-12-08T20:24|state|Worker 배포 대기 cf_deploy|n#15\nW-0131|2026-12-08T20:24|state|fire_watcher 조용 SSH 확인|n#16\n";
+  globalThis.fetch = async (u, init) => {
+    const url = String(u);
+    fetched.push(url);
+    if (url.endsWith("/HOT.md")) return new Response(HOT, { status: 200 });
+    if (url.endsWith("/WARM.md")) return new Response(WARM, { status: 200 });
+    if (url.startsWith("https://static.test/")) {
+      const html = "<html><head><title>정적 &amp; 페이지</title><script>secret()</script></head><body><h1>제목</h1>" +
+        "<p>" + "가나다 ".repeat(80) + "</p><p>가격 12,000원</p><ul><li>하나</li></ul><a href='/next'>다음 쪽</a></body></html>";
+      return new Response(html, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
+    }
+    if (url.startsWith("https://spa.test/")) {
+      return new Response("<html><body><div id=root></div><script src=/app.js></script><noscript>You need to enable JavaScript</noscript></body></html>",
+        { status: 200, headers: { "content-type": "text/html" } });
+    }
+    if (url.startsWith("https://tiny.test/")) return new Response("<title>작은</title><p>짧은 정적 글</p>", { status: 200, headers: { "content-type": "text/html" } });
+    if (url.startsWith("https://pdf.test/")) return new Response("%PDF", { status: 200, headers: { "content-type": "application/pdf" } });
+    throw new Error("unexpected fetch " + url);
+  };
+  const call = async (name, args, env = renv, headers = MCPH) => {
+    const res = await worker.fetch(new Request(base + "/mcp", { method: "POST", headers,
+      body: JSON.stringify(rpc(900, "tools/call", { name, arguments: args })) }), env);
+    return (await res.json()).result;
+  };
+  const tok = "agent-pickle-1";
+  try {
+    // 인증
+    let out = await call("browse", { url: "https://static.test/a" });
+    check("browse 토큰 없으면 거절", out.isError && out.content[0].text.includes("unauthorized"));
+    // edge 로 충분한 정적 페이지 — 오라클을 부르지 않는다
+    out = await call("browse", { url: "https://static.test/a", token: tok, find: "가격", links: true });
+    let t = out.content[0].text;
+    check("browse edge: 제목 · 출처 · 본문", !out.isError && t.startsWith("# 정적 & 페이지") && t.includes("· edge"), t.slice(0, 200));
+    check("browse find: 일치 줄만 · 스크립트 없음", t.includes("가격 12,000원") && t.includes("find: 1줄") && !t.includes("secret"), t);
+    check("browse 결과는 JSON 이 아니라 글(토큰 절약)", out.structuredContent === undefined && !t.trim().startsWith("{"));
+    out = await call("browse", { url: "https://static.test/a", token: tok, max_chars: 200 });
+    t = out.content[0].text;
+    check("browse max_chars 로 자르고 알림", t.includes("자 중 200자"), t.slice(-80));
+    out = await call("browse", { url: "https://tiny.test/", token: tok });
+    check("짧은 정적 페이지는 edge 로 끝(오라클 안 부름)", !out.isError && out.content[0].text.includes("· edge") && !out.content[0].text.includes("참고"), out.content[0].text);
+    // 사설 주소 · 형식
+    out = await call("browse", { url: "http://169.254.169.254/latest", token: tok });
+    check("browse 메타데이터 주소 막음", out.isError && out.content[0].text.includes("blocked"));
+    out = await call("browse", { url: "file:///etc/passwd", token: tok });
+    check("browse http(s) 만", out.isError && out.content[0].text.includes("bad_url"));
+    // 중계가 배포되지 않은 Worker(RELAY 없음) — JS 페이지는 edge 결과라도
+    out = await call("browse", { url: "https://spa.test/", token: tok }, fenv);
+    check("RELAY 없음: edge 결과로", !out.isError && out.content[0].text.includes("· edge"), out.content[0].text.slice(0, 200));
+    // JS 페이지 → 오라클 Chromium
+    const n1 = attach("h1", [], (msg) => ({ type: "result", id: msg.id, ok: true, mem_mb: 500,
+      result: { ok: true, status: 200, title: "SPA", text: "렌더된 본문 " + msg.args.url, links: [["a", "https://spa.test/a"]], via: "chromium" } }));
+    out = await call("browse", { url: "https://spa.test/", token: tok });
+    check("hello 전(caps 없음)이면 no_worker → edge 결과 + 참고", out.content[0].text.includes("no_worker"), out.content[0].text.slice(0, 300));
+    await relay.webSocketMessage(n1, JSON.stringify({ type: "hello", node: "h1", caps: ["fetch", "memory", "render"], mem_mb: 600, code: "abc" }));
+    check("hello 가 caps · mem 을 첨부에 적음", n1.att.caps.includes("render") && n1.att.mem_mb === 600);
+    out = await call("browse", { url: "https://spa.test/", token: tok });
+    t = out.content[0].text;
+    check("JS 페이지는 오라클 Chromium 으로", t.startsWith("# SPA") && t.includes("chromium@h1") && t.includes("렌더된 본문"), t);
+    const jobs = n1.sent.map((x) => JSON.parse(x)).filter((x) => x.type === "job");
+    check("중계 일 형식", jobs.length === 1 && jobs[0].job === "browse" && jobs[0].args.url === "https://spa.test/" && jobs[0].args.mode === "auto");
+    out = await call("browse", { url: "https://spa.test/", token: tok });
+    check("같은 주소는 DO 캐시", out.content[0].text.includes("캐시") && n1.sent.filter((x) => x.includes('"job"')).length === 1);
+    out = await call("browse", { url: "https://spa.test/", token: tok, fresh: true });
+    check("fresh 면 캐시 건너뜀", n1.sent.filter((x) => x.includes('"job"')).length === 2);
+    // actions 는 render 로, 캐시하지 않는다
+    out = await call("browse", { url: "https://spa.test/form", token: tok, actions: [{ click: "#go" }] });
+    const last = JSON.parse(n1.sent.filter((x) => x.includes('"job"')).pop());
+    check("actions → render · 동작 전달", last.args.mode === "render" && last.args.actions[0].click === "#go");
+    // 바쁨 · 시간 초과
+    const quiet = attach("h2", [], null);
+    await relay.webSocketMessage(quiet, JSON.stringify({ type: "hello", node: "h2", caps: ["fetch", "memory"], mem_mb: 900 }));
+    let jr = await relay.job({ job: "browse", args: { url: "https://x.test/", mode: "fetch" }, timeout_ms: 1000 });
+    check("메모리 넉넉한 호기로 · 답 없으면 timeout", jr.ok === false && jr.error === "timeout" && jr.node === "h2", JSON.stringify(jr));
+    quiet.close();
+    const st1 = await relay.status();
+    check("status: 호기 · 오늘 횟수", st1.nodes.length === 1 && st1.nodes[0].node === "h1" && st1.today.browse >= 4, JSON.stringify(st1));
+    jr = await relay.job({ job: "rm", args: {} });
+    check("모르는 일 거절", jr.error === "unknown_job");
+    // 하루 상한
+    st._m.set("d:" + new Date().toISOString().slice(0, 10), { browse: 400 });
+    jr = await relay.job({ job: "browse", args: { url: "https://y.test/" } });
+    check("하루 상한", jr.error === "daily_cap");
+    st._m.delete("d:" + new Date().toISOString().slice(0, 10));
+
+    // 공용 기억 메모
+    out = await call("remember", { text: "앞으로 보고는 짧게. 연락처 010-1234-5678", type: "rule" });
+    check("remember 토큰 없으면 거절", out.isError);
+    out = await call("remember", { text: "앞으로 보고는 짧게. 연락처 010-1234-5678", type: "rule", token: tok });
+    check("remember 저장 · 1호기로 보냄", !out.isError && out.structuredContent.ok && out.structuredContent.sent_to === "h1", JSON.stringify(out.structuredContent));
+    const memMsg = n1.sent.map((x) => JSON.parse(x)).find((x) => x.type === "memory");
+    check("메모 전달 · 개인정보 치환 · 누가 남겼는지", memMsg && memMsg.notes[0].text.includes("[PII:phone]") && memMsg.notes[0].agent === "pickle" && !memMsg.notes[0].text.includes("1234-5678"));
+    out = await call("remember", { text: "앞으로 보고는 짧게. 연락처 010-1234-5678", type: "rule", token: tok });
+    check("같은 메모 1시간 안 중복은 한 번", out.structuredContent.duplicate === true);
+    await relay.webSocketMessage(n1, JSON.stringify({ type: "memory_ack", ids: [memMsg.notes[0].id], node: "h1" }));
+    const stored = st._m.get("n:" + memMsg.notes[0].id);
+    check("memory_ack → delivered", stored.delivered === true && stored.delivered_to === "h1");
+    // 붙어 있는 호기가 없을 때 남긴 메모는 다음 hello 에 보낸다
+    n1.close();
+    await call("remember", { text: "캐글 토큰은 사용자가 직접", type: "decision", token: "agent-claude-1" });
+    const n1b = attach("h1", [], null);
+    await relay.webSocketMessage(n1b, JSON.stringify({ type: "hello", node: "h1", caps: ["fetch", "memory"] }));
+    const flushed = n1b.sent.map((x) => JSON.parse(x)).find((x) => x.type === "memory");
+    check("다시 붙으면 못 보낸 메모만 보냄", flushed && flushed.notes.length === 1 && flushed.notes[0].text === "캐글 토큰은 사용자가 직접", JSON.stringify(flushed));
+
+    // 공용 기억 읽기(인증 없음)
+    out = await call("get_shared_memory", { query: "worker 배포" });
+    t = out.content[0].text;
+    check("get_shared_memory: HOT · 검색 · 메모", t.includes("웹은 browse") && t.includes("W-0130") && !t.includes("W-0001") && t.includes("캐글 토큰은 사용자가 직접") && t.includes("피클 대기"), t);
+    r = await worker.fetch(new Request(base + "/memory"), renv);
+    t = await r.text();
+    check("GET /memory 마크다운 · 최근 색인", r.status === 200 && r.headers.get("content-type").includes("markdown") && t.includes("W-0131") && t.includes("최근"), t.slice(0, 200));
+    r = await worker.fetch(new Request(base + "/memory?q=전화&format=json"), renv);
+    j = await r.json();
+    check("GET /memory?format=json", j.ok && j.text.includes("W-0001") && j.warm_total === 3 && j.notes_total === 2, JSON.stringify(j).slice(0, 200));
+    r = await worker.fetch(new Request(base + "/memory/note", { method: "POST", headers: { authorization: "Bearer agent-gemini-1" }, body: JSON.stringify({ text: "제미나이 메모", type: "note" }) }), renv);
+    j = await r.json();
+    check("POST /memory/note (슬롯 토큰)", r.status === 200 && j.ok, JSON.stringify(j));
+    r = await worker.fetch(new Request(base + "/memory/note", { method: "POST", body: JSON.stringify({ text: "x" }) }), renv);
+    check("POST /memory/note 토큰 없으면 401", r.status === 401);
+    r = await worker.fetch(new Request(base + "/memory/setup"), renv);
+    check("GET /memory/setup 앱 지침", (await r.text()).includes("/memory 를 먼저 읽고"));
+
+    // 캐글(오라클 kaggle caps 가 있어야)
+    out = await call("kaggle", { action: "run", code: "print(1)", token: tok });
+    check("kaggle: 캐글 caps 호기 없으면 no_worker", out.isError && out.structuredContent.error === "no_worker");
+    const k1 = attach("h1", [], (msg) => ({ type: "result", id: msg.id, ok: true, result: { ok: true, slug: "pickle-run-20270115-080000", gpu: msg.args.gpu } }));
+    n1b.close();
+    await relay.webSocketMessage(k1, JSON.stringify({ type: "hello", node: "h1", caps: ["fetch", "memory", "kaggle"] }));
+    out = await call("kaggle", { action: "run", code: "print(1)", gpu: true, token: tok });
+    check("kaggle run → slug", !out.isError && out.structuredContent.slug === "pickle-run-20270115-080000" && out.structuredContent.gpu === true, JSON.stringify(out.structuredContent));
+
+    // 오라클 연결 끝점
+    r = await worker.fetch(new Request(base + "/relay/connect?node=h1", { headers: { upgrade: "websocket" } }), renv);
+    check("/relay/connect 토큰 없으면 401", r.status === 401);
+    r = await worker.fetch(new Request(base + "/relay/connect?node=h1", { headers: { authorization: "Bearer oracle-token-456" } }), renv);
+    check("/relay/connect WebSocket 아니면 426", r.status === 426);
+    r = await worker.fetch(new Request(base + "/relay/connect?node=zz", { headers: { authorization: "Bearer oracle-token-456", upgrade: "websocket" } }), renv);
+    check("/relay/connect 모르는 호기 400", r.status === 400);
+    r = await worker.fetch(new Request(base + "/relay/connect?node=h1", { headers: { authorization: "Bearer oracle-token-456", upgrade: "websocket" } }), fenv);
+    check("/relay/connect 중계 미배포 404", r.status === 404);
+    r = await worker.fetch(new Request(base + "/relay/status"), renv);
+    j = await r.json();
+    check("/relay/status 공개", j.ok && j.nodes.length === 1 && j.nodes[0].caps.includes("kaggle"), JSON.stringify(j));
+    check("중계는 KV 에 쓰지 않는다", ![...fenv.FLEET_KV._m.keys()].some((k) => k.startsWith("relay") || k.startsWith("n:") || k.startsWith("c:")));
   } finally {
     globalThis.fetch = realFetch;
   }

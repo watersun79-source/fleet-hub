@@ -47,7 +47,9 @@ JSON-RPC 2.0 Streamable HTTP(세션·SSE 없는 stateless).
 ```
 MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
 도구     get_4ai_state · get_4ai_guide · get_fleet_status · submit_4ai_turn · get_4ai_brief · ack_pickle_inbox
-인증     읽기 4종 없음 / submit 은 Bearer 헤더 또는 arguments.token / ack_pickle_inbox 는 피클 슬롯 토큰
+         · browse · get_shared_memory · remember · kaggle
+인증     읽기(get_* 5종) 없음 / submit · browse · remember · kaggle 은 슬롯 토큰(Bearer 헤더 또는 arguments.token)
+         / ack_pickle_inbox 는 피클 슬롯 토큰
 감시     get_4ai_brief(= GET /4ai/brief): level(ok·warn·critical)+이유, 호기 생존·시험, 배포, 허브 의사 코드,
          파이프라인, 무료 한도, 어제 하루 요약(hub.daily), 자가 치유 auto_healed(hub.heal), 피클 인수인계
          pickle_inbox(hub.pickle_inbox). 매시 감시는 이것 하나 — KV 읽기만(쓰기 0).
@@ -62,6 +64,28 @@ MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
 * `submit_4ai_turn` 은 기존 `/4ai/submit` 의 토큰·턴 순서 검증과 PII 치환을 그대로 재사용한다.
 * Claude 웹 커넥터는 커스텀 헤더를 못 넣어서 `arguments.token` 경로를 둔다. 토큰은 응답에 되돌려주지 않는다.
 * 등록 방법·실측 검증 결과는 [DEPLOYED.md](DEPLOYED.md).
+
+## 원격 브라우저 · 공용 기억 · 캐글 (`browse` · `get_shared_memory` · `remember` · `kaggle`)
+
+피클의 원격 브라우저(화면 통째)는 일일 한도를 크게 쓴다. 웹 확인 대부분은 본문 글이면 된다.
+
+```
+AI 앱 ──MCP browse──▶ Worker ─(정적 페이지)─▶ edge 받기 → 본문 글만
+                         └─(JS 페이지 · 클릭 · 입력 · edge 막힘)─▶ Durable Object BrowserRelay
+                                                                 └─WebSocket(오라클이 밖으로 연 연결)─▶ 1·2호기 relay_worker
+                                                                       (헤드리스 Chromium · 사설망 차단 · 끝나면 닫기)
+```
+
+* `browse {url, find, max_chars, links, mode, actions}` — 결과는 JSON 이 아니라 짧은 글(제목 · 출처 · 본문). `find` 는 그 낱말이
+  든 줄과 앞뒤 한 줄만, `max_chars` 기본 3,000. 같은 주소 10분 캐시(DO). 하루 400건(UTC).
+* `get_shared_memory {query}` — 공개 저장소 HOT.md 전부 + WARM 색인 검색(없으면 최근 8건) + 최근 메모. 인증 없음.
+  사람 · 다른 앱용 같은 내용: `GET /memory?q=` (마크다운, `&format=json`). 앱 지침 문장: `GET /memory/setup`.
+* `remember {text, type}` — 메모를 DO 에 남기고(개인정보 치환) 오라클로 보낸다 → 피클 인수인계 큐(kind=memory).
+  피클이 `inbox_append.py` 로 정식 기억에 옮긴다. HTTP 는 `POST /memory/note` (Bearer 슬롯 토큰).
+* `kaggle {action: run|status}` — 오라클에 캐글 토큰이 있을 때만(`~/.4ai-keys.env` KAGGLE_USERNAME · KAGGLE_API_TOKEN).
+* 오라클 쪽: `tools/4ai-hub/relay_worker.py`(상주) · `four_ai_hub/relay.py`(지키미 · Chromium 설치) · `browse.py` · `kaggle_run.py`.
+* KV 를 쓰지 않는다 — 캐시 · 하루 횟수 · 메모는 DO SQLite 저장소. 쉬는 동안 DO 는 잠들고 오라클 ping 은 자동 응답.
+* `GET /relay/status` — 붙어 있는 호기 · caps(fetch · render · memory · kaggle) · 오늘 횟수.
 
 ## 무료 모델 중계 (`/4ai/v1/chat/completions`) — chatgpt 차례를 키 없이
 

@@ -28,3 +28,13 @@ binding = "AI"
 # binding = "DB"
 # database_name = "pickle_fleet"
 # database_id = "PUT_D1_DATABASE_ID_HERE"
+
+# 원격 브라우저 · 공용 기억 메모 중계 — 오라클 relay_worker 가 /relay/connect 로 WebSocket 을 연다.
+# 무료 플랜은 SQLite 저장소 Durable Object 만. cf_deploy.py 도 같은 바인딩 · 이주(v1-relay)를 올린다.
+[[durable_objects.bindings]]
+name = "RELAY"
+class_name = "BrowserRelay"
+
+[[migrations]]
+tag = "v1-relay"
+new_sqlite_classes = ["BrowserRelay"]
