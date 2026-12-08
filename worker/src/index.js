@@ -740,6 +740,13 @@ async function buildBrief(env, includeDaily = true, preState, preStatus) {
   out.pickle_inbox = briefInbox(hub, hub.pickle_inbox ? await readPickleAck(env) : null);
   out.relay = hub.relay && typeof hub.relay === "object"
     ? { node: hub.relay.node ?? null, connected: hub.relay.connected ?? null, browser: hub.relay.browser ?? null } : null;
+  // 오라클이 스스로 해 본 시험(Chromium 6시간 · 캐글 24시간) — 슬롯 토큰 없이 "되는가"를 본다
+  const stest = hub.relay && hub.relay.selftest && typeof hub.relay.selftest === "object" ? hub.relay.selftest : null;
+  if (out.relay && stest) {
+    const one = (v) => (!v || typeof v !== "object" ? null : v.pending ? "pending" : v.ok === true ? "ok" : "fail");
+    out.relay.selftest = { render: one(stest.render), kaggle: one(stest.kaggle),
+      at: (stest.render && stest.render.at) || (stest.kaggle && stest.kaggle.at) || null };
+  }
   if (includeDaily) out.daily = hub.daily ?? null;
   return out;
 }
@@ -878,7 +885,10 @@ async function mcpOne(msg, request, env) {
           "감시만 할 때는 get_4ai_brief 하나(호기 생존·시험, 배포, 허브 의사 코드, 한도, 어제 하루 요약, 자가 치유 auto_healed, " +
           "피클 인수인계 pickle_inbox)로 충분하다. pickle_inbox 를 읽었으면 ack_pickle_inbox {node, seq: ack_upto} 로 받는다. " +
           "대화 시작 때 get_shared_memory 로 공용 기억을 읽고, 사용자의 새 지시 · 결정은 remember 로 남긴다. " +
-          "웹 확인은 browse(find 로 필요한 줄만) — 원격 브라우저 화면보다 한도를 훨씬 덜 쓴다. 계산 · 학습은 kaggle. " +
+          "웹 확인은 browse(find 로 필요한 줄만) — 원격 브라우저 화면보다 한도를 훨씬 덜 쓴다. " +
+          "무거운 일은 직접 하지 말고 나눈다: JS 앱 · 클릭 = browse(mode render, 오라클 Chromium), " +
+          "계산 · 학습 · 대량 처리(GPU 포함) = kaggle, 사람이 열어야 하는 노트북(구글 로그인 · 드라이브 · 대화형 GPU) = 코랩 링크 " +
+          "(docs/colab/pickle_hub_runner.ipynb). 되는지는 get_4ai_brief 의 relay.selftest. " +
           "내 턴이면 submit_4ai_turn 으로 claims 를 낸다(슬롯 토큰 필요 — arguments.token 또는 Authorization 헤더). " +
           "개인정보(전화·주민번호·카드·이메일·이름·주소)는 쓰지 않는다. 결제·발송·광고 동의는 하지 않는다.",
       });
