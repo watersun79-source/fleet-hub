@@ -326,6 +326,8 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
               { agent: "gemini", status: "waiting" }, { agent: "pickle", status: "waiting" }] },
     hub: {
       quota: { claude_routine_runs: { used: 5, limit: 22, state: "green" } },
+      relay: { node: "h2", connected: true, browser: "ready",
+               selftest: { render: { at: "2026-12-09T00:00:00+00:00", ok: true, ms: 2100 }, kaggle: { pending: true } } },
       heal: { count_24h: { bridge_timeout: 2 }, recurring: ["bridge_timeout"], flags: { bridge_backoff: "2026-12-08T10:00:00+00:00" },
               last: [1, 2, 3, 4, 5].map((i) => ({ at: "2026-12-08T09:0" + i + ":00+00:00", code: "bridge_timeout", action: "bridge_backoff:10m", ok: true, n: 1 })) },
       pickle_inbox: { node: "h1", pending: 9, by_level: { info: 8, critical: 1 }, ack_upto: 6, acked: 0, dropped: 0,
@@ -335,6 +337,8 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   }));
   r = await worker.fetch(new Request(base + "/4ai/brief"), fenv);
   j = await r.json();
+  check("brief relay.selftest: Chromium ok · 캐글 도는 중", j.relay && j.relay.selftest && j.relay.selftest.render === "ok" &&
+    j.relay.selftest.kaggle === "pending" && j.relay.selftest.at === "2026-12-09T00:00:00+00:00", JSON.stringify(j.relay));
   check("brief auto_healed: 수 · 되풀이 · 깃발 · 마지막 3건", j.auto_healed && j.auto_healed.count_24h.bridge_timeout === 2 &&
     j.auto_healed.recurring[0] === "bridge_timeout" && !!j.auto_healed.flags.bridge_backoff && j.auto_healed.last.length === 3, JSON.stringify(j.auto_healed));
   check("brief pickle_inbox + 받기 안내", j.pickle_inbox && j.pickle_inbox.pending === 9 && j.pickle_inbox.ack_received === null &&
