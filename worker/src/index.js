@@ -488,6 +488,25 @@ const MCP_TOOLS = [
     },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   },
+  {
+    name: "ack_pickle_inbox",
+    title: "피클 인수인계 받기",
+    description:
+      "get_4ai_brief 의 pickle_inbox 를 읽은 뒤 부른다 — 그 호기(node) 큐를 seq(= pickle_inbox.ack_upto)까지 받은 것으로 적는다. " +
+      "오라클이 다음 회차(1호기 10분 · 2호기 30분)에 그 순번까지 지운다. 공개된 묶음의 ack_upto 를 넘는 순번은 ack_upto 로 줄인다" +
+      "(보지 못한 항목은 지워지지 않는다). 인증: 피클 슬롯 토큰(Authorization 헤더 또는 arguments.token).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        node: { type: "string", enum: ["h1", "h2"], description: "pickle_inbox.node" },
+        seq: { type: "integer", minimum: 1, description: "pickle_inbox.ack_upto" },
+        token: { type: "string", description: "피클 슬롯 토큰. Authorization 헤더를 쓸 수 없을 때만. 응답에 되돌려주지 않는다." },
+      },
+      required: ["node", "seq"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
 ];
 
 async function toolGet4aiState(args, env) {
@@ -560,10 +579,41 @@ async function toolGet4aiGuide(env) {
 // 한 장 요약 — 피클 AI 의 매시 감시가 get_4ai_state(전체 ~32KB) + get_fleet_status 대신 이것 하나(~1KB)를
 // 읽게 한다(2026-12-08). KV 읽기만(쓰기 0). 같은 내용은 /status · /4ai/state 로 이미 공개돼 있어 인증이 없다.
 const BRIEF_STATE_STALE_S = 50 * 60;  // 회차 게시는 10분 크론 + 30분 심장박동 — 50분 넘게 묵으면 위급
-async function buildBrief(env, includeDaily = true) {
-  const st = await buildStatus(env);
-  let state = null;
-  try { state = JSON.parse((await env.FLEET_KV.get("4ai:state")) || "null"); } catch { state = null; }
+async function readState(env) {
+  try { return JSON.parse((await env.FLEET_KV.get("4ai:state")) || "null"); } catch { return null; }
+}
+
+async function readPickleAck(env) {
+  try {
+    const v = JSON.parse((await env.FLEET_KV.get("4ai:pickle_ack")) || "null");
+    return v && typeof v === "object" ? v : null;
+  } catch { return null; }
+}
+
+// 자가 치유 이력(허브 four_ai_hub/heal.py 가 게시한 hub.heal) — 지난 24시간 무늬별 수 · 되풀이 · 켜진 깃발 · 마지막 3건.
+function briefHeal(hub) {
+  const h = hub.heal && typeof hub.heal === "object" ? hub.heal : null;
+  if (!h) return null;
+  return {
+    count_24h: h.count_24h && typeof h.count_24h === "object" ? h.count_24h : {},
+    recurring: Array.isArray(h.recurring) ? h.recurring.slice(0, 8) : [],
+    flags: h.flags && typeof h.flags === "object" ? h.flags : {},
+    last: Array.isArray(h.last) ? h.last.slice(0, 3) : [],
+  };
+}
+
+// 피클 인수인계 큐(허브 four_ai_hub/handoff.py 가 게시한 hub.pickle_inbox) + 피클이 이미 받았다고 한 순번.
+function briefInbox(hub, ack) {
+  const b = hub.pickle_inbox && typeof hub.pickle_inbox === "object" ? hub.pickle_inbox : null;
+  if (!b) return null;
+  const node = typeof b.node === "string" ? b.node : null;
+  const acked = ack && node && Number.isInteger(ack[node]) ? ack[node] : null;
+  return { ...b, ack_received: acked, ack_hint: b.pending ? `ack_pickle_inbox {node: "${node}", seq: ${b.ack_upto}}` : null };
+}
+
+async function buildBrief(env, includeDaily = true, preState, preStatus) {
+  const st = preStatus || await buildStatus(env);
+  const state = preState !== undefined ? preState : await readState(env);
   const hub = state && state.hub && typeof state.hub === "object" ? state.hub : {};
   const pl = state && state.pipeline && typeof state.pipeline === "object" ? state.pipeline : {};
   const nodes = {};
@@ -604,8 +654,42 @@ async function buildBrief(env, includeDaily = true) {
     quota,
     render_age_s: st.render ? st.render.last_ok_age_s ?? null : null,
   };
+  out.auto_healed = briefHeal(hub);
+  out.pickle_inbox = briefInbox(hub, hub.pickle_inbox ? await readPickleAck(env) : null);
   if (includeDaily) out.daily = hub.daily ?? null;
   return out;
+}
+
+// 피클 받기 — 그 호기 큐를 seq 까지 받은 것으로 적는다(KV 쓰기는 순번이 오를 때만 1건).
+// 공개된 묶음(hub.pickle_inbox)이 그 호기 것이면 ack_upto 를 넘지 않게 줄인다 — 보지 못한 항목을 지우지 않게.
+async function pickleAck(env, node, seq) {
+  if (node !== "h1" && node !== "h2") return { status: 400, body: { ok: false, error: "bad_node" } };
+  let n = Number(seq);
+  if (!Number.isInteger(n) || n < 1 || n > 1e9) return { status: 400, body: { ok: false, error: "bad_seq" } };
+  const state = await readState(env);
+  const pub = state && state.hub && state.hub.pickle_inbox;
+  let capped = false;
+  if (pub && pub.node === node && Number.isInteger(pub.ack_upto) && n > pub.ack_upto) { n = pub.ack_upto; capped = true; }
+  const cur = (await readPickleAck(env)) || {};
+  if (Number.isInteger(cur[node]) && cur[node] >= n) {
+    return { status: 200, body: { ok: true, node, seq: n, stored: false, capped } };
+  }
+  cur[node] = n;
+  cur.at = new Date().toISOString();
+  await kvPut(env, "4ai:pickle_ack", JSON.stringify(cur));
+  return { status: 200, body: { ok: true, node, seq: n, stored: true, capped,
+    note: "오라클이 다음 회차(1호기 10분 · 2호기 30분)에 그 순번까지 지운다" } };
+}
+
+async function toolAckPickleInbox(args, request, env) {
+  const headerTok = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+  const argTok = typeof args.token === "string" ? args.token.trim() : "";
+  const token = headerTok || argTok;
+  if (agentForToken(`Bearer ${token}`, env) !== "pickle") {
+    return toolResult({ ok: false, error: "unauthorized", hint: "피클 슬롯 토큰(FOURAI_TOKEN_PICKLE)이 필요하다." }, true);
+  }
+  const out = await pickleAck(env, String(args.node || ""), args.seq);
+  return toolResult({ hub: HUB_URL, ...out.body }, out.status !== 200);
 }
 
 async function toolGet4aiBrief(args, env) {
@@ -678,6 +762,7 @@ async function mcpCallTool(name, args, request, env) {
     case "get_fleet_status": return await toolGetFleetStatus(args, env);
     case "get_4ai_brief": return await toolGet4aiBrief(args, env);
     case "submit_4ai_turn": return await toolSubmit4aiTurn(args, request, env);
+    case "ack_pickle_inbox": return await toolAckPickleInbox(args, request, env);
     default: throw new Error(`unknown tool: ${name}`);
   }
 }
@@ -702,7 +787,8 @@ async function mcpOne(msg, request, env) {
           "4-AI 협업 허브(오라클 1·2호기 + Cloudflare Worker)의 원격 MCP 서버다. " +
           "먼저 get_4ai_state 로 지금 차례(pipeline.current)와 pipeline_handoff 를 읽고, " +
           "규칙은 get_4ai_guide, 호기 상태는 get_fleet_status 로 본다. " +
-          "감시만 할 때는 get_4ai_brief 하나(~1KB: 호기 생존·시험, 배포, 허브 의사 코드, 한도, 어제 하루 요약)로 충분하다. " +
+          "감시만 할 때는 get_4ai_brief 하나(호기 생존·시험, 배포, 허브 의사 코드, 한도, 어제 하루 요약, 자가 치유 auto_healed, " +
+          "피클 인수인계 pickle_inbox)로 충분하다. pickle_inbox 를 읽었으면 ack_pickle_inbox {node, seq: ack_upto} 로 받는다. " +
           "내 턴이면 submit_4ai_turn 으로 claims 를 낸다(슬롯 토큰 필요 — arguments.token 또는 Authorization 헤더). " +
           "개인정보(전화·주민번호·카드·이메일·이름·주소)는 쓰지 않는다. 결제·발송·광고 동의는 하지 않는다.",
       });
@@ -877,6 +963,451 @@ async function handleLlm(request, env) {
   });
 }
 
+// ── 모바일 관제 대시보드(/4ai/dash) ───────────────────────────────────────────
+// 밝은 iOS 카드 화면 하나 — 4-AI 라운드 · 1·2호기 CPU/메모리/디스크/시험 · 오늘 무료 몫 소진율(눈금 = 오늘 지난 시간)
+// · 자가 치유 이력 · 피클 인수인계. 페이지는 고정 HTML, 숫자는 /4ai/dash.json(KV 읽기만, 쓰기 0)을 60초마다(탭이 보일 때만).
+// 공개 끝점(/status · /4ai/state)에 이미 있는 것만 보여 주므로 인증이 없다. 글은 textContent 로만 넣는다.
+const DASH_HISTORY = 8;
+async function buildDash(env) {
+  const [state, st] = await Promise.all([readState(env), buildStatus(env)]);
+  const brief = await buildBrief(env, false, state, st);
+  const hub = state && state.hub && typeof state.hub === "object" ? state.hub : {};
+  const pl = state && state.pipeline && typeof state.pipeline === "object" ? state.pipeline : {};
+  const turns = (Array.isArray(pl.turns) ? pl.turns : []).slice(0, 8).map((t) => ({
+    agent: t.agent ?? null, status: t.status ?? null, mode: t.mode ?? null,
+    reason: t.skip_reason ? clip(t.skip_reason, 40) : null, at: t.completed_at ?? null,
+  }));
+  const quota = {};
+  for (const [k, q] of Object.entries(hub.quota && typeof hub.quota === "object" ? hub.quota : {})) {
+    if (q && typeof q === "object") {
+      quota[k] = { used: Number(q.used) || 0, limit: Number(q.limit) || 0, state: q.state ?? null, rest_until: q.rest_until ?? null };
+    }
+  }
+  const nodeDetail = {};
+  for (const [id, n] of Object.entries(st.nodes)) {
+    const mem = Number(n.mem_total_mb) > 0 ? Math.round((1000 * Number(n.mem_used_mb)) / Number(n.mem_total_mb)) / 10 : null;
+    nodeDetail[id] = { mem_pct: Number.isFinite(mem) ? mem : null, load1: n.load1 ?? null, workers_ok: n.workers_ok ?? null };
+  }
+  const history = (await fouraiHistory(env)).slice(0, DASH_HISTORY).map((h) => ({
+    round_id: h.round_id ?? null, at: h.at ?? null, reward: h.reward ?? null, quorum: h.quorum ?? null,
+  }));
+  return {
+    ...brief,
+    generated_at: new Date().toISOString(),
+    round: {
+      question: pl.question ? clip(pl.question, 120) : null, status: pl.status ?? null,
+      order: Array.isArray(pl.order) ? pl.order.slice(0, 4) : ["chatgpt", "claude", "gemini", "pickle"], turns,
+      reward: state ? state.rl_4ai_reward ?? null : null, reward_max: state ? state.reward_max ?? null : null,
+    },
+    quota_detail: quota,
+    node_detail: nodeDetail,
+    heal: hub.heal && typeof hub.heal === "object" ? hub.heal : null,
+    history,
+    llm: await llmQuota(env),
+  };
+}
+
+const DASH_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; " +
+  "img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+function dashPage() {
+  return new Response(DASH_HTML, {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8", "cache-control": "no-store",
+      "content-security-policy": DASH_CSP, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
+    },
+  });
+}
+
+const DASH_HTML = `<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="4-AI 관제">
+<title>4-AI 관제</title>
+<style>
+:root {
+  color-scheme: light;
+  --plane: #f2f2f7; --card: #ffffff; --ink: #191919; --ink-2: #666666; --hair: rgba(11,11,11,0.10);
+  --accent: #257de0; --accent-track: #cce3fd;
+  --good: #0aac23; --good-ink: #006c10; --warning: #fbb315; --warning-track: #fde8b8;
+  --serious: #f18a59; --critical: #dc3c3d; --critical-track: #f8d0d0;
+  --chip: #f2f2f7;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --plane: #0b0b0b; --card: #191919; --ink: #efefef; --ink-2: #9c9c9c; --hair: rgba(255,255,255,0.10);
+    --accent: #338ced; --accent-track: #0e3d7e;
+    --good: #0aac23; --good-ink: #53c556; --warning: #fbb315; --warning-track: #4a3a10;
+    --serious: #f18a59; --critical: #dc3c3d; --critical-track: #4a1c1c;
+    --chip: #262626;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--plane); color: var(--ink);
+  font: 15px/1.4 system-ui, -apple-system, "SF Pro Text", "Apple SD Gothic Neo", "Segoe UI", sans-serif;
+  -webkit-text-size-adjust: 100%; }
+main { max-width: 640px; margin: 0 auto; padding: calc(12px + env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom)); }
+header h1 { font-size: 34px; line-height: 1.15; font-weight: 700; margin: 8px 0 2px; letter-spacing: -0.02em; }
+.sub { color: var(--ink-2); font-size: 13px; }
+.card { background: var(--card); border-radius: 16px; padding: 14px 16px; margin-top: 14px;
+  box-shadow: 0 1px 2px rgba(0,0,0,0.04), 0 0 0 1px var(--hair); }
+.card h2 { font-size: 13px; font-weight: 600; text-transform: none; color: var(--ink-2); margin: 0 0 10px; letter-spacing: 0.01em; }
+.hero { display: flex; align-items: center; gap: 14px; }
+.hero .big { font-size: 48px; font-weight: 700; line-height: 1; letter-spacing: -0.02em; }
+.hero .why { color: var(--ink-2); font-size: 13px; margin-top: 4px; word-break: break-word; }
+.badge { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; border-radius: 22px;
+  color: #fff; font-weight: 700; font-size: 22px; flex: none; }
+.badge.sm { width: 18px; height: 18px; border-radius: 9px; font-size: 11px; }
+.s-good { background: var(--good); } .s-warning { background: var(--warning); color: #0b0b0b; }
+.s-critical { background: var(--critical); } .s-idle { background: var(--ink-2); } .s-accent { background: var(--accent); }
+.steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.step { background: var(--chip); border-radius: 12px; padding: 10px 8px; text-align: center; min-width: 0; }
+.step.now { box-shadow: inset 0 0 0 2px var(--accent); }
+.step .name { font-weight: 600; font-size: 14px; }
+.step .st { font-size: 12px; color: var(--ink-2); margin-top: 4px; display: flex; gap: 4px; align-items: center; justify-content: center; }
+.step .rs { font-size: 11px; color: var(--ink-2); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kv { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 10px; font-size: 13px; color: var(--ink-2); }
+.kv b { color: var(--ink); font-weight: 600; }
+.q { font-size: 13px; color: var(--ink-2); margin: 0 0 10px; }
+.node { padding: 10px 0; border-top: 1px solid var(--hair); }
+.node:first-of-type { border-top: 0; padding-top: 0; }
+.node-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.node-head .title { font-weight: 600; }
+.node-head .meta { margin-left: auto; font-size: 12px; color: var(--ink-2); }
+.meter-row { display: grid; grid-template-columns: 7.5em 1fr 5.5em; gap: 10px; align-items: center; margin: 7px 0; font-size: 13px; }
+.meter-row .lbl { color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meter-row .fig { text-align: right; font-variant-numeric: tabular-nums; color: var(--ink); }
+.meter-row .fig small { display: block; color: var(--ink-2); font-size: 11px; }
+.track { position: relative; height: 8px; border-radius: 4px; background: var(--accent-track); }
+.track .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 4px; background: var(--accent); min-width: 0; }
+.track.warning { background: var(--warning-track); } .track.warning .fill { background: var(--warning); }
+.track.critical { background: var(--critical-track); } .track.critical .fill { background: var(--critical); }
+.track .pace { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; background: var(--ink-2); border-radius: 1px; }
+.meter-row.stack { grid-template-columns: 1fr auto; row-gap: 6px; margin: 12px 0; }
+.meter-row.stack .track { grid-column: 1 / -1; grid-row: 2; }
+.meter-row.stack .lbl { white-space: normal; }
+.meter-row.stack .fig small { display: inline; margin-left: 6px; }
+@media (max-width: 380px) { .meter-row { grid-template-columns: 1fr 4.5em; } .meter-row .track { grid-column: 1 / -1; grid-row: 2; } }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { background: var(--chip); border-radius: 999px; padding: 3px 10px; font-size: 12px; display: inline-flex; gap: 5px; align-items: center; }
+.list { margin: 10px 0 0; padding: 0; list-style: none; }
+.list li { display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: start; padding: 8px 0; border-top: 1px solid var(--hair); font-size: 13px; }
+.list li:first-child { border-top: 0; }
+.list .t { color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.list .x { word-break: break-word; }
+.list .n { color: var(--ink-2); white-space: nowrap; }
+.empty { color: var(--ink-2); font-size: 13px; }
+.spark { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+.spark .val { font-size: 22px; font-weight: 600; }
+.spark .val small { font-size: 13px; color: var(--ink-2); font-weight: 400; }
+.spark svg { flex: 1; height: 36px; overflow: visible; }
+.hint { font-size: 12px; color: var(--ink-2); margin-top: 8px; word-break: break-all; }
+footer { text-align: center; font-size: 12px; color: var(--ink-2); margin-top: 18px; }
+footer a { color: var(--accent); text-decoration: none; }
+.err { color: var(--critical); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>4-AI 관제</h1>
+    <div class="sub" id="updated">불러오는 중…</div>
+  </header>
+  <section class="card" aria-label="전체 상태"><div class="hero" id="hero"></div></section>
+  <section class="card" aria-label="4-AI 라운드"><h2>4-AI 라운드</h2><div id="round"></div></section>
+  <section class="card" aria-label="오라클 1·2호기"><h2>오라클 1·2호기</h2><div id="nodes"></div></section>
+  <section class="card" aria-label="오늘 무료 몫"><h2>오늘 무료 몫 소진율 <span class="sub">· 눈금 = 오늘 지난 시간</span></h2><div id="quota"></div></section>
+  <section class="card" aria-label="자가 치유"><h2>자가 치유 (최근 24시간)</h2><div id="heal"></div></section>
+  <section class="card" aria-label="피클 인수인계"><h2>피클 인수인계</h2><div id="inbox"></div></section>
+  <footer><a href="/4ai/brief">brief JSON</a> · <a href="/4ai/dash.json">dash JSON</a> · <a href="/status">status</a> · 60초마다 갱신</footer>
+</main>
+<script>
+(function () {
+  "use strict";
+  var AGENTS = { chatgpt: "ChatGPT", claude: "Claude", gemini: "Gemini", pickle: "피클" };
+  var QUOTA = {
+    claude_routine_runs: ["Claude 예약 실행", "Asia/Seoul"],
+    workers_ai_gpt_oss: ["ChatGPT (gpt-oss)", "UTC"],
+    gemini_flash: ["Gemini Flash", "America/Los_Angeles"],
+    gemini_flash_lite: ["Gemini Flash-Lite", "America/Los_Angeles"]
+  };
+  var HEAL = { kv_quota: "KV 한도", worker_dead: "워커 꺼짐", worker_hung: "워커 멈춤", worker_stale: "워커 옛 코드",
+    mirror_lag: "게시 지연", steal_throttle: "CPU steal", bridge_timeout: "중계 시간 초과" };
+  var ACTION = { publish_lean: "게시 줄이기", restart_worker: "워커 다시 띄움", force_publish: "강제 게시", slow_mode: "느림 모드" };
+  var FLAG = { publish_lean: "게시 줄이기", slow_mode: "느림 모드", bridge_backoff: "중계 쉬기" };
+  var REASON = { quota_paced: "몫 아낌", no_fire: "Fire 없음", backoff: "중계 쉬기", quota_exhausted: "한도 소진",
+    bridge_error: "중계 오류", daily_cap: "하루 상한", overdue: "시한 초과", test: "시험" };
+  function reasonName(r) { var k = String(r || "").split(";")[0].split(":")[0].split(">")[0]; return REASON[k] || k; }
+  var LEVEL = { ok: ["good", "✓", "정상"], warn: ["warning", "!", "주의"], critical: ["critical", "✕", "위급"] };
+
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = String(text);
+    return e;
+  }
+  function add(parent) { for (var i = 1; i < arguments.length; i++) if (arguments[i]) parent.appendChild(arguments[i]); return parent; }
+  function badge(kind, glyph, label, small) {
+    var b = el("span", "badge s-" + kind + (small ? " sm" : ""), glyph);
+    b.setAttribute("aria-hidden", "true");
+    if (label) b.title = label;
+    return b;
+  }
+  var kstFmt = new Intl.DateTimeFormat("ko-KR", { timeZone: "Asia/Seoul", hour: "2-digit", minute: "2-digit", hour12: false });
+  function kst(iso) { var t = Date.parse(iso); return isFinite(t) ? kstFmt.format(new Date(t)) : "–"; }
+  function ago(sec) {
+    if (sec === null || sec === undefined || !isFinite(sec)) return "–";
+    if (sec < 90) return Math.round(sec) + "초 전";
+    if (sec < 5400) return Math.round(sec / 60) + "분 전";
+    return (sec / 3600).toFixed(1) + "시간 전";
+  }
+  function dayElapsed(tz) {
+    try {
+      var parts = new Intl.DateTimeFormat("en-US", { timeZone: tz, hour: "numeric", minute: "numeric", hourCycle: "h23" }).formatToParts(new Date());
+      var h = 0, m = 0;
+      parts.forEach(function (p) { if (p.type === "hour") h = +p.value; if (p.type === "minute") m = +p.value; });
+      return (h * 60 + m) / 1440;
+    } catch (e) { return null; }
+  }
+  function meter(label, value, max, opts) {
+    opts = opts || {};
+    var pct = max > 0 ? Math.max(0, Math.min(1, value / max)) : 0;
+    var row = el("div", "meter-row" + (opts.stack ? " stack" : ""));
+    var track = el("div", "track" + (opts.sev && opts.sev !== "accent" ? " " + opts.sev : ""));
+    track.setAttribute("role", "meter");
+    track.setAttribute("aria-label", label);
+    track.setAttribute("aria-valuemin", "0");
+    track.setAttribute("aria-valuemax", String(max));
+    track.setAttribute("aria-valuenow", String(value));
+    track.title = opts.title || (label + " " + Math.round(pct * 100) + "%");
+    var fill = el("div", "fill");
+    fill.style.width = (pct * 100).toFixed(1) + "%";
+    add(track, fill);
+    if (opts.pace !== null && opts.pace !== undefined) {
+      var mk = el("div", "pace");
+      mk.style.left = (opts.pace * 100).toFixed(1) + "%";
+      add(track, mk);
+    }
+    var fig = el("div", "fig", opts.fig || Math.round(pct * 100) + "%");
+    if (opts.sub) add(fig, el("small", "", opts.sub));
+    return add(row, el("div", "lbl", label), track, fig);
+  }
+  function sevFor(pct, warn, crit) { return pct >= crit ? "critical" : pct >= warn ? "warning" : "accent"; }
+
+  function renderHero(d) {
+    var box = document.getElementById("hero");
+    box.textContent = "";
+    var lv = LEVEL[d.level] || ["idle", "?", d.level || "알 수 없음"];
+    var why = (d.why || []).concat(d.doctor && d.doctor.codes ? d.doctor.codes : []);
+    add(box, badge(lv[0], lv[1], lv[2]),
+      add(el("div"), el("div", "big", lv[2]), el("div", "why", why.length ? why.slice(0, 6).join(" · ") : "문제 없음")));
+  }
+
+  function renderRound(d) {
+    var box = document.getElementById("round");
+    box.textContent = "";
+    var r = d.round || {}, pl = d.pipeline || {};
+    if (r.question) add(box, el("p", "q", r.question));
+    var steps = el("div", "steps");
+    var byAgent = {};
+    (r.turns || []).forEach(function (t) { byAgent[t.agent] = t; });
+    (r.order && r.order.length ? r.order : ["chatgpt", "claude", "gemini", "pickle"]).forEach(function (a) {
+      var t = byAgent[a] || {}, now = pl.current === a && r.status === "running";
+      var s = el("div", "step" + (now ? " now" : ""));
+      var kind = "idle", glyph = "○", label = "대기";
+      if (t.status === "done") { kind = "good"; glyph = "✓"; label = "완료"; }
+      else if (t.status === "skipped") { kind = "idle"; glyph = "↷"; label = "건너뜀"; }
+      else if (now) { kind = "accent"; glyph = "●"; label = "지금"; }
+      add(s, el("div", "name", AGENTS[a] || a), add(el("div", "st"), badge(kind, glyph, label, true), el("span", "", label)));
+      if (t.reason) add(s, el("div", "rs", reasonName(t.reason)));
+      if (t.reason) s.title = t.reason;
+      add(steps, s);
+    });
+    add(box, steps);
+    add(box, add(el("div", "kv"),
+      add(el("span", "", "진행 "), el("b", "", pl.progress || "–")),
+      add(el("span", "", "상태 게시 "), el("b", "", ago(pl.state_age_s))),
+      add(el("span", "", "회차 "), el("b", "", pl.round_id || "–"))));
+    var hist = (d.history || []).filter(function (h) { return typeof h.reward === "number"; }).reverse();
+    if (hist.length) {
+      var max = r.reward_max || Math.max.apply(null, hist.map(function (h) { return h.reward; })) || 1;
+      var last = hist[hist.length - 1];
+      var ns = "http://www.w3.org/2000/svg", W = 200, H = 36;
+      var svg = document.createElementNS(ns, "svg");
+      svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+      svg.setAttribute("preserveAspectRatio", "none");
+      svg.setAttribute("role", "img");
+      svg.setAttribute("aria-label", "최근 " + hist.length + "회차 보상: " + hist.map(function (h) { return h.reward; }).join(", "));
+      var pts = hist.map(function (h, i) {
+        var x = hist.length > 1 ? (i / (hist.length - 1)) * W : W / 2;
+        var y = H - 3 - (Math.max(0, h.reward) / max) * (H - 6);
+        return [x, y, h];
+      });
+      var line = document.createElementNS(ns, "polyline");
+      line.setAttribute("points", pts.map(function (p) { return p[0].toFixed(1) + "," + p[1].toFixed(1); }).join(" "));
+      line.setAttribute("fill", "none");
+      line.setAttribute("stroke", "var(--ink-2)");
+      line.setAttribute("stroke-width", "2");
+      line.setAttribute("vector-effect", "non-scaling-stroke");
+      line.setAttribute("stroke-linejoin", "round");
+      svg.appendChild(line);
+      pts.forEach(function (p, i) {
+        var hit = document.createElementNS(ns, "circle");
+        hit.setAttribute("cx", p[0]); hit.setAttribute("cy", p[1]);
+        hit.setAttribute("r", i === pts.length - 1 ? 4 : 8);
+        hit.setAttribute("fill", i === pts.length - 1 ? "var(--accent)" : "transparent");
+        var tt = document.createElementNS(ns, "title");
+        tt.textContent = kst(p[2].at) + " · 보상 " + p[2].reward + (p[2].quorum ? " · " + p[2].quorum : "");
+        hit.appendChild(tt);
+        svg.appendChild(hit);
+      });
+      add(box, add(el("div", "spark"),
+        add(el("div", "val", last.reward), el("small", "", r.reward_max ? " / " + r.reward_max + " 보상" : " 보상")), svg));
+    }
+  }
+
+  function renderNodes(d) {
+    var box = document.getElementById("nodes");
+    box.textContent = "";
+    var ids = Object.keys(d.nodes || {}).sort();
+    if (!ids.length) { add(box, el("div", "empty", "호기 소식이 아직 없다")); return; }
+    ids.forEach(function (id) {
+      var n = d.nodes[id], x = (d.node_detail || {})[id] || {};
+      var row = el("div", "node");
+      var head = add(el("div", "node-head"),
+        badge(n.ok ? "good" : "critical", n.ok ? "✓" : "✕", n.ok ? "살아 있음" : "침묵", true),
+        el("span", "title", (id === "h1" ? "1호기" : id === "h2" ? "2호기" : id) + (n.ok ? "" : " · 침묵")),
+        el("span", "meta", "소식 " + ago(n.age_s)));
+      add(row, head);
+      if (typeof n.cpu_pct === "number") add(row, meter("CPU", n.cpu_pct, 100, { sev: sevFor(n.cpu_pct, 85, 95), fig: Math.round(n.cpu_pct) + "%",
+        title: "CPU " + n.cpu_pct + "% (44~64% 는 승인된 바쁜 구간)" }));
+      if (typeof x.mem_pct === "number") add(row, meter("메모리", x.mem_pct, 100, { sev: sevFor(x.mem_pct, 85, 95), fig: Math.round(x.mem_pct) + "%" }));
+      if (typeof n.disk_pct === "number") add(row, meter("디스크", n.disk_pct, 100, { sev: sevFor(n.disk_pct, 85, 95), fig: Math.round(n.disk_pct) + "%" }));
+      var tests = n.tests_ok === true ? ["good", "✓", "시험 통과"] : n.tests_ok === false ? ["critical", "✕", "시험 실패"] : ["idle", "–", "시험 모름"];
+      add(row, add(el("div", "kv"),
+        add(el("span", "chip"), badge(tests[0], tests[1], tests[2], true), el("span", "", tests[2])),
+        n.head ? add(el("span", "chip"), el("span", "", "HEAD " + n.head)) : null,
+        typeof x.load1 === "number" ? add(el("span", "chip"), el("span", "", "load " + x.load1)) : null));
+      add(box, row);
+    });
+  }
+
+  function renderQuota(d) {
+    var box = document.getElementById("quota");
+    box.textContent = "";
+    var q = d.quota_detail || {};
+    var keys = Object.keys(q).sort(function (a, b) { return (QUOTA[a] ? 0 : 1) - (QUOTA[b] ? 0 : 1) || (a < b ? -1 : 1); });
+    if (!keys.length) { add(box, el("div", "empty", "장부 정보가 아직 없다")); return; }
+    keys.forEach(function (k) {
+      var v = q[k], meta = QUOTA[k] || [k, "UTC"];
+      var pct = v.limit > 0 ? v.used / v.limit : 0;
+      var el2 = dayElapsed(meta[1]);
+      var resting = v.state === "resting" || v.state === "red";
+      var sev = resting || pct >= 0.95 ? "critical" : (pct >= 0.8 || (el2 !== null && pct > el2 + 0.15)) ? "warning" : "accent";
+      var word = resting ? "쉬는 중" : sev === "critical" ? "소진" : sev === "warning" ? "빠름" : "여유";
+      var speed = el2 && el2 > 0.02 ? (pct / el2).toFixed(1) + "×" : "–";
+      add(box, meter(meta[0], v.used, v.limit, {
+        sev: sev, pace: el2, stack: true, fig: v.used + " / " + v.limit, sub: Math.round(pct * 100) + "% · " + word,
+        title: meta[0] + ": " + v.used + "/" + v.limit + " (" + Math.round(pct * 100) + "%) · 오늘 지난 시간 " +
+          (el2 === null ? "–" : Math.round(el2 * 100) + "%") + " · 속도 " + speed + (v.rest_until ? " · 쉼 ~" + v.rest_until : "")
+      }));
+    });
+    if (d.llm && typeof d.llm.used === "number") {
+      add(box, el("div", "hint", "Worker 집계 gpt-oss 오늘(UTC) " + d.llm.used + " / " + d.llm.cap));
+    }
+  }
+
+  function healName(code) { return HEAL[code] || code; }
+  function actionName(a) {
+    a = String(a || "");
+    if (a.indexOf("bridge_backoff:") === 0) return "중계 쉬기 " + a.split(":")[1].replace("m", "분");
+    return ACTION[a] || a;
+  }
+
+  function renderHeal(d) {
+    var box = document.getElementById("heal");
+    box.textContent = "";
+    var h = d.heal || d.auto_healed;
+    if (!h) { add(box, el("div", "empty", "자가 치유 기록 없음 — 1차 복구가 필요한 일이 없었다")); return; }
+    var chips = el("div", "chips");
+    Object.keys(h.count_24h || {}).forEach(function (c) {
+      var rec = (h.recurring || []).indexOf(c) >= 0;
+      add(chips, add(el("span", "chip"), badge(rec ? "warning" : "accent", rec ? "!" : "↺", rec ? "되풀이" : "치유", true),
+        el("span", "", healName(c) + " ×" + h.count_24h[c] + (rec ? " · 되풀이" : ""))));
+    });
+    Object.keys(h.flags || {}).forEach(function (f) {
+      add(chips, add(el("span", "chip"), badge("idle", "⏱", "켜짐", true), el("span", "", (FLAG[f] || f) + " ~" + kst(h.flags[f]))));
+    });
+    if (chips.childNodes.length) add(box, chips);
+    else add(box, el("div", "empty", "최근 24시간 자가 치유 없음"));
+    var last = h.last || [];
+    if (last.length) {
+      var ul = el("ul", "list");
+      last.forEach(function (r) {
+        add(ul, add(el("li"), el("span", "t", kst(r.at)),
+          add(el("span", "x"), badge(r.ok ? "good" : "critical", r.ok ? "✓" : "✕", r.ok ? "복구됨" : "복구 실패", true),
+            el("span", "", " " + healName(r.code) + " → " + actionName(r.action) + (r.ok ? "" : " (실패)"))),
+          el("span", "n", r.n > 1 ? "×" + r.n : "")));
+      });
+      add(box, ul);
+    }
+  }
+
+  function renderInbox(d) {
+    var box = document.getElementById("inbox");
+    box.textContent = "";
+    var b = d.pickle_inbox;
+    if (!b) { add(box, el("div", "empty", "인수인계 큐가 아직 없다")); return; }
+    var lv = b.by_level || {};
+    add(box, add(el("div", "chips"),
+      add(el("span", "chip"), el("b", "", "안 받은 " + (b.pending || 0))),
+      lv.critical ? add(el("span", "chip"), badge("critical", "✕", "위급", true), el("span", "", "위급 " + lv.critical)) : null,
+      lv.warn ? add(el("span", "chip"), badge("warning", "!", "경고", true), el("span", "", "경고 " + lv.warn)) : null,
+      lv.info ? add(el("span", "chip"), el("span", "", "정보 " + lv.info)) : null,
+      add(el("span", "chip"), el("span", "", (b.node || "?") + " · 받은 순번 " + (b.acked || 0)))));
+    var rows = (b.urgent || []).concat(b.items || []);
+    if (rows.length) {
+      var ul = el("ul", "list");
+      rows.forEach(function (it) {
+        var k = it.level === "critical" ? ["critical", "✕"] : it.level === "warn" ? ["warning", "!"] : ["idle", "i"];
+        add(ul, add(el("li"), el("span", "t", "#" + it.seq + " " + kst(it.at)),
+          add(el("span", "x"), badge(k[0], k[1], it.level, true), el("span", "", " " + it.text)),
+          el("span", "n", it.n > 1 ? "×" + it.n : "")));
+      });
+      add(box, ul);
+    }
+    if (b.ack_hint) add(box, el("div", "hint", "피클 받기: " + b.ack_hint));
+  }
+
+  var timer = null;
+  function load() {
+    fetch("/4ai/dash.json", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (d) {
+      renderHero(d); renderRound(d); renderNodes(d); renderQuota(d); renderHeal(d); renderInbox(d);
+      document.getElementById("updated").textContent = "갱신 " + kstFmt.format(new Date()) + " KST";
+    }).catch(function (e) {
+      var u = document.getElementById("updated");
+      u.textContent = "불러오기 실패 — 60초 뒤 다시 (" + (e && e.message ? e.message : e) + ")";
+      u.className = "sub err";
+    });
+  }
+  function schedule() {
+    clearInterval(timer);
+    if (!document.hidden) timer = setInterval(load, 60000);
+  }
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) load(); schedule(); });
+  load();
+  schedule();
+})();
+</script>
+</body>
+</html>
+`;
+
 async function route(request, env) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
@@ -900,8 +1431,26 @@ async function route(request, env) {
       const raw = await env.FLEET_KV.get("4ai:state");
       let round = null;
       try { round = raw ? (JSON.parse(raw).round_id || null) : null; } catch { round = null; }
-      return json({ ok: true, ts: nowSec(), queued: queue.length, state_round: round, llm: await llmQuota(env) });
+      return json({ ok: true, ts: nowSec(), queued: queue.length, state_round: round, llm: await llmQuota(env),
+        pickle_ack: await readPickleAck(env) });
     }
+
+    if (path === "/4ai/pickle/ack") {
+      if (request.method !== "POST") return json({ error: "use POST" }, 405);
+      const auth = request.headers.get("authorization");
+      if (agentForToken(auth, env) !== "pickle" && !tokenOk(auth, env.FOURAI_ORACLE_TOKEN)) {
+        return json({ error: "unauthorized" }, 401);
+      }
+      const raw = await request.text();
+      if (raw.length > 512) return json({ error: "body_too_large" }, 413);
+      let body;
+      try { body = JSON.parse(raw); } catch { return json({ error: "bad_json" }, 400); }
+      const out = await pickleAck(env, String((body && body.node) || ""), body && body.seq);
+      return json(out.body, out.status);
+    }
+
+    if (path === "/4ai/dash") return dashPage();
+    if (path === "/4ai/dash.json") return json(await buildDash(env));
 
     if (path === "/4ai/guide") {
       if (request.method === "POST") {
