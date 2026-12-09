@@ -1248,8 +1248,32 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     check("dash.json 에 series", j.series && j.series.nodes.h7.length === 1);
     r = await worker.fetch(new Request(base + "/4ai/series"), fenv);
     check("RELAY 없으면 /4ai/series 503", r.status === 503);
+    r = await worker.fetch(new Request(base + "/4ai/glance"), fenv);
+    j = await r.json();
+    check("RELAY 없어도 /4ai/glance 200(할 일 · 그래프만 빠짐)", r.status === 200 && j.ok && j.board_ok === false && j.series_ok === false &&
+      j.ais.length === 4 && j.tasks.open === 0, JSON.stringify(j).slice(0, 300));
+    // 한눈에 — 아이폰 첫 화면용 ~2KB(링 % · 색 · 차례 점 · 24칸 그래프를 미리 계산)
+    r = await worker.fetch(new Request(base + "/4ai/glance"), renv);
+    const gtx = await r.text();
+    const g = JSON.parse(gtx);
+    const gai = (id) => g.ais.find((x) => x.id === id);
+    check("/4ai/glance 200 · 2.5KB 안", r.status === 200 && g.ok && gtx.length < 2500, `${r.status} ${gtx.length}`);
+    check("glance 전체 색 · 한 줄", g.color === "green" && g.why === "모두 정상" && g.more === "/4ai/dash.json", JSON.stringify([g.color, g.why]));
+    check("glance AI 넷 순서 · 링 % · 색(80 노랑 · 95 빨강 · 쉬는 중 노랑)", g.ais.map((x) => x.id).join() === "chatgpt,claude,gemini,pickle" &&
+      gai("chatgpt").ring === 87 && gai("chatgpt").color === "yellow" && gai("gemini").color === "yellow" &&
+      gai("pickle").ring === 100 && gai("pickle").color === "red", JSON.stringify(g.ais));
+    check("glance AI 한 줄: 알린 일 > 차례", gai("pickle").line === "04:00 시트 처리" && gai("chatgpt").line === "이번 회차 건너뜀(몫 아낌)" &&
+      gai("gemini").current === true && gai("claude").current === false);
+    check("glance 차례 점", g.round.progress === "2/4" && g.round.name === "Gemini" && g.round.done === 1 && g.round.total === 4 &&
+      g.round.dots.map((d) => d.s).join() === "skipped,done,current,waiting", JSON.stringify(g.round));
+    const g7 = g.servers.find((x) => x.id === "h7");
+    check("glance 서버: 색 · 24칸 그래프(마지막 칸 = 지금)", g7 && g7.color === "green" && g7.mem === 50 &&
+      g7.spark.cpu.length === 24 && g7.spark.cpu[23] === 98 && g7.spark.cpu[0] === null && g7.spark.mem[23] === 50, JSON.stringify(g7));
+    check("glance 할 일 · 알림", g.tasks.user === 1 && g.tasks.top.length >= 1 && g.tasks.top.every((x) => x.length <= 61) &&
+      g.alerts.includes("사용자 할 일 1") && g.alerts.includes("피클 한도 100%") && g.alerts.length <= 5, JSON.stringify([g.tasks, g.alerts]));
+    check("glance 에 개인정보 없음", !/@|010-?\d{4}/.test(gtx));
     // 공개 읽기는 CORS — 다른 주소의 미니 앱이 브라우저에서 바로 읽는다(쓰기 · 인증 끝점은 그대로)
-    for (const pth of ["/4ai/board", "/4ai/dash.json", "/usage", "/4ai/brief", "/4ai/series", "/status"]) {
+    for (const pth of ["/4ai/board", "/4ai/dash.json", "/4ai/glance", "/usage", "/4ai/brief", "/4ai/series", "/status"]) {
       r = await worker.fetch(new Request(base + pth), renv);
       check(`CORS 공개 읽기 ${pth}`, r.headers.get("access-control-allow-origin") === "*");
     }
