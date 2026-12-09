@@ -35,7 +35,7 @@ GitHub Actions  ──push(선택)──┘        │  KV: node:h1, node:h2, la
 | `deploy/deploy_cloudflare.sh` | 같은 일을 wrangler 로 하는 대안 | 계정/토큰 대기 |
 | `deploy/fleet_push.py` | 오라클 호기용 상태 푸셔(표준 라이브러리만) | 로컬 dry-run 검증 가능 |
 | `deploy/install_oracle.py` | 두 호기에 푸셔·토큰·크론(h1 분 2, h2 분 4) 설치 + 1회 실행 확인 | 배포 후 |
-| `render/server.js` | Render 무료 웹서비스용 상태판(허브 `/status` 를 읽어 카드로 렌더) | 로컬 렌더 검증 완료 |
+| `render/server.js` | Render 무료 웹서비스용 상태판(허브 `/status` 를 읽어 카드로 렌더). 사용량 카드: 모든 AI 무료 한도 · 허브 서버 · 미측정 목록 — Worker `/usage` 가 있으면 그것(피클 앱 % 포함), 없으면 `/4ai/state` 의 `usage`. 시험 `node render/test.mjs` | 로컬 렌더 검증 완료 |
 | `render.yaml` / `render/render.yaml` | Render Blueprint(`plan: free`, `region: singapore`) | 준비 |
 | `deploy/render_deploy.py` | Render API 로 서비스 생성(공개 저장소 URL, Git OAuth 불필요) | API 키 대기 |
 
