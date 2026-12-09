@@ -466,6 +466,7 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
       (r.headers.get("content-security-policy") || "").includes("connect-src 'self'") &&
       mh.includes('name="apple-mobile-web-app-capable"') && mh.includes("viewport-fit=cover") && mh.includes("safe-area-inset-top") &&
       mh.includes('fetch("/4ai/glance"') && !mh.includes("/4ai/dash.json") && mh.includes("prefers-color-scheme: light") &&
+      mh.includes('id="res"') && mh.includes("data-reset") && mh.includes("최근 결론") && mh.includes("max-height:700px") &&
       /ICON = \{ green: "(✓|\\u2713)", yellow: "!", red: "(✕|\\u2715)"/.test(mh) && !mh.includes("innerHTML") && mh.includes('href="/4ai/dash"'), `${r.status} ${mh.length}`);
   }
   check("사용량 읽기는 KV 쓰기 0", fenv.FLEET_KV._m.size === w0);
@@ -1126,6 +1127,10 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     r = await worker.fetch(new Request(base + "/4ai/state", { method: "POST", headers: { authorization: "Bearer oracle-token-456" },
       body: JSON.stringify({ state: {
         round_id: "r4-board", at: nowIso, pipeline_at: nowIso, agent_reliability: { claude: 0.7693, pickle: 0.4231 },
+        question: "공용 기억에서 확정할 것은 무엇인가", quorum: "3/4", agents: ["claude", "gemini", "pickle"], rl_4ai_reward: 7, reward_max: 9,
+        confirmed: [{ key: "a", text: "회차 끝에 방금 쓴 값을 다시 읽어 확인한다", consensus: 0.8 }, { key: "b", text: "병렬 처리가 기본이다", consensus: 0.7 },
+          { key: "c", text: "셋째 줄은 화면에 안 싣는다", consensus: 0.6 }],
+        unverified: [{ key: "u", text: "미검증" }], conflicts: [],
         next_actions: ["메모리 승격 후보 확인", { text: "h2 시험 다시" }],
         pipeline: { status: "running", current: "gemini", progress: "2/4", question: "장기 기억으로 승격할 만한 사실은 무엇인가",
           turns: [{ agent: "chatgpt", status: "skipped", skip_reason: "quota_paced;skip_now" }, { agent: "claude", status: "done" },
@@ -1267,7 +1272,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     const gtx = await r.text();
     const g = JSON.parse(gtx);
     const gai = (id) => g.ais.find((x) => x.id === id);
-    check("/4ai/glance 200 · 2.5KB 안", r.status === 200 && g.ok && gtx.length < 2500, `${r.status} ${gtx.length}`);
+    check("/4ai/glance 200 · 3KB 안", r.status === 200 && g.ok && new TextEncoder().encode(gtx).length < 3072, `${r.status} ${gtx.length}`);
     check("glance 전체 색 · 한 줄", g.color === "green" && g.why === "모두 정상" && g.more === "/4ai/dash.json", JSON.stringify([g.color, g.why]));
     check("glance AI 넷 순서 · 링 % · 색(80 노랑 · 95 빨강 · 쉬는 중 노랑)", g.ais.map((x) => x.id).join() === "chatgpt,claude,gemini,pickle" &&
       gai("chatgpt").ring === 87 && gai("chatgpt").color === "yellow" && gai("gemini").color === "yellow" &&
@@ -1282,6 +1287,13 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     check("glance 할 일 · 알림", g.tasks.user === 1 && g.tasks.top.length >= 1 && g.tasks.top.every((x) => x.length <= 61) &&
       g.alerts.includes("사용자 할 일 1") && g.alerts.includes("피클 한도 100%") && g.alerts.length <= 5, JSON.stringify([g.tasks, g.alerts]));
     check("glance 에 개인정보 없음", !/@|010-?\d{4}/.test(gtx));
+    check("glance 한도 초기화 시계: 피클은 % 몰라도 04:00", gai("pickle").reset === "04:00" && gai("pickle").reset_in_s > 0 &&
+      gai("pickle").reset_in_s <= 86400 && (gai("claude").reset === null || typeof gai("claude").reset_in_s === "number"), JSON.stringify(g.ais.map((x) => [x.id, x.reset, x.reset_in_s])));
+    check("glance 최근 결론: 질문 · 확정 두 줄 · 수 · 보상", g.result && g.result.id === "r4-board" && g.result.question === "공용 기억에서 확정할 것은 무엇인가" &&
+      g.result.confirmed.length === 2 && g.result.confirmed[0] === "회차 끝에 방금 쓴 값을 다시 읽어 확인한다" &&
+      g.result.counts.confirmed === 3 && g.result.counts.unverified === 1 && g.result.counts.conflicts === 0 &&
+      g.result.quorum === "3/4" && g.result.reward === 7 && g.result.reward_max === 9 && g.result.consensus === 0.7 && g.result.ago_s >= 0 && g.result.ago_s < 600,
+      JSON.stringify(g.result));
     // 공개 읽기는 CORS — 다른 주소의 미니 앱이 브라우저에서 바로 읽는다(쓰기 · 인증 끝점은 그대로)
     for (const pth of ["/4ai/board", "/4ai/dash.json", "/4ai/glance", "/usage", "/4ai/brief", "/4ai/series", "/status"]) {
       r = await worker.fetch(new Request(base + pth), renv);

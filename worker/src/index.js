@@ -1588,40 +1588,57 @@ html{-webkit-text-size-adjust:100%;background:var(--bg)}
 body{color:var(--ink);font:15px/1.3 -apple-system,BlinkMacSystemFont,"SF Pro Text","Apple SD Gothic Neo",system-ui,sans-serif;-webkit-font-smoothing:antialiased;
 max-width:520px;margin:0 auto;padding:calc(env(safe-area-inset-top) + 10px) 16px calc(env(safe-area-inset-bottom) + 24px)}
 button{font:inherit;color:inherit;background:none;border:0}
-header{display:flex;align-items:flex-end;justify-content:space-between;gap:8px;margin:2px 4px 10px}
-h1{font:700 34px/1.05 -apple-system,"SF Pro Display",system-ui,sans-serif;letter-spacing:.2px}
+header{display:flex;align-items:flex-end;justify-content:space-between;gap:8px;margin:0 4px 8px}
+h1{font:700 32px/1.05 -apple-system,"SF Pro Display",system-ui,sans-serif;letter-spacing:.2px}
 .sub{color:var(--ink2);font-size:13px;margin-top:3px}
 .pill{display:inline-flex;align-items:center;gap:6px;background:var(--card);border-radius:999px;padding:6px 12px 6px 7px;font-weight:600;font-size:14px;white-space:nowrap}
 .ic{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--gray);color:#fff;font:700 12px/1 system-ui,sans-serif;flex:none}
 .ic.green{background:var(--green)}.ic.yellow{background:var(--yellow)}.ic.red{background:var(--red)}.ic.sm{width:16px;height:16px;font-size:10px}
 .card{background:var(--card);border-radius:22px;padding:14px}
-.banner{display:flex;align-items:center;gap:10px;margin-bottom:10px;padding:10px 14px;border-radius:18px;font-size:14px}
+.banner{display:flex;align-items:center;gap:10px;margin-bottom:8px;padding:8px 14px;border-radius:18px;font-size:14px}
 .banner span.t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .banner .more{color:var(--ink2);font-size:13px}
-.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;margin-bottom:10px}
-.ai{position:relative;min-width:0;min-height:108px;display:flex;flex-direction:column;gap:4px;padding:12px 14px}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;margin-bottom:8px}
+.ai{position:relative;min-width:0;display:flex;flex-direction:column;gap:3px;padding:11px 13px}
 .ai.now{box-shadow:inset 0 0 0 2px var(--blue)}
 .ai .top{display:flex;align-items:center;gap:10px}
+.ai .pv{display:flex;flex-direction:column;gap:3px;min-width:0}
 .ai .pct{font:700 26px/1 -apple-system,"SF Pro Rounded","SF Pro Display",system-ui,sans-serif;font-variant-numeric:tabular-nums;display:flex;align-items:center;gap:5px}
+.ai .rs{font-size:11px;color:var(--ink2);white-space:nowrap;font-variant-numeric:tabular-nums}
+.ai .rs.soon{color:var(--ink);font-weight:600}
 .ai .pct small{font-size:14px;color:var(--ink2);font-weight:600}
 .ai .nm{font-weight:600;font-size:15px;display:flex;align-items:center;gap:6px}
 .badge{background:var(--blue);color:#fff;border-radius:6px;padding:1px 6px;font-size:11px;font-weight:700}
 .ai .ln{color:var(--ink2);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sec{color:var(--ink2);font-size:13px;margin:0 2px 8px;display:flex;justify-content:space-between}
-.srv{display:flex;align-items:center;gap:8px;padding:4px 0}
+.srv{display:flex;align-items:center;gap:8px;padding:2px 0}
 .srv+.srv{border-top:.5px solid var(--sep)}
 .srv .id{width:46px;font-weight:600;display:flex;flex-direction:column;gap:3px;font-size:15px}
 .srv .id small{color:var(--ink2);font-weight:400;font-size:11px}
-.mini{display:flex;flex-direction:column;align-items:center;width:42px;position:relative}
-.mini b{position:absolute;top:0;left:0;width:42px;height:42px;display:grid;place-items:center;font-size:11px;font-weight:700;font-variant-numeric:tabular-nums}
-.mini small{font-size:10px;color:var(--ink2);margin-top:2px}
+.mini{display:flex;flex-direction:column;align-items:center;width:38px;position:relative}
+.mini b{position:absolute;top:0;left:0;width:38px;height:38px;display:grid;place-items:center;font-size:11px;font-weight:700;font-variant-numeric:tabular-nums}
+.mini small{font-size:10px;color:var(--ink2);margin-top:1px}
 .sp{flex:1;min-width:0;display:flex;flex-direction:column;align-items:stretch;touch-action:none}
-.sp svg{width:100%;height:36px;display:block}
+.sp svg{width:100%;height:32px;display:block}
 .sp small{font-size:10px;color:var(--ink2);text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.round{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px;padding:12px 14px}
+.prog{margin-top:8px;padding:10px 14px}
+.round{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.hr{height:.5px;background:var(--sep);margin:7px 0}
+.res .h{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;color:var(--ink2)}
+.res .h .rw{display:flex;align-items:center;gap:5px;color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums}
+.res .q{font-weight:600;font-size:14px;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.res .bar{display:flex;align-items:center;gap:8px;margin-top:5px}
+.res .bar .b{flex:1;display:flex;gap:2px;height:6px}
+.res .bar .b i{display:block;height:6px;border-radius:3px;min-width:6px}
+.res .bar .b .ok{background:var(--green)}.res .bar .b .uv{background:var(--track)}.res .bar .b .cf{background:var(--red)}
+.res .bar small{font-size:11px;color:var(--ink2);white-space:nowrap;font-variant-numeric:tabular-nums}
+.res .c{font-size:13px;color:var(--ink2);margin-top:4px;display:flex;gap:6px;white-space:nowrap;overflow:hidden}
+.res .c span{overflow:hidden;text-overflow:ellipsis}
+.res .c b{color:var(--green);font-weight:700}
+@media (max-height:700px){.res .c2{display:none}}
 .dots{display:flex;gap:12px}
-.dot{display:flex;flex-direction:column;align-items:center;gap:3px;font-size:10px;color:var(--ink2)}
-.dot i{display:block;width:14px;height:14px;border-radius:50%;border:2px solid var(--ink3)}
+.dot{display:flex;flex-direction:column;align-items:center;gap:2px;font-size:10px;color:var(--ink2)}
+.dot i{display:block;width:13px;height:13px;border-radius:50%;border:2px solid var(--ink3)}
 .dot.done i{background:var(--green);border-color:var(--green)}
 .dot.current i{background:var(--blue);border-color:var(--blue);box-shadow:0 0 0 4px rgba(10,132,255,.25)}
 .dot.skipped i{border-style:dashed}
@@ -1653,9 +1670,14 @@ a.link{display:block;text-align:center;color:var(--blue);text-decoration:none;pa
 </header>
 <div id="banner"></div>
 <div class="grid" id="ais"></div>
-<div class="card" id="srvs"></div>
-<div class="card round" id="round"></div>
-<div class="card" style="margin-top:10px;padding:12px 14px"><button class="cell" id="tcell" aria-expanded="false" aria-controls="more" style="margin-top:0"><span>할 일</span><span class="v" id="tv">–</span></button></div>
+<div class="card" id="srvs" style="padding:10px 14px"></div>
+<div class="card prog">
+  <div class="round" id="round"></div>
+  <div class="hr"></div>
+  <div class="res" id="res"></div>
+  <div class="hr"></div>
+  <button class="cell" id="tcell" aria-expanded="false" aria-controls="more" style="margin-top:0"><span>할 일</span><span class="v" id="tv">–</span></button>
+</div>
 <div id="more">
   <div class="sec" style="margin-top:14px">할 일 · 알림</div>
   <div class="card list" id="tlist"></div>
@@ -1749,7 +1771,12 @@ a.link{display:block;text-align:center;color:var(--blue);text-decoration:none;pa
       pc.appendChild(document.createTextNode(a.ring === null ? "–" : a.ring));
       if (a.ring !== null) pc.appendChild(el("small", "", "%"));
       if (a.color === "yellow" || a.color === "red") pc.appendChild(icon(a.color, true));
-      top.appendChild(pc); c.appendChild(top);
+      var pv = el("div", "pv"); pv.appendChild(pc);
+      if (a.reset_in_s !== null && a.reset_in_s !== undefined) {
+        var rs = el("div", "rs"); rs.setAttribute("data-reset", String(a.reset_in_s)); rs.setAttribute("data-at", a.reset || "");
+        pv.appendChild(rs);
+      }
+      top.appendChild(pv); c.appendChild(top);
       var nm = el("div", "nm", a.name);
       if (a.current) nm.appendChild(el("span", "badge", "지금"));
       c.appendChild(nm);
@@ -1764,7 +1791,7 @@ a.link{display:block;text-align:center;color:var(--blue);text-decoration:none;pa
       id.appendChild(t); id.appendChild(el("small", "", s.ok ? (s.tests === false ? "시험 실패" : agoText(s.ago_s || 0)) : "소식 없음"));
       r.appendChild(id);
       [["CPU", s.cpu, "gray"], ["메모리", s.mem, pctColor(s.mem)], ["디스크", s.disk, pctColor(s.disk)]].forEach(function (m) {
-        var mi = el("div", "mini"); mi.appendChild(ring(m[1], m[2], 42, 5)); mi.appendChild(el("b", "", n(m[1])));
+        var mi = el("div", "mini"); mi.appendChild(ring(m[1], m[2], 38, 5)); mi.appendChild(el("b", "", n(m[1])));
         mi.appendChild(el("small", "", m[0])); mi.setAttribute("aria-label", m[0] + " " + n(m[1]) + "%"); r.appendChild(mi);
       });
       r.appendChild(s.spark && s.spark.mem ? spark(s.spark.mem) : el("div", "sp", ""));
@@ -1785,6 +1812,35 @@ a.link{display:block;text-align:center;color:var(--blue);text-decoration:none;pa
     rt.appendChild(el("small", "", "라운드 " + (ro.progress || (ro.done + "/" + ro.total))));
     rd.appendChild(rt);
 
+    var res = $("res"), R = g.result; res.replaceChildren();
+    if (R) {
+      var hh = el("div", "h");
+      hh.appendChild(el("span", "", "최근 결론 · " + (R.ago_s === null ? "?" : agoText(R.ago_s)) + (R.quorum ? " · 참여 " + R.quorum : "")));
+      if (R.reward !== null && R.reward_max) {
+        var rw = el("span", "rw"); var rp = Math.round(100 * R.reward / R.reward_max);
+        rw.appendChild(ring(rp, rp >= 78 ? "green" : rp >= 56 ? "yellow" : "red", 16, 3));
+        rw.appendChild(document.createTextNode("보상 " + R.reward + "/" + R.reward_max));
+        rw.setAttribute("aria-label", "보상 " + R.reward + " / " + R.reward_max); hh.appendChild(rw);
+      }
+      res.appendChild(hh);
+      if (R.question) res.appendChild(el("div", "q", R.question));
+      var ct = R.counts || {}, tot = (ct.confirmed || 0) + (ct.unverified || 0) + (ct.conflicts || 0);
+      var bar = el("div", "bar"), bb = el("div", "b");
+      [["ok", ct.confirmed], ["uv", ct.unverified], ["cf", ct.conflicts]].forEach(function (x) {
+        if (x[1]) { var i = el("i", x[0]); i.style.flex = String(x[1]); bb.appendChild(i); }
+      });
+      if (!tot) { var e0 = el("i", "uv"); e0.style.flex = "1"; bb.appendChild(e0); }
+      bb.setAttribute("aria-hidden", "true");
+      bar.appendChild(bb);
+      bar.appendChild(el("small", "", "확정 " + (ct.confirmed || 0) + " · 미검증 " + (ct.unverified || 0) + " · 충돌 " + (ct.conflicts || 0)));
+      res.appendChild(bar);
+      (R.confirmed || []).forEach(function (x, k) {
+        var ln = el("div", "c" + (k ? " c2" : "")); ln.appendChild(el("b", "", "\\u2713")); ln.appendChild(el("span", "", x)); res.appendChild(ln);
+      });
+    } else {
+      res.appendChild(el("div", "q", "아직 끝난 회차가 없다"));
+    }
+
     var tk = g.tasks || {};
     $("tv").replaceChildren(document.createTextNode((tk.open || 0) + "개 · 막힘 " + (tk.blocked || 0) + " · 사용자 몫 " + (tk.user || 0) + " "),
       el("span", "chev", "›"));
@@ -1798,7 +1854,7 @@ a.link{display:block;text-align:center;color:var(--blue);text-decoration:none;pa
     ["AI", "한도", "상태", "지금"].forEach(function (h) { hd.appendChild(el("th", "", h)); }); tb.appendChild(hd);
     (g.ais || []).forEach(function (a) {
       var tr = el("tr");
-      [a.name, a.ring === null ? "–" : a.ring + "%", { green: "여유", yellow: "주의", red: "거의 다 씀", gray: "모름" }[a.color] || a.color, a.line]
+      [a.name, (a.ring === null ? "–" : a.ring + "%") + (a.reset ? " · " + a.reset + " 초기화" : ""), { green: "여유", yellow: "주의", red: "거의 다 씀", gray: "모름" }[a.color] || a.color, a.line]
         .forEach(function (v) { tr.appendChild(el("td", "", v)); });
       tb.appendChild(tr);
     });
@@ -1810,17 +1866,32 @@ a.link{display:block;text-align:center;color:var(--blue);text-decoration:none;pa
     $("tbl").replaceChildren(tb);
   }
 
+  var gotAt = 0;
+  function left(sec) {
+    if (sec <= 0) return "곧";
+    var h = Math.floor(sec / 3600), m = Math.ceil((sec % 3600) / 60);
+    if (m === 60) { h += 1; m = 0; }
+    return h ? h + "시간 " + (m ? m + "분" : "") : m + "분";
+  }
   function tick() {
     if (!lastAt) return;
     var s = Math.max(0, Math.round((Date.now() - lastAt) / 1000));
     $("ago").textContent = agoText(s) + " 갱신";
+    var gone = Math.round((Date.now() - gotAt) / 1000);
+    var rs = document.querySelectorAll(".rs[data-reset]");
+    for (var i = 0; i < rs.length; i++) {
+      var l = Number(rs[i].getAttribute("data-reset")) - gone;
+      rs[i].textContent = "\\u21BB " + left(l).trim();
+      rs[i].className = "rs" + (l < 3600 ? " soon" : "");
+      rs[i].setAttribute("aria-label", "한도 초기화 " + rs[i].getAttribute("data-at") + ", " + left(l).trim() + " 남음");
+    }
   }
   function load() {
     fetch("/4ai/glance", { cache: "no-store" }).then(function (r) {
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function (g) {
-      last = g; lastAt = Date.parse(g.at) || Date.now();
+      last = g; lastAt = Date.parse(g.at) || Date.now(); gotAt = Date.now();
       $("err").hidden = true;
       render(g); tick();
     }).catch(function () {
@@ -3203,7 +3274,8 @@ function boardAis(state, self, board, nowMs) {
       health,
       trust: Number.isFinite(Number(rel[a])) ? Math.round(Number(rel[a]) * 100) / 100 : null,
       open_tasks: tasks.filter((x) => BOARD_OPEN.has(x.state) && x.owner === a).length,
-      quota_top: items.length ? { id: items[0].id, pct: Math.round(Number(items[0].pct)), state: items[0].state || null } : null,
+      quota_top: items.length ? { id: items[0].id, pct: Math.round(Number(items[0].pct)), state: items[0].state || null,
+        resets_at: typeof items[0].resets_at === "string" ? items[0].resets_at : null } : null,
       today_done: today ? (Number(today.done) || 0) : null,
       says: s && typeof s === "object" ? { state: s.state, doing: s.doing || "", ago_s: t - (Number(s.at) || 0),
         stale: t - (Number(s.at) || 0) > BOARD_SAYS_STALE_S } : null,
@@ -3303,6 +3375,28 @@ function glanceSpark(pts, col, t) {
   return sum.map((v, i) => (cnt[i] ? Math.round(v / cnt[i]) : null));
 }
 
+// 최근 라운드 결론(2026-12-10 사용자 4번) — 허브가 마지막으로 끝낸 회차의 질문 · 확정 두 줄 · 확정/미검증/충돌 수 · 보상.
+function glanceResult(state, t) {
+  if (!state || typeof state !== "object" || !state.round_id) return null;
+  const arr = (v) => (Array.isArray(v) ? v : []);
+  const txt = (x) => clip(scrubText(String(typeof x === "string" ? x : (x && (x.text || x.key)) || "")).replace(/\s+/g, " ").trim(), 60);
+  const at = Date.parse(state.at || "");
+  const rw = Number(state.rl_4ai_reward);
+  const rmax = Number(state.reward_max);
+  const cons = arr(state.confirmed).map((x) => Number(x && x.consensus)).filter((v) => Number.isFinite(v));
+  return {
+    id: String(state.round_id).slice(0, 40),
+    ago_s: Number.isFinite(at) ? Math.max(0, t - Math.round(at / 1000)) : null,
+    question: state.question ? clip(scrubText(String(state.question)), 60) : null,
+    confirmed: arr(state.confirmed).slice(0, 2).map(txt).filter(Boolean),
+    counts: { confirmed: arr(state.confirmed).length, unverified: arr(state.unverified).length, conflicts: arr(state.conflicts).length },
+    quorum: typeof state.quorum === "string" ? state.quorum : null,
+    agents: arr(state.agents).filter((a) => typeof a === "string").slice(0, 8),
+    reward: Number.isFinite(rw) ? rw : null, reward_max: Number.isFinite(rmax) && rmax > 0 ? rmax : null,
+    consensus: cons.length ? Math.round((100 * cons.reduce((a, b) => a + b, 0)) / cons.length) / 100 : null,
+  };
+}
+
 async function buildGlance(env) {
   const [state, st, board, series] = await Promise.all([readState(env), buildStatus(env), readBoard(env), readSeries(env)]);
   const b = await buildBoard(env, { state, status: st, board });
@@ -3320,8 +3414,14 @@ async function buildGlance(env) {
     let line = says && says.doing ? says.doing : turnKo(c.turn) || (c.today_done !== null ? `오늘 낸 차례 ${c.today_done}` : "소식 없음");
     if (says && says.state === "blocked") line = `막힘 · ${line}`;
     if (color === "red" || color === "yellow") alerts.push(`${BOARD_NAME[a]} 한도 ${ring}%`);
+    // 한도 초기화 시계(2026-12-10 사용자 3번) — 앱은 reset_in_s 를 받아 받은 때부터 줄여 그린다(아이폰 날짜 해석에 기대지 않는다).
+    // 피클은 한도 %를 아직 못 알려도 초기화 시각(매일 04:00 KST)은 안다.
+    const rat = q && q.resets_at ? q.resets_at : a === "pickle" ? pickleItem(t * 1000).resets_at : null;
+    const rms = rat ? Date.parse(rat) : NaN;
+    const resetIn = Number.isFinite(rms) && rms > t * 1000 ? Math.round(rms / 1000 - t) : null;
     return { id: a, name: BOARD_NAME[a], ring, color, quota: q ? q.id : null, current: c.turn === "current",
-      line: clip(line, 40), tasks: c.open_tasks || 0 };
+      line: clip(line, 40), tasks: c.open_tasks || 0,
+      reset: resetIn !== null ? kstMinute(rms).slice(11, 16) : null, reset_in_s: resetIn };
   });
   const servers = Object.entries(b.servers).map(([id, n]) => {
     let color = n.ok ? "green" : "red";
@@ -3354,6 +3454,7 @@ async function buildGlance(env) {
     tasks: { open: open.length, blocked: open.filter((x) => x.state === "blocked").length, user: user.length,
       top: open.slice(0, 3).map((x) => clip(`${x.id} ${x.title} · ${BOARD_NAME[x.owner] || x.owner}${x.state === "blocked" ? " · 막힘" : ""}`, 60)) },
     alerts: alerts.slice(0, 5),
+    result: glanceResult(state, t),
     board_ok: b.board_ok, series_ok: !!series,
     more: "/4ai/dash.json",
   };
