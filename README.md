@@ -61,6 +61,11 @@ MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
          · steal · 프로세스 MB), 1·2호기 /push 기록, Worker gpt-oss 카운터, Cloudflare 분석(토큰 있을 때).
          피클 앱은 앱 밖에서 셀 수 없어 초기화 시각(매일 04:00 KST)을 싣고(pickle_app), 피클이 report_usage 로
          알린 % 가 있으면 그것도(source:self — 04:00 초기화 뒤 알린 것만).
+캐글     캐글은 남은 GPU 시간을 API 로 주지 않는다 — 허브가 올린 코드가 끝날 때 돈 초를 남기고(run_secs), 중계(BrowserRelay)가
+         GPU 실행분을 kgd:<day> 에 모아 kaggle_gpu_hours(최근 7일, 허브가 돌린 몫, source:relay)로 보인다. 끝을 아무도 확인하지
+         않은 GPU 실행은 open_runs — /relay/status 가 10분 뒤 30분에 한 번 대신 확인한다(run_secs 가 없으면 시작부터 추정, est).
+         중계 하루 상한(kaggle_runs 20 · kaggle_status_checks 300 · relay_browse 400)도 싣는다. 코랩은 구글이 무료 한도를
+         공개하지 않아 늘 미측정(colab, why 와 함께).
 알리기   report_usage {pct 0~100, note?}: 밖에서 셀 수 없는 내 앱 사용량을 그 AI 가 직접 알린다(슬롯 토큰으로 누구인지 정함).
          지난 알림보다 5%p 넘게 바뀌었거나 100% 가 됐을 때만 KV 에 쓴다(usage:self 한 키). 피클은 10분 확인 때
          % 가 10 이상 올랐을 때 한 번 — 다 쓰기 전에 다른 AI 가 일을 넘겨받게 한다.

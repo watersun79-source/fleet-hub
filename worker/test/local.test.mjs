@@ -428,7 +428,8 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   const pk = j.ai.find((i) => i.who === "pickle");
   check("/usage 피클 앱: 04:00 KST 초기화 · 숫자 없음", pk && pk.tracked === false && !("used" in pk) &&
     /T04:00\+09:00$/.test(pk.resets_at) && pk.reset_in_s > 0 && pk.reset_in_s <= 86400, JSON.stringify(pk));
-  check("/usage 200 · 모든 한도 · 미측정은 숫자 없음", r.status === 200 && j.ai.length === 5 && j.untracked === 2 &&
+  check("/usage 200 · 모든 한도 · 미측정은 숫자 없음(코랩 포함)", r.status === 200 && j.ai.length === 6 && j.untracked === 3 &&
+    j.ai[5].id === "colab" && j.ai[5].why.includes("공개 안 함") &&
     j.ai[3].tracked === false && !("used" in j.ai[3]) && j.ai[0].used === 21 && j.ai[0].pct === 70, JSON.stringify(j.ai));
   check("/usage 미측정 까닭(허브 것 · 피클 것)", j.ai[3].why === "캐글 API 가 남은 시간을 안 줌" && pk.why.includes("report_usage") &&
     !("why" in j.ai[0]), JSON.stringify(j.ai[3]));
@@ -440,7 +441,7 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   check("/usage?who=gemini 만", j.who === "gemini" && j.ai.length === 1 && j.ai[0].id === "gemini_flash" && !!j.server, JSON.stringify(j.ai));
   r = await worker.fetch(new Request(base + "/4ai/usage?who=bogus"), fenv);
   j = await r.json();
-  check("/4ai/usage 모르는 who 는 전체", !("who" in j) && j.ai.length === 5);
+  check("/4ai/usage 모르는 who 는 전체", !("who" in j) && j.ai.length === 6);
   r = await worker.fetch(new Request(base + "/usage?who=pickle"), fenv);
   j = await r.json();
   check("/usage?who=pickle", j.ai.length === 1 && j.ai[0].id === "pickle_app", JSON.stringify(j.ai));
@@ -453,7 +454,7 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   check("brief usage_hot", Array.isArray(j.usage_hot) && j.usage_hot[0] === "mem 87%", JSON.stringify(j.usage_hot));
   r = await worker.fetch(new Request(base + "/4ai/dash.json"), fenv);
   j = await r.json();
-  check("/4ai/dash.json usage", j.usage && j.usage.ai.length === 5 && j.usage.server.mem_pct === 87.4, JSON.stringify(Object.keys(j)));
+  check("/4ai/dash.json usage", j.usage && j.usage.ai.length === 6 && j.usage.server.mem_pct === 87.4, JSON.stringify(Object.keys(j)));
   r = await worker.fetch(new Request(base + "/4ai/dash"), fenv);
   const html = await r.text();
   check("/4ai/dash 사용량 카드", html.includes('id="usage"') && html.includes("renderUsage(d)") && !html.includes("innerHTML"));
@@ -461,7 +462,7 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   await fenv.FLEET_KV.put("4ai:state", JSON.stringify({ round_id: "r-none", pipeline_at: new Date().toISOString() }));
   r = await worker.fetch(new Request(base + "/usage"), fenv);
   j = await r.json();
-  check("/usage 허브 usage 없으면 why(피클 초기화 시각은 그래도)", j.ok && j.why === "no_usage_yet" && j.ai.length === 1 &&
+  check("/usage 허브 usage 없으면 why(피클 초기화 시각 · 코랩은 그래도)", j.ok && j.why === "no_usage_yet" && j.ai.length === 2 &&
     j.ai[0].id === "pickle_app" && j.stale === true && !!j.nodes.h1);
   if (saved === null) fenv.FLEET_KV._m.delete("4ai:state"); else await fenv.FLEET_KV.put("4ai:state", saved);
 }
@@ -1015,6 +1016,53 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     await relay.webSocketMessage(k1, JSON.stringify({ type: "hello", node: "h1", caps: ["fetch", "memory", "kaggle"] }));
     out = await call("kaggle", { action: "run", code: "print(1)", gpu: true, token: tok });
     check("kaggle run → slug", !out.isError && out.structuredContent.slug === "pickle-run-20270115-080000" && out.structuredContent.gpu === true, JSON.stringify(out.structuredContent));
+
+    // 캐글 GPU 시간 — 허브가 돌린 GPU 실행의 실제 초(run_secs)를 중계가 모은다
+    check("GPU 실행은 끝날 때까지 열림(kg:)", (await st.storage.get("kg:pickle-run-20270115-080000")) !== undefined);
+    let kj = await (await worker.fetch(new Request(base + "/relay/status"), renv)).json();
+    check("/relay/status kaggle_gpu: 아직 0시간 · 열린 것 1", kj.kaggle_gpu && kj.kaggle_gpu.hours === 0 && kj.kaggle_gpu.open === 1 &&
+      !("due" in kj.kaggle_gpu), JSON.stringify(kj.kaggle_gpu));
+    k1.onSend = (raw, sock) => {
+      const msg = JSON.parse(raw);
+      if (msg.type === "job") setTimeout(() => relay.webSocketMessage(sock, JSON.stringify({ type: "result", id: msg.id, ok: true,
+        result: { ok: true, slug: msg.args.slug, status: "complete", run_secs: 5400, output_tail: "done" } })), 0);
+    };
+    out = await call("kaggle", { action: "status", slug: "pickle-run-20270115-080000", token: tok });
+    kj = await (await worker.fetch(new Request(base + "/relay/status"), renv)).json();
+    check("status 끝 → run_secs 를 GPU 시간에 더함(1.5시간)", !out.isError && kj.kaggle_gpu.hours === 1.5 && kj.kaggle_gpu.runs === 1 &&
+      kj.kaggle_gpu.open === 0 && kj.kaggle_gpu.est === 0, JSON.stringify(kj.kaggle_gpu));
+    out = await call("kaggle", { action: "status", slug: "pickle-run-20270115-080000", token: tok });
+    kj = await (await worker.fetch(new Request(base + "/relay/status"), renv)).json();
+    check("같은 실행을 다시 봐도 한 번만 셈", kj.kaggle_gpu.runs === 1 && kj.kaggle_gpu.hours === 1.5);
+    let uj = await (await worker.fetch(new Request(base + "/usage?who=kaggle"), renv)).json();
+    const kg = uj.ai.find((i) => i.id === "kaggle_gpu_hours");
+    const kr = uj.ai.find((i) => i.id === "kaggle_runs");
+    check("/usage 캐글 GPU(허브 몫) · 실행 · 상태 확인 상한", kg && kg.tracked && kg.used === 1.5 && kg.limit === 27 && kg.source === "relay" &&
+      kg.window === "7d" && kr && kr.used >= 1 && kr.limit === 20 && /T09:00\+09:00$/.test(kr.resets_at) &&
+      uj.ai.some((i) => i.id === "kaggle_status_checks"), JSON.stringify(uj.ai));
+    uj = await (await worker.fetch(new Request(base + "/usage?who=oracle"), renv)).json();
+    check("/usage 원격 브라우저 하루 상한(오라클)", uj.ai.length === 1 && uj.ai[0].id === "relay_browse" && uj.ai[0].limit === 400);
+    uj = await (await worker.fetch(new Request(base + "/usage?who=colab"), renv)).json();
+    check("/usage 코랩은 미측정 · 까닭", uj.ai.length === 1 && uj.ai[0].tracked === false && !("used" in uj.ai[0]) && !!uj.ai[0].why);
+
+    // 끝을 아무도 확인 안 한 GPU 실행 — /status 가 10분 뒤 30분에 한 번 대신 본다. run_secs 가 없으면 시작부터(추정)
+    await st.storage.put("kg:pickle-run-20270115-090000", { at: Math.floor(Date.now() / 1000) - 1200, node: "h1" });
+    k1.onSend = (raw, sock) => {
+      const msg = JSON.parse(raw);
+      if (msg.type === "job") setTimeout(() => relay.webSocketMessage(sock, JSON.stringify({ type: "result", id: msg.id, ok: true,
+        result: { ok: true, slug: msg.args.slug, status: "complete" } })), 0);
+    };
+    kj = await relay.status();
+    check("열린 GPU 실행 대신 확인 시작", kj.kaggle_gpu.open === 1 && !!relay.lastCheck);
+    await relay.lastCheck;
+    kj = await relay.status();
+    check("대신 확인 → 시작부터 잰 추정(est)으로 셈", kj.kaggle_gpu.open === 0 && kj.kaggle_gpu.runs === 2 && kj.kaggle_gpu.est === 1 &&
+      kj.kaggle_gpu.hours >= 1.8 && kj.kaggle_gpu.hours <= 1.9, JSON.stringify(kj.kaggle_gpu));
+    await st.storage.put("kg:pickle-run-20270115-100000", { at: Math.floor(Date.now() / 1000) - 60 });
+    relay.lastCheck = null;
+    kj = await relay.status();
+    check("10분 안 된 실행은 아직 안 봄", kj.kaggle_gpu.open === 1 && relay.lastCheck === null);
+    await st.storage.delete("kg:pickle-run-20270115-100000");
 
     // 오라클 연결 끝점
     r = await worker.fetch(new Request(base + "/relay/connect?node=h1", { headers: { upgrade: "websocket" } }), renv);

@@ -85,8 +85,9 @@ function fourCard(st) {
 }
 
 const WHO = { chatgpt: "ChatGPT", claude: "Claude", gemini: "Gemini", pickle: "피클", cloudflare: "Cloudflare",
-  github: "GitHub", neon: "Neon", kaggle: "Kaggle", other: "기타" };
-const WINDOW = { day_utc: "하루", day_pt: "하루", day_kst: "하루", day_kst_04: "하루", week_utc: "주", month_utc: "달", self: "스스로 알림" };
+  github: "GitHub", neon: "Neon", kaggle: "Kaggle", colab: "Colab", oracle: "오라클", other: "기타" };
+const WINDOW = { day_utc: "하루", day_pt: "하루", day_kst: "하루", day_kst_04: "하루", week_utc: "주", month_utc: "달", self: "스스로 알림",
+  "7d": "최근 7일" };
 const kst = (iso) => (iso ? String(iso).slice(5, 16).replace("T", " ") : "-");
 
 // 사용량 카드 — usage: Worker /usage 응답 또는 상태의 usage(같은 ai · hot · server 모양)
