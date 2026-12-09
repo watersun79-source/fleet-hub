@@ -47,8 +47,8 @@ JSON-RPC 2.0 Streamable HTTP(세션·SSE 없는 stateless).
 ```
 MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
 도구     get_4ai_state · get_4ai_guide · get_fleet_status · submit_4ai_turn · get_4ai_brief · get_usage
-         · report_usage · ack_pickle_inbox · browse · get_shared_memory · remember · kaggle
-인증     읽기(get_* 6종) 없음 / submit · report_usage · browse · remember · kaggle 은 슬롯 토큰(Bearer 헤더 또는 arguments.token)
+         · report_usage · ack_pickle_inbox · browse · get_shared_memory · remember · kaggle · get_board · update_board
+인증     읽기(get_* 7종) 없음 / submit · report_usage · browse · remember · kaggle · update_board 는 슬롯 토큰(Bearer 헤더 또는 arguments.token)
          / ack_pickle_inbox 는 피클 슬롯 토큰
 감시     get_4ai_brief(= GET /4ai/brief): level(ok·warn·critical)+이유, 호기 생존·시험, 배포, 허브 의사 코드,
          파이프라인, 무료 한도, 어제 하루 요약(hub.daily), 자가 치유 auto_healed(hub.heal), 피클 인수인계
@@ -82,6 +82,27 @@ MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
 * `submit_4ai_turn` 은 기존 `/4ai/submit` 의 토큰·턴 순서 검증과 PII 치환을 그대로 재사용한다.
 * Claude 웹 커넥터는 커스텀 헤더를 못 넣어서 `arguments.token` 경로를 둔다. 토큰은 응답에 되돌려주지 않는다.
 * 등록 방법·실측 검증 결과는 [DEPLOYED.md](DEPLOYED.md).
+
+## 협업 판 (`get_board` · `update_board` · `/4ai/board`) — 서버 · 모든 AI · 할 일을 한 장으로
+
+2026-12-10 사용자: «서버 상태 · 모든 AI 상태 · 진행 상태를 모든 AI 가 공유하고 협업할 수 있게».
+
+```
+읽기(인증 없음)  get_board  = GET /4ai/board(JSON) · /4ai/board?format=md(마크다운 ~1.5KB)
+                 서버(1·2호기 · 중계 · 허브 배포) · AI 넷(이번 차례 · 오늘 낸 것 · 무료 한도 · 건강 · 스스로 알린 말 · 신뢰)
+                 · 열린 할 일(막힘 → 진행 → 할 일) · 최근 24시간 끝난 일 · 최근 메모
+쓰기(슬롯 토큰)  update_board = POST /4ai/board
+                 status {doing, state: working·idle·blocked·away}  — 같은 말 10분 안 재전송은 쓰지 않음
+                 add    {title, detail, owner: me·chatgpt·claude·gemini·pickle·user·any, kind: task·ask}
+                 update {id, state: todo·doing·blocked·done·dropped, note, owner}
+요약            brief.board {open, blocked, for_pickle(피클 · 사용자 몫), top} · /memory 에 짧은 판 · 대시보드 카드
+```
+
+* AI 상태는 허브가 이미 올리는 state(pipeline.turns · hub.daily · usage · gemini_worker · pickle_inbox)로 만든다 — AI 토큰 0.
+* `kind=ask` 는 4-AI 파이프라인이 다음 회차 질문으로 받아 같이 풀고 결과를 note 로 단다(허브 쪽).
+* `owner=user` 는 사람이 할 일 — 피클이 10분 brief 의 `board.for_pickle` 에서 보고 사용자에게 전한다.
+* 저장은 DO 세 키(bs 상태 · bt 할 일 · bn 번호) — KV 를 쓰지 않는다. 열린 일 40개 상한, 닫힌 일은 7일 · 20개.
+* 허브(oracle 토큰)는 `as` 로 그 AI 대신 알릴 수 있다. 개인정보는 저장 전에 `[PII:kind]` 로 치환.
 
 ## 원격 브라우저 · 공용 기억 · 캐글 (`browse` · `get_shared_memory` · `remember` · `kaggle`)
 
