@@ -394,7 +394,7 @@ function toolResult(payload, isError = false) {
 }
 
 // get_usage · /usage 의 who 값(허브 usage.py LABELS 의 who 와 같다)
-const USAGE_WHO = ["chatgpt", "gemini", "claude", "cloudflare", "github", "neon", "kaggle", "other"];
+const USAGE_WHO = ["chatgpt", "gemini", "claude", "pickle", "cloudflare", "github", "neon", "kaggle", "other"];
 
 const MCP_TOOLS = [
   {
@@ -501,7 +501,7 @@ const MCP_TOOLS = [
     title: "모든 AI · 서버 사용량",
     description:
       "무료 한도 전부(ChatGPT 칸 gpt-oss · Gemini Flash/Lite · Claude 예약 실행 · Copilot · Cloudflare Workers 요청 · KV 읽기/쓰기 · " +
-      "GitHub Models · Neon · Kaggle)의 쓴 양 / 한도 / % / 초기화 시각(KST)과 오라클 1·2호기 CPU · 메모리 · 스왑 · 디스크 · steal · " +
+      "GitHub Models · Neon · Kaggle · 피클 앱 초기화 04:00)의 쓴 양 / 한도 / % / 초기화 시각(KST)과 오라클 1·2호기 CPU · 메모리 · 스왑 · 디스크 · steal · " +
       "프로세스 메모리, Worker 자체 카운터를 한 장으로 돌려준다. hot = 70% 넘은 것. tracked:false 는 아직 세지 않는 것(0 이 아니다). " +
       "일을 나누기 전에 본다 — 많이 쓴 쪽은 피한다. 인증 불필요.",
     inputSchema: {
@@ -723,6 +723,24 @@ function briefInbox(hub, ack) {
 // KV 읽기만, 쓰기 0. 세지 않는 한도는 tracked:false 로 두고 숫자를 지어내지 않는다.
 const USAGE_STALE_S = 45 * 60;   // 허브 심장박동 30분 + 여유
 const USAGE_HOT_PCT = 70;
+// 피클 앱 하루 사용량은 매일 04:00 KST 에 초기화된다(사용자 확인 2026-12-09). 앱 밖에서는 셀 수 없어 시각만 싣는다 —
+// 피클 일은 그 전에 준비해 두고 02:00 회차(남은 몫) · 04:00 직후에 몰아서.
+const PICKLE_RESET_HOUR_KST = 4;
+
+function nextKstHour(hour, nowMs = Date.now()) {
+  const k = new Date(nowMs + 9 * 3600 * 1000);   // KST 벽시계
+  let t = Date.UTC(k.getUTCFullYear(), k.getUTCMonth(), k.getUTCDate(), hour) - 9 * 3600 * 1000;
+  if (t <= nowMs) t += 86400 * 1000;
+  return t;
+}
+
+function kstMinute(ms) { return new Date(ms + 9 * 3600 * 1000).toISOString().slice(0, 16) + "+09:00"; }
+
+function pickleItem(nowMs = Date.now()) {
+  const t = nextKstHour(PICKLE_RESET_HOUR_KST, nowMs);
+  return { id: "pickle_app", who: "pickle", label: "피클 앱 하루 사용량", tracked: false, limit: null, window: "day_kst_04",
+    resets_at: kstMinute(t), reset_in_s: Math.round((t - nowMs) / 1000) };
+}
 
 function usageItems(u) {
   const out = [];
@@ -745,6 +763,7 @@ async function buildUsage(env, opts = {}) {
   const age = Number.isFinite(at) ? Math.max(0, Math.round((Date.now() - at) / 1000)) : null;
   const who = USAGE_WHO.includes(opts.who) ? opts.who : null;
   const all = usageItems(u);
+  if (!all.some((i) => i.who === "pickle")) all.push(pickleItem());
   const ai = who ? all.filter((i) => i.who === who) : all;
   const hubNode = u && typeof u.node === "string" && u.node ? u.node : null;
   const nodes = {};
@@ -978,6 +997,7 @@ async function mcpOne(msg, request, env) {
           "피클 인수인계 pickle_inbox)로 충분하다. pickle_inbox 를 읽었으면 ack_pickle_inbox {node, seq: ack_upto} 로 받는다. " +
           "대화 시작 때 get_shared_memory 로 공용 기억을 읽고, 사용자의 새 지시 · 결정은 remember 로 남긴다. " +
           "모든 AI 무료 한도 · 서버 사용량은 get_usage(70% 넘은 것은 hot) — 많이 쓴 쪽에는 일을 덜 준다. " +
+          "피클 앱 사용량은 매일 04:00 KST 초기화 — 피클에게 줄 일은 그 전에 준비해 둔다. " +
           "웹 확인은 browse(find 로 필요한 줄만) — 원격 브라우저 화면보다 한도를 훨씬 덜 쓴다. " +
           "무거운 일은 직접 하지 말고 나눈다: JS 앱 · 클릭 = browse(mode render, 오라클 Chromium), " +
           "계산 · 학습 · 대량 처리(GPU 포함) = kaggle, 사람이 열어야 하는 노트북(구글 로그인 · 드라이브 · 대화형 GPU) = 코랩 링크 " +
@@ -1524,7 +1544,9 @@ footer a { color: var(--accent); text-decoration: none; }
     var box = document.getElementById("usage");
     box.textContent = "";
     var u = d.usage;
-    if (!u || !u.ai || !u.ai.length) { add(box, el("div", "empty", "허브가 아직 사용량을 올리지 않았다(배포 전)")); return; }
+    if (!u || !u.ai || !u.ai.some(function (i) { return i.who !== "pickle"; })) {
+      add(box, el("div", "empty", "허브가 아직 사용량을 올리지 않았다(배포 전)")); return;
+    }
     var shown = d.quota_detail || {};
     add(box, el("p", "q", "허브 기록 " + ago(u.age_s) + (u.node ? " · " + u.node : "") + (u.stale ? " · 오래됨" : "")));
     if (u.hot && u.hot.length) {
@@ -1534,7 +1556,7 @@ footer a { color: var(--accent); text-decoration: none; }
     }
     var rest = [];
     u.ai.forEach(function (i) {
-      if (!i.tracked) { rest.push(i.label); return; }
+      if (!i.tracked) { rest.push(i.label + (i.limit === null && i.resets_at ? " (초기화 " + String(i.resets_at).slice(11, 16) + ")" : "")); return; }
       if (shown[i.id]) return;   // 위 '오늘 무료 몫' 카드에 이미 있다
       var pct = typeof i.pct === "number" ? i.pct : 0;
       var sev = i.state === "resting" || pct >= 95 ? "critical" : pct >= 70 ? "warning" : "accent";

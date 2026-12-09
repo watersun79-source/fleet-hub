@@ -232,7 +232,7 @@ r = await mcpPost(rpc(1, "initialize", { protocolVersion: "2025-03-26", capabili
 j = await r.json();
 check("mcp initialize 2025-03-26 에코", j.result && j.result.protocolVersion === "2025-03-26", JSON.stringify(j).slice(0, 300));
 check("mcp initialize serverInfo/capabilities", j.result.serverInfo.name === "pickle-fleet-hub" && !!j.result.capabilities.tools && typeof j.result.instructions === "string");
-check("mcp initialize 안내에 get_usage", j.result.instructions.includes("get_usage"));
+check("mcp initialize 안내에 get_usage · 피클 04:00", j.result.instructions.includes("get_usage") && j.result.instructions.includes("04:00"));
 check("mcp initialize CORS", r.headers.get("access-control-allow-origin") === "*" && r.headers.get("content-type").includes("application/json"));
 
 r = await mcpPost(rpc(2, "initialize", { protocolVersion: "2024-11-05", capabilities: {} }));
@@ -423,7 +423,10 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   const w0 = fenv.FLEET_KV._m.size;
   r = await worker.fetch(new Request(base + "/usage"), fenv);
   j = await r.json();
-  check("/usage 200 · 모든 한도 · 미측정은 숫자 없음", r.status === 200 && j.ai.length === 4 && j.untracked === 1 &&
+  const pk = j.ai.find((i) => i.who === "pickle");
+  check("/usage 피클 앱: 04:00 KST 초기화 · 숫자 없음", pk && pk.tracked === false && !("used" in pk) &&
+    /T04:00\+09:00$/.test(pk.resets_at) && pk.reset_in_s > 0 && pk.reset_in_s <= 86400, JSON.stringify(pk));
+  check("/usage 200 · 모든 한도 · 미측정은 숫자 없음", r.status === 200 && j.ai.length === 5 && j.untracked === 2 &&
     j.ai[3].tracked === false && !("used" in j.ai[3]) && j.ai[0].used === 21 && j.ai[0].pct === 70, JSON.stringify(j.ai));
   check("/usage 서버 · 호기 · Worker · Cloudflare", j.server.steal_pct === 22.5 && j.node === "h1" && "h1" in j.nodes &&
     typeof j.worker.llm.used === "number" && j.cloudflare.kv.write === 450 && j.stale === false && j.age_s >= 290, JSON.stringify(j).slice(0, 400));
@@ -433,7 +436,10 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   check("/usage?who=gemini 만", j.who === "gemini" && j.ai.length === 1 && j.ai[0].id === "gemini_flash" && !!j.server, JSON.stringify(j.ai));
   r = await worker.fetch(new Request(base + "/4ai/usage?who=bogus"), fenv);
   j = await r.json();
-  check("/4ai/usage 모르는 who 는 전체", !("who" in j) && j.ai.length === 4);
+  check("/4ai/usage 모르는 who 는 전체", !("who" in j) && j.ai.length === 5);
+  r = await worker.fetch(new Request(base + "/usage?who=pickle"), fenv);
+  j = await r.json();
+  check("/usage?who=pickle", j.ai.length === 1 && j.ai[0].id === "pickle_app", JSON.stringify(j.ai));
   r = await mcpPost(rpc(50, "tools/call", { name: "get_usage", arguments: { who: "cloudflare" } }));
   j = await r.json();
   check("mcp get_usage", j.result && !j.result.isError && j.result.structuredContent.ai.length === 1 &&
@@ -443,7 +449,7 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   check("brief usage_hot", Array.isArray(j.usage_hot) && j.usage_hot[0] === "mem 87%", JSON.stringify(j.usage_hot));
   r = await worker.fetch(new Request(base + "/4ai/dash.json"), fenv);
   j = await r.json();
-  check("/4ai/dash.json usage", j.usage && j.usage.ai.length === 4 && j.usage.server.mem_pct === 87.4, JSON.stringify(Object.keys(j)));
+  check("/4ai/dash.json usage", j.usage && j.usage.ai.length === 5 && j.usage.server.mem_pct === 87.4, JSON.stringify(Object.keys(j)));
   r = await worker.fetch(new Request(base + "/4ai/dash"), fenv);
   const html = await r.text();
   check("/4ai/dash 사용량 카드", html.includes('id="usage"') && html.includes("renderUsage(d)") && !html.includes("innerHTML"));
@@ -451,7 +457,8 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   await fenv.FLEET_KV.put("4ai:state", JSON.stringify({ round_id: "r-none", pipeline_at: new Date().toISOString() }));
   r = await worker.fetch(new Request(base + "/usage"), fenv);
   j = await r.json();
-  check("/usage 허브 usage 없으면 why", j.ok && j.why === "no_usage_yet" && j.ai.length === 0 && j.stale === true && !!j.nodes.h1);
+  check("/usage 허브 usage 없으면 why(피클 초기화 시각은 그래도)", j.ok && j.why === "no_usage_yet" && j.ai.length === 1 &&
+    j.ai[0].id === "pickle_app" && j.stale === true && !!j.nodes.h1);
   if (saved === null) fenv.FLEET_KV._m.delete("4ai:state"); else await fenv.FLEET_KV.put("4ai:state", saved);
 }
 
