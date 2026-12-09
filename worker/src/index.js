@@ -412,7 +412,8 @@ function mcpNoContent(status = 202) { return new Response(null, { status, header
 function clip(s, n = 400) { const t = s === undefined || s === null ? "" : String(s); return t.length > n ? t.slice(0, n) + "…" : t; }
 function toolResult(payload, isError = false) {
   return {
-    content: [{ type: "text", text: JSON.stringify(payload, null, 1) }],
+    // 줄바꿈 · 들여쓰기 없이 — 모델이 읽는 글자 수(= 한도)를 줄인다. 내용은 같다.
+    content: [{ type: "text", text: JSON.stringify(payload) }],
     structuredContent: payload,
     isError,
   };
@@ -511,11 +512,13 @@ const MCP_TOOLS = [
     description:
       "4-AI 허브 전체를 ~1KB 한 장으로 돌려준다: level(ok·warn·critical)과 이유, 호기별 생존·시험·HEAD, " +
       "배포(build·in_sync·selfupdate), 허브 의사 코드, 파이프라인 진행, 무료 한도 사용량, 70% 넘은 사용량(usage_hot), 어제 하루 요약(daily). " +
-      "매시 감시는 이것 하나로 충분하다 — get_4ai_state(include_full_state) · get_fleet_status 는 level 이 ok 가 아닐 때만. 인증 불필요.",
+      "매시 감시는 이것 하나로 충분하다 — get_4ai_state(include_full_state) · get_fleet_status 는 level 이 ok 가 아닐 때만. " +
+      "act 가 [] 이면 할 일 없음 — 더 읽지 말고 끝낸다. 웹은 browse(find · max_chars)로 글만 읽는다. 인증 불필요.",
     inputSchema: {
       type: "object",
       properties: {
         include_daily: { type: "boolean", default: true, description: "false 면 어제 하루 요약(daily)을 뺀다(더 짧게)" },
+        full: { type: "boolean", default: false, description: "true 면 지난 알림 전부 · 시간별 수까지(길다). 평소엔 쓰지 않는다" },
       },
       additionalProperties: false,
     },
@@ -1222,7 +1225,45 @@ async function toolAckPickleInbox(args, request, env) {
 }
 
 async function toolGet4aiBrief(args, env) {
-  return toolResult({ hub: HUB_URL, fetched_at: new Date().toISOString(), ...(await buildBrief(env, args.include_daily !== false)) });
+  const b = await buildBrief(env, args.include_daily !== false);
+  return toolResult({ hub: HUB_URL, fetched_at: new Date().toISOString(), ...(args.full === true ? b : compactBrief(b)) });
+}
+
+// 피클은 기본 예약으로 10분마다 깨어 이것을 읽는다(하루 ~144번) — 2026-12-10 실제 4.0KB 중 2.6KB 가 지난 info 알림 ·
+// 시간별 수였다. 기본은 줄인 모양(받지 않은 급한 알림 ≤3 · 어제는 숫자만), full 이면 예전 그대로.
+// act 가 비었으면 피클이 할 일이 없다 — 더 읽지 않고 끝내도 된다.
+const BRIEF_URGENT_FRESH_MS = 6 * 3600 * 1000;
+function compactBrief(b) {
+  const out = { ...b };
+  const ib = b.pickle_inbox;
+  if (ib) {
+    const got = Number.isInteger(ib.ack_received) ? ib.ack_received : 0;
+    out.pickle_inbox = {
+      node: ib.node ?? null, pending: ib.pending ?? 0, by_level: ib.by_level ?? null, ack_upto: ib.ack_upto ?? null,
+      ack_received: ib.ack_received ?? null, ack_hint: ib.ack_hint ?? null,
+      urgent: (Array.isArray(ib.urgent) ? ib.urgent : []).filter((x) => x && !(Number(x.seq) <= got)).slice(0, 3)
+        .map((x) => ({ seq: x.seq, level: x.level, at: typeof x.at === "string" ? x.at.slice(0, 16) : null, text: clip(x.text, 90) })),
+    };
+  }
+  const h = b.auto_healed;
+  if (h) out.auto_healed = { count_24h: h.count_24h, recurring: h.recurring, flags: h.flags, last: (h.last || []).slice(0, 1) };
+  const d = b.daily;
+  if (d && typeof d === "object") {
+    const turns = {};
+    for (const [a, v] of Object.entries(d.turns && typeof d.turns === "object" ? d.turns : {})) turns[a] = v && typeof v === "object" ? v.done ?? 0 : v;
+    out.daily = { day: d.day ?? null, rounds: d.rounds ?? null, reward_avg: d.reward_avg ?? null,
+      doctor: Array.isArray(d.doctor) ? d.doctor.slice(0, 5) : [], turns_done: turns,
+      ...(d.fire && typeof d.fire === "object" ? { fire: { fired: d.fire.fired ?? null, blocked: d.fire.blocked ?? null } } : {}) };
+  }
+  const act = [];
+  if (b.level && b.level !== "ok") act.push(`level:${b.level}`);
+  // 받기(ack)는 공개 묶음(ack_upto)까지만 된다 — 그 뒤 급한 알림은 6시간 안 것 · critical 만 할 일로 센다(묵은 경고로 늘 깨지 않게)
+  const fresh = out.pickle_inbox ? out.pickle_inbox.urgent.filter((x) => x.level === "critical" ||
+    (x.at && Date.now() - Date.parse(x.at + (x.at.length === 16 ? ":00Z" : "")) < BRIEF_URGENT_FRESH_MS)) : [];
+  if (fresh.length) act.push(`inbox:${fresh.length}`);
+  if (b.board && Array.isArray(b.board.for_pickle) && b.board.for_pickle.length) act.push(`board:${b.board.for_pickle.length}`);
+  out.act = act;
+  return out;
 }
 
 async function toolGetFleetStatus(args, env) {
@@ -4070,7 +4111,10 @@ async function route(request, env) {
     if (path === "/") return text("pickle-fleet-hub ok\n");
     if (path === "/health") return json({ ok: true, ts: nowSec(), kv_last_error: lastKvError });
     if (path === "/status") return json(await buildStatus(env));
-    if (path === "/4ai/brief") return json(await buildBrief(env, url.searchParams.get("daily") !== "0"));
+    if (path === "/4ai/brief") {
+      const b = await buildBrief(env, url.searchParams.get("daily") !== "0");
+      return json(url.searchParams.get("full") === "1" ? b : compactBrief(b));
+    }
     if (path === "/4ai/glance") return json(await buildGlance(env));
     if (path === "/4ai/pair") {
       if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
