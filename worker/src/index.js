@@ -3315,10 +3315,25 @@ function glancePct(pct, state) {
   else if (state && state !== "green") c = glanceWorse(c, "yellow");
   return c;
 }
+// 허브 의사 코드(warn:deploy_stuck:hub)를 사람 말로 — 아이폰 첫 화면 알림 줄에 날것이 보이지 않게. info 는 싣지 않는다.
+const DOCTOR_KO = { node_silent: "{t} 소식 없음", state_stale: "허브 상태 오래됨", turn_stuck: "{t} 차례 멈춤",
+  deploy_stuck: "허브 새 코드 설치 막힘", tests_failing: "{t} 시험 실패", copy_behind: "{t} 사본 뒤처짐",
+  memory_copy_mismatch: "{t} 기억 사본 다름", memory_local_edit: "{t} 기억 손수정", disk_high: "{t} 디스크 높음",
+  quota_resting: "{t} 한도 쉬는 중", failover_active: "2호기가 대신 도는 중", worker_down: "Worker 안 닿음",
+  render_stale: "상태판(Render) 멈춤", gemini_worker_down: "Gemini 워커 멈춤", gemini_failing: "Gemini 호출 실패",
+  gemini_worker_stale: "Gemini 워커 옛 코드", bridge_unaccounted: "장부 밖 호출" };
 function glanceWhy(code) {
   const c = String(code);
   if (c.startsWith("node_silent:")) return `${c.slice(12)} 소식 없음`;
-  return GLANCE_WHY[c] || c;
+  if (GLANCE_WHY[c]) return GLANCE_WHY[c];
+  const m = /^(info|warn|critical):([a-z_]+):?(.*)$/.exec(c);
+  if (m) {
+    if (m[1] === "info") return null;
+    const ko = DOCTOR_KO[m[2]];
+    if (ko) return ko.replace("{t}", BOARD_NAME[m[3]] || m[3] || "").trim();
+    return m[2].replace(/_/g, " ");
+  }
+  return c;
 }
 // 24시간을 한 시간씩 24칸 — 칸마다 평균(정수), 점이 없으면 null(앱은 끊어 그린다).
 function glanceSpark(pts, col, t) {
@@ -3363,8 +3378,10 @@ async function buildGlance(env) {
   const t = Math.floor(Date.now() / 1000);
   const pl = state && state.pipeline && typeof state.pipeline === "object" ? state.pipeline : {};
   const alerts = [];
-  const why = (b.why || []).map(glanceWhy);
-  if (!why.length && b.doctor && Array.isArray(b.doctor.codes) && b.level !== "ok") why.push(...b.doctor.codes.slice(0, 3));
+  const why = (b.why || []).map(glanceWhy).filter(Boolean);
+  if (!why.length && b.doctor && Array.isArray(b.doctor.codes) && b.level !== "ok") {
+    why.push(...b.doctor.codes.map(glanceWhy).filter(Boolean).slice(0, 3));
+  }
   const ais = BOARD_AGENTS.map((a) => {
     const c = b.ais[a] || {};
     const q = c.quota_top;

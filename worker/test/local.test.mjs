@@ -1292,6 +1292,18 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     check("glance 하는 일 요약: 지금 차례는 역할 · 질문, 다른 AI 는 알린 일 · 차례, 끝에 오늘 낸 수",
       gai("gemini").work.startsWith("지금 차례: 장기 기억으로 승격할 만한 사실은 무엇인가") && gai("pickle").work.startsWith("04:00 시트 처리") &&
       gai("chatgpt").work === "이번 회차 건너뜀(몫 아낌) · 오늘 28번 냄" && g.ais.every((x) => x.work.length <= 81), JSON.stringify(g.ais.map((x) => x.work)));
+    {
+      const sv = await (await worker.fetch(new Request(base + "/4ai/state"), renv)).json();
+      const st2 = sv.state || sv;
+      const keep = JSON.stringify(st2);
+      st2.hub = { ...(st2.hub || {}), doctor: { level: "warn", codes: ["warn:deploy_stuck:hub", "info:quota_resting:gemini_flash", "warn:tests_failing:h1"] } };
+      r = await worker.fetch(new Request(base + "/4ai/state", { method: "POST", headers: { authorization: "Bearer oracle-token-456" },
+        body: JSON.stringify({ state: st2 }) }), renv);
+      const gw = await (await worker.fetch(new Request(base + "/4ai/glance"), renv)).json();
+      check("glance 알림 줄은 사람 말(의사 코드 날것 · info 없음)", gw.color === "yellow" && gw.why === "허브 새 코드 설치 막힘 · h1 시험 실패", gw.why);
+      await worker.fetch(new Request(base + "/4ai/state", { method: "POST", headers: { authorization: "Bearer oracle-token-456" },
+        body: JSON.stringify({ state: JSON.parse(keep) }) }), renv);
+    }
     check("glance 원격 브라우저: 준비 · 오늘 쓴 수", g.browser && g.browser.ok === true && g.browser.engine === "lightpanda" &&
       Number.isInteger(g.browser.today) && g.browser.cap > 0, JSON.stringify(g.browser));
     check("glance 최근 결론: 질문 · 확정 두 줄 · 수 · 보상", g.result && g.result.id === "r4-board" && g.result.question === "공용 기억에서 확정할 것은 무엇인가" &&
