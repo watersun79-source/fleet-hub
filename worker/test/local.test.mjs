@@ -513,6 +513,48 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   j = await r.json();
   check("mcp get_usage 피클 %", j.result.structuredContent.ai[0].pct === 100);
 
+  // 창 여러 개(Orca 처럼) — Claude Code 상태줄 rate_limits 를 그대로, REST(/usage/report)로
+  const nowS = Math.floor(Date.now() / 1000);
+  const rl = { five_hour: { used_percentage: 82.4, resets_at: nowS + 3600 }, seven_day: { used_percentage: 31, resets_at: nowS + 4 * 86400 } };
+  r = await worker.fetch(new Request(base + "/usage/report", { method: "POST", body: JSON.stringify({ rate_limits: rl }) }), fenv);
+  check("POST /usage/report 토큰 없으면 401", r.status === 401);
+  r = await worker.fetch(new Request(base + "/usage/report"), fenv);
+  check("GET /usage/report 405", r.status === 405);
+  const C = { authorization: "Bearer agent-claude-1", "content-type": "application/json" };
+  r = await worker.fetch(new Request(base + "/usage/report", { method: "POST", headers: C, body: JSON.stringify({ rate_limits: rl }) }), fenv);
+  j = await r.json();
+  check("POST /usage/report Claude 상태줄 rate_limits 그대로", r.status === 200 && j.stored === true && j.agent === "claude" && j.pct === 82.4 && j.windows === 2, JSON.stringify(j));
+  r = await worker.fetch(new Request(base + "/usage?who=claude"), fenv);
+  j = await r.json();
+  const cl = j.ai.find((i) => i.id === "claude_app");
+  check("/usage Claude 구독: 창별 % · 가장 빠른 초기화 · 가장 빡빡한 창", cl && cl.tracked && cl.pct === 82 && cl.tightest === "5h" &&
+    cl.windows.length === 2 && cl.windows[0].name === "5h" && cl.windows[1].pct === 31 &&
+    cl.resets_at === cl.windows[0].resets_at && /\+09:00$/.test(cl.resets_at), JSON.stringify(cl));
+  r = await worker.fetch(new Request(base + "/usage"), fenv);
+  j = await r.json();
+  check("/usage hot 에 'claude_app 5h 82%'", j.hot.includes("claude_app 5h 82%"), JSON.stringify(j.hot));
+  const c0 = fenv.FLEET_KV._m.get("usage:self");
+  r = await worker.fetch(new Request(base + "/usage/report", { method: "POST", headers: C,
+    body: JSON.stringify({ rate_limits: { ...rl, five_hour: { used_percentage: 84, resets_at: nowS + 3600 } } }) }), fenv);
+  j = await r.json();
+  check("같은 창 · 5%p 안쪽은 안 씀", j.stored === false && fenv.FLEET_KV._m.get("usage:self") === c0, JSON.stringify(j));
+  r = await worker.fetch(new Request(base + "/usage/report", { method: "POST", headers: C,
+    body: JSON.stringify({ rate_limits: { ...rl, five_hour: { used_percentage: 3, resets_at: nowS + 5 * 3600 } } }) }), fenv);
+  j = await r.json();
+  check("5시간 창이 새로 시작되면(초기화 시각이 바뀜) 씀", j.stored === true && j.pct === 31, JSON.stringify(j));
+  r = await mcpPost(rpc(68, "tools/call", { name: "report_usage", arguments: { windows: [{ name: "day", pct: 12, resets_at: "2030-01-01T00:00:00Z" }, { name: "bogus", pct: 50 }] } }),
+    { ...MCPH, authorization: "Bearer agent-gemini-1" });
+  j = await r.json();
+  check("MCP report_usage windows(모르는 창 이름은 버림)", !j.result.isError && j.result.structuredContent.windows === 1 && j.result.structuredContent.pct === 12, JSON.stringify(j).slice(0, 300));
+  // 알린 창이 모두 지나면 미측정
+  const expired = { FLEET_KV: makeKV() };
+  await expired.FLEET_KV.put("usage:self", JSON.stringify({ claude: { pct: 90, at: new Date(Date.now() - 3600 * 1000).toISOString(),
+    windows: [{ name: "5h", pct: 90, reset: new Date(Date.now() - 60 * 1000).toISOString() }] } }));
+  r = await worker.fetch(new Request(base + "/usage?who=claude"), expired);
+  j = await r.json();
+  check("지난 창만 있으면 미측정(까닭)", j.ai.length === 0 || (j.ai[0].tracked === false && /초기화/.test(j.ai[0].why)), JSON.stringify(j.ai));
+  fenv.FLEET_KV._m.delete("usage:self");
+
   // 04:00 KST 초기화 전에 알린 값은 '미측정'으로 — 묵은 % 로 일을 막지 않는다
   const old = { FLEET_KV: makeKV() };
   const before = new Date(Date.now() - 25 * 3600 * 1000).toISOString();

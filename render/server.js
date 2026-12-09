@@ -107,7 +107,9 @@ export function usageCard(usage) {
     const pct = Math.max(0, Math.min(100, Number(i.pct) || 0));
     const col = i.state === "resting" || i.state === "red" || pct >= 95 ? "#ff3b30" : pct >= 70 ? "#ff9f0a" : "#34c759";
     const fig = i.source === "self" ? `${pct}%` : `${esc(i.used)}/${esc(i.limit)}`;
-    const when = i.source === "self" ? `알림 ${esc(String(i.reported_at || "").slice(11, 16))}` : `${esc(WINDOW[i.window] || i.window || "")}`;
+    const wins = Array.isArray(i.windows) && i.windows.length
+      ? " · " + i.windows.map((w) => `${esc(w.name)} ${esc(w.pct)}%${w.resets_at ? `(${esc(kst(w.resets_at))})` : ""}`).join(" · ") : "";
+    const when = i.source === "self" ? `알림 ${esc(String(i.reported_at || "").slice(11, 16))}${wins}` : `${esc(WINDOW[i.window] || i.window || "")}`;
     return `<div class="urow">
     <div class="kv"><span><b>${esc(WHO[i.who] || i.who)}</b> <span class="muted">${esc(i.label || i.id)}</span></span>
       <span>${fig} · ${pct}%${i.state === "resting" ? " 쉼" : ""}</span></div>

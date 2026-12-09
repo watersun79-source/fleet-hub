@@ -40,5 +40,9 @@ const kc = usageCard({ ...usage, ai: [
   { id: "colab", who: "colab", label: "Colab 무료 런타임", tracked: false, limit: null, why: "구글이 무료 한도를 공개 안 함" }] });
 check("캐글 GPU(최근 7일) · 코랩 미측정", kc.includes("<b>Kaggle</b>") && kc.includes("1.5/27") && kc.includes("최근 7일") &&
   kc.includes("Colab 무료 런타임 (구글이 무료 한도를 공개 안 함)"));
+const cw = usageCard({ ...usage, ai: [{ id: "claude_app", who: "claude", label: "Claude 구독 사용량", tracked: true, limit: 100, used: 82, pct: 82,
+  state: "yellow", source: "self", reported_at: "2026-12-10T02:10+09:00", resets_at: "2026-12-10T05:00+09:00",
+  windows: [{ name: "5h", pct: 82, resets_at: "2026-12-10T05:00+09:00" }, { name: "7d", pct: 31, resets_at: "2026-12-14T09:00+09:00" }] }] });
+check("창별(5h · 7d) % 와 초기화", cw.includes("5h 82%(12-10 05:00)") && cw.includes("7d 31%(12-14 09:00)") && cw.includes("<b>Claude</b>"));
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
