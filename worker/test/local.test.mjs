@@ -458,6 +458,16 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   r = await worker.fetch(new Request(base + "/4ai/dash"), fenv);
   const html = await r.text();
   check("/4ai/dash 사용량 카드", html.includes('id="usage"') && html.includes("renderUsage(d)") && !html.includes("innerHTML"));
+  // 아이폰 첫 화면 — /4ai/glance 하나만 읽고, 홈 화면 앱으로 열리며, 상태 색에 늘 아이콘을 붙인다
+  for (const pth of ["/4ai/m", "/m"]) {
+    r = await worker.fetch(new Request(base + pth), fenv);
+    const mh = await r.text();
+    check(`${pth} 아이폰 첫 화면`, r.status === 200 && r.headers.get("content-type").startsWith("text/html") &&
+      (r.headers.get("content-security-policy") || "").includes("connect-src 'self'") &&
+      mh.includes('name="apple-mobile-web-app-capable"') && mh.includes("viewport-fit=cover") && mh.includes("safe-area-inset-top") &&
+      mh.includes('fetch("/4ai/glance"') && !mh.includes("/4ai/dash.json") && mh.includes("prefers-color-scheme: light") &&
+      /ICON = \{ green: "(✓|\\u2713)", yellow: "!", red: "(✕|\\u2715)"/.test(mh) && !mh.includes("innerHTML") && mh.includes('href="/4ai/dash"'), `${r.status} ${mh.length}`);
+  }
   check("사용량 읽기는 KV 쓰기 0", fenv.FLEET_KV._m.size === w0);
   await fenv.FLEET_KV.put("4ai:state", JSON.stringify({ round_id: "r-none", pipeline_at: new Date().toISOString() }));
   r = await worker.fetch(new Request(base + "/usage"), fenv);
