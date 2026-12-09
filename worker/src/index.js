@@ -1609,18 +1609,11 @@ h1{font:700 32px/1.05 -apple-system,"SF Pro Display",system-ui,sans-serif;letter
 .ai .pct small{font-size:14px;color:var(--ink2);font-weight:600}
 .ai .nm{font-weight:600;font-size:15px;display:flex;align-items:center;gap:6px}
 .badge{background:var(--blue);color:#fff;border-radius:6px;padding:1px 6px;font-size:11px;font-weight:700}
-.ai .ln{color:var(--ink2);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ai .ln{color:var(--ink2);font-size:13px;line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:2.6em;word-break:keep-all;overflow-wrap:anywhere}
 .sec{color:var(--ink2);font-size:13px;margin:0 2px 8px;display:flex;justify-content:space-between}
-.srv{display:flex;align-items:center;gap:8px;padding:2px 0}
-.srv+.srv{border-top:.5px solid var(--sep)}
-.srv .id{width:46px;font-weight:600;display:flex;flex-direction:column;gap:3px;font-size:15px}
-.srv .id small{color:var(--ink2);font-weight:400;font-size:11px}
-.mini{display:flex;flex-direction:column;align-items:center;width:38px;position:relative}
-.mini b{position:absolute;top:0;left:0;width:38px;height:38px;display:grid;place-items:center;font-size:11px;font-weight:700;font-variant-numeric:tabular-nums}
-.mini small{font-size:10px;color:var(--ink2);margin-top:1px}
-.sp{flex:1;min-width:0;display:flex;flex-direction:column;align-items:stretch;touch-action:none}
-.sp svg{width:100%;height:32px;display:block}
-.sp small{font-size:10px;color:var(--ink2);text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.srvs{display:flex;align-items:center;gap:10px;padding:10px 14px;font-size:14px}
+.srvs .t{font-weight:600;white-space:nowrap}
+.srvs .v{margin-left:auto;color:var(--ink2);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
 .prog{margin-top:8px;padding:10px 14px}
 .round{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .hr{height:.5px;background:var(--sep);margin:7px 0}
@@ -1635,7 +1628,6 @@ h1{font:700 32px/1.05 -apple-system,"SF Pro Display",system-ui,sans-serif;letter
 .res .c{font-size:13px;color:var(--ink2);margin-top:4px;display:flex;gap:6px;white-space:nowrap;overflow:hidden}
 .res .c span{overflow:hidden;text-overflow:ellipsis}
 .res .c b{color:var(--green);font-weight:700}
-@media (max-height:700px){.res .c2{display:none}}
 .dots{display:flex;gap:12px}
 .dot{display:flex;flex-direction:column;align-items:center;gap:2px;font-size:10px;color:var(--ink2)}
 .dot i{display:block;width:13px;height:13px;border-radius:50%;border:2px solid var(--ink3)}
@@ -1670,7 +1662,7 @@ a.link{display:block;text-align:center;color:var(--blue);text-decoration:none;pa
 </header>
 <div id="banner"></div>
 <div class="grid" id="ais"></div>
-<div class="card" id="srvs" style="padding:10px 14px"></div>
+<div class="card srvs" id="srvs"></div>
 <div class="card prog">
   <div class="round" id="round"></div>
   <div class="hr"></div>
@@ -1712,38 +1704,6 @@ a.link{display:block;text-align:center;color:var(--blue);text-decoration:none;pa
   function agoText(sec) { return sec < 60 ? "방금" : sec < 3600 ? Math.round(sec / 60) + "분 전" : Math.round(sec / 3600) + "시간 전"; }
   function n(v) { return v === null || v === undefined ? "–" : Math.round(v); }
 
-  function spark(vals) {
-    var W = 160, H = 36, box = el("div", "sp"), cap = el("small");
-    var s = sv("svg", { viewBox: "0 0 " + W + " " + H, preserveAspectRatio: "none", role: "img" });
-    var base = sv("line", { x1: 0, x2: W, y1: H - 1, y2: H - 1, "stroke-width": 1 }); base.style.stroke = "var(--sep)"; s.appendChild(base);
-    var cnt = vals.length, d = "", pen = false, lastI = -1;
-    function X(i) { return 2 + i * (W - 4) / Math.max(1, cnt - 1); }
-    function Y(v) { return H - 3 - Math.max(0, Math.min(100, v)) / 100 * (H - 6); }
-    for (var i = 0; i < cnt; i++) {
-      if (vals[i] === null || vals[i] === undefined) { pen = false; continue; }
-      d += (pen ? "L" : "M") + X(i).toFixed(1) + " " + Y(vals[i]).toFixed(1); pen = true; lastI = i;
-    }
-    var path = sv("path", { d: d || "M0 0", fill: "none", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round",
-      "vector-effect": "non-scaling-stroke" });
-    path.style.stroke = "var(--line)"; s.appendChild(path);
-    var now = lastI >= 0 ? vals[lastI] : null;
-    var def = "메모리 24시간" + (now !== null ? " · 지금 " + now + "%" : " · 기록 없음");
-    s.setAttribute("aria-label", def);
-    cap.textContent = def;
-    function at(ev) {
-      var r = s.getBoundingClientRect(), x = (ev.touches ? ev.touches[0].clientX : ev.clientX) - r.left;
-      var i = Math.round((x / r.width * W - 2) / ((W - 4) / Math.max(1, cnt - 1)));
-      i = Math.max(0, Math.min(cnt - 1, i));
-      var h = cnt - 1 - i, v = vals[i];
-      cap.textContent = (h === 0 ? "지금" : h + "시간 전") + " 메모리 " + (v === null || v === undefined ? "기록 없음" : v + "%");
-    }
-    box.addEventListener("pointermove", at);
-    box.addEventListener("pointerdown", at);
-    box.addEventListener("pointerleave", function () { cap.textContent = def; });
-    box.appendChild(s); box.appendChild(cap);
-    return box;
-  }
-
   function render(g) {
     var col = g.color || "gray";
     $("pic").className = "ic " + col; $("pic").textContent = ICON[col] || ICON.gray;
@@ -1764,7 +1724,7 @@ a.link{display:block;text-align:center;color:var(--blue);text-decoration:none;pa
     var box = $("ais"); box.replaceChildren();
     (g.ais || []).forEach(function (a) {
       var c = el("div", "card ai" + (a.current ? " now" : ""));
-      c.setAttribute("aria-label", a.name + " 한도 " + (a.ring === null ? "모름" : a.ring + "%") + (a.current ? " · 지금 차례" : "") + " · " + a.line);
+      c.setAttribute("aria-label", a.name + " 한도 " + (a.ring === null ? "모름" : a.ring + "%") + (a.current ? " · 지금 차례" : "") + " · " + (a.work || a.line));
       var top = el("div", "top");
       top.appendChild(ring(a.ring, a.color, 44, 7));
       var pc = el("div", "pct");
@@ -1780,24 +1740,23 @@ a.link{display:block;text-align:center;color:var(--blue);text-decoration:none;pa
       var nm = el("div", "nm", a.name);
       if (a.current) nm.appendChild(el("span", "badge", "지금"));
       c.appendChild(nm);
-      c.appendChild(el("div", "ln", a.line + (a.tasks ? " · 할 일 " + a.tasks : "")));
+      c.appendChild(el("div", "ln", a.work || a.line));
       box.appendChild(c);
     });
 
     var sb = $("srvs"); sb.replaceChildren();
-    (g.servers || []).forEach(function (s) {
-      var r = el("div", "srv");
-      var id = el("div", "id"); var t = el("span"); t.appendChild(document.createTextNode(s.id + " ")); t.appendChild(icon(s.color, true));
-      id.appendChild(t); id.appendChild(el("small", "", s.ok ? (s.tests === false ? "시험 실패" : agoText(s.ago_s || 0)) : "소식 없음"));
-      r.appendChild(id);
-      [["CPU", s.cpu, "gray"], ["메모리", s.mem, pctColor(s.mem)], ["디스크", s.disk, pctColor(s.disk)]].forEach(function (m) {
-        var mi = el("div", "mini"); mi.appendChild(ring(m[1], m[2], 38, 5)); mi.appendChild(el("b", "", n(m[1])));
-        mi.appendChild(el("small", "", m[0])); mi.setAttribute("aria-label", m[0] + " " + n(m[1]) + "%"); r.appendChild(mi);
-      });
-      r.appendChild(s.spark && s.spark.mem ? spark(s.spark.mem) : el("div", "sp", ""));
-      sb.appendChild(r);
-    });
-    if (!(g.servers || []).length) sb.appendChild(el("div", "err", "서버 기록 없음"));
+    var sv = g.servers || [], okn = sv.filter(function (x) { return x.ok; }).length, worst = "green";
+    sv.forEach(function (x) { if (x.color === "red" || (x.color === "yellow" && worst !== "red")) worst = x.color; });
+    if (!sv.length) worst = "gray";
+    sb.appendChild(icon(worst, true));
+    sb.appendChild(el("span", "t", sv.length ? "서버 " + okn + "/" + sv.length + (worst === "green" ? " 정상" : worst === "yellow" ? " 주의" : " 확인") : "서버 기록 없음"));
+    var br = g.browser;
+    if (br) {
+      var bt = el("span", "v", "원격 브라우저 " + (br.ok ? "\\u2713" : "\\u2715") + (br.today !== null && br.today !== undefined ? " · 오늘 " + br.today + "회" : ""));
+      sb.appendChild(bt);
+    }
+    sb.setAttribute("aria-label", sv.map(function (x) { return x.id + " " + (x.ok ? "정상" : "소식 없음") + " 메모리 " + n(x.mem) + "% 디스크 " + n(x.disk) + "%"; }).join(", ") +
+      (br ? ", 원격 브라우저 " + (br.ok ? "준비됨" : "안 됨") + (br.today !== null && br.today !== undefined ? " 오늘 " + br.today + "회" : "") : ""));
 
     var rd = $("round"), ro = g.round || {}; rd.replaceChildren();
     var dots = el("div", "dots");
@@ -1860,7 +1819,7 @@ a.link{display:block;text-align:center;color:var(--blue);text-decoration:none;pa
     });
     (g.servers || []).forEach(function (s) {
       var tr = el("tr");
-      [s.id, "CPU " + n(s.cpu) + "%", "메모리 " + n(s.mem) + "%", "디스크 " + n(s.disk) + "%"].forEach(function (v) { tr.appendChild(el("td", "", v)); });
+      [s.id + (s.ok ? (s.tests === false ? " 시험 실패" : " 정상") : " 소식 없음"), "CPU " + n(s.cpu) + "%", "메모리 " + n(s.mem) + "%", "디스크 " + n(s.disk) + "%"].forEach(function (v) { tr.appendChild(el("td", "", v)); });
       tb.appendChild(tr);
     });
     $("tbl").replaceChildren(tb);
@@ -3398,7 +3357,8 @@ function glanceResult(state, t) {
 }
 
 async function buildGlance(env) {
-  const [state, st, board, series] = await Promise.all([readState(env), buildStatus(env), readBoard(env), readSeries(env)]);
+  const relayStat = async () => { if (!env.RELAY) return null; try { const r = await relayCall(env, "/status"); return r && r.ok ? r : null; } catch (_) { return null; } };
+  const [state, st, board, series, rst] = await Promise.all([readState(env), buildStatus(env), readBoard(env), readSeries(env), relayStat()]);
   const b = await buildBoard(env, { state, status: st, board });
   const t = Math.floor(Date.now() / 1000);
   const pl = state && state.pipeline && typeof state.pipeline === "object" ? state.pipeline : {};
@@ -3414,13 +3374,23 @@ async function buildGlance(env) {
     let line = says && says.doing ? says.doing : turnKo(c.turn) || (c.today_done !== null ? `오늘 낸 차례 ${c.today_done}` : "소식 없음");
     if (says && says.state === "blocked") line = `막힘 · ${line}`;
     if (color === "red" || color === "yellow") alerts.push(`${BOARD_NAME[a]} 한도 ${ring}%`);
+    // 하는 일 요약(2026-12-10 사용자: "ai들은 진행하는 일을 요약 설명") — 지금 차례면 역할 · 질문, 아니면 알린 일 · 맡은 일 · 차례, 끝에 오늘 낸 수.
+    const work = [];
+    if (c.turn === "current") {
+      const role = typeof pl.current_role === "string" ? pl.current_role.split(" — ")[0].trim() : "";
+      work.push(`${role || "지금 차례"}: ${pl.question ? scrubText(String(pl.question)) : "질문 받는 중"}`);
+    } else if (says && says.doing) work.push((says.state === "blocked" ? "막힘 · " : "") + says.doing);
+    const own = (b.tasks || []).filter((x) => x.owner === a);
+    if (own.length && work.length < 2) work.push(`${own[0].id} ${own[0].title}${own[0].state === "doing" ? " 진행" : ""}`);
+    if (!work.length) work.push(turnKo(c.turn) || "쉬는 중");
+    if (c.today_done) work.push(`오늘 ${c.today_done}번 냄`);
     // 한도 초기화 시계(2026-12-10 사용자 3번) — 앱은 reset_in_s 를 받아 받은 때부터 줄여 그린다(아이폰 날짜 해석에 기대지 않는다).
     // 피클은 한도 %를 아직 못 알려도 초기화 시각(매일 04:00 KST)은 안다.
     const rat = q && q.resets_at ? q.resets_at : a === "pickle" ? pickleItem(t * 1000).resets_at : null;
     const rms = rat ? Date.parse(rat) : NaN;
     const resetIn = Number.isFinite(rms) && rms > t * 1000 ? Math.round(rms / 1000 - t) : null;
     return { id: a, name: BOARD_NAME[a], ring, color, quota: q ? q.id : null, current: c.turn === "current",
-      line: clip(line, 40), tasks: c.open_tasks || 0,
+      line: clip(line, 40), work: clip(work.join(" · "), 80), tasks: c.open_tasks || 0,
       reset: resetIn !== null ? kstMinute(rms).slice(11, 16) : null, reset_in_s: resetIn };
   });
   const servers = Object.entries(b.servers).map(([id, n]) => {
@@ -3455,6 +3425,10 @@ async function buildGlance(env) {
       top: open.slice(0, 3).map((x) => clip(`${x.id} ${x.title} · ${BOARD_NAME[x.owner] || x.owner}${x.state === "blocked" ? " · 막힘" : ""}`, 60)) },
     alerts: alerts.slice(0, 5),
     result: glanceResult(state, t),
+    // 원격 웹브라우저(오라클 중계) — AI 들이 웹 일을 피클 화면 대신 이것으로 한다. 준비 상태와 오늘 쓴 수만.
+    browser: b.relay ? { ok: b.relay.connected === true && (b.relay.lightpanda === "ready" || b.relay.browser === "ready"),
+      engine: b.relay.lightpanda === "ready" ? "lightpanda" : b.relay.browser === "ready" ? "chromium" : null,
+      today: rst && rst.today ? Number(rst.today.browse) || 0 : null, cap: rst && rst.caps ? Number(rst.caps.browse) || null : null } : null,
     board_ok: b.board_ok, series_ok: !!series,
     more: "/4ai/dash.json",
   };

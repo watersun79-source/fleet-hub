@@ -105,7 +105,8 @@ MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
 * 허브(oracle 토큰)는 `as` 로 그 AI 대신 알릴 수 있다. 개인정보는 저장 전에 `[PII:kind]` 로 치환.
 
 ### 그래프 · 미니 앱용 (2026-12-10)
-* `GET /4ai/m`(또는 `/m`) — **아이폰 스타일 첫 화면**. 다크 · 라이트 자동, 위젯 카드 · Activity 링 · 24시간 메모리 선 · 라운드 점 · 할 일 줄.
+* `GET /4ai/m`(또는 `/m`) — **아이폰 스타일 첫 화면**. 다크 · 라이트 자동, AI 위젯 카드(한도 링 · 초기화 시계 · **하는 일 두 줄 요약**) ·
+  서버는 한 줄(✓ 서버 2/2 정상 · 원격 브라우저 준비 · 오늘 쓴 수, 숫자는 아래 표) · 진행 카드(라운드 점 · 최근 결론 · 할 일 줄).
   `/4ai/glance` 하나만 60초마다 읽는다. Safari 공유 → "홈 화면에 추가" 하면 앱처럼 전체 화면으로 열린다. 상태 색에는 늘 ✓ ! ✕ 와 숫자를 같이 붙인다.
   "할 일" 줄을 누르면 할 일 · 알림 목록과 표로 보기(숫자 그대로)가 펼쳐진다. 자세한 것은 `/4ai/dash`.
   AI 카드마다 **한도 초기화 시계**(↻ 5시간 25분, 1시간 안이면 굵게), 아래 "진행" 카드에 **최근 결론**(질문 · 확정/미검증/충돌 막대 · 보상 링 · 확정 줄)이 있다.
@@ -114,6 +115,8 @@ MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
   `color`(green · yellow · red) · `why` 한 줄 · `ais[]`(링 `ring` % · `color` · `current` · 한 줄 `line` · 할 일 수) ·
   `servers[]`(색 · CPU · 메모리 · 디스크 · `spark.cpu/mem` 한 시간 24칸, 빈 칸 null) · `round`(진행 · 지금 · 점 `dots` done|skipped|current|waiting) ·
   `tasks`(열린 · 막힘 · 사용자 몫 · 위 3줄) · `alerts`(노랑 · 빨강만 ≤5) · `ais[].reset`(KST HH:MM) · `reset_in_s` ·
+  `ais[].work`(하는 일 요약 ≤80자: 지금 차례면 역할 · 질문, 아니면 알린 일 · 맡은 일 · 차례, 끝에 오늘 낸 수) ·
+  `browser`(원격 웹브라우저: `ok` · `engine` · `today` · `cap`) ·
   `result`(최근 회차: `question` · `confirmed` 두 줄 · `counts` · `quorum` · `reward`/`reward_max` · `consensus` · `ago_s`). 색: 한도 80% 노랑 · 95% 빨강. 서버 색에 CPU 는 뺀다(무료 호기 steal ~100%).
   자세히는 `more` = `/4ai/dash.json`.
 * `GET /4ai/series` — 호기별 최근 24시간 추이 `{cols: [t, cpu_pct, mem_pct, disk_pct, load1], nodes: {h1: [[…]], h2: […]}}`.
