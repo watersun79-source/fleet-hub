@@ -486,6 +486,9 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
     // 2026-12-10 사용자: 한 화면 · 글은 줄이고 iOS 대시보드처럼 그래프 · 차트로 — 링 · 막대 미터 · 열 차트 · 나눈 막대 · 추이 선, 표 보기도 남긴다
     check(`${pth} 그림 대시보드`, ["function ring", "function meter", "function spark", "function segbar", "하루 낸 차례", "R.trend", "a.done", '"segc"', 'id="tog"', 'el("table")']
       .every((k) => mh.includes(k)) && !/<canvas|<script src/.test(mh));
+    // 2026-12-10 사용자: 서버는 간단히 · AI 는 두 줄 요약 · 동그라미는 직관적으로(남은 한도 = 배터리처럼)
+    check(`${pth} 간단 · 두 줄 · 남은 한도`, ["function twoLines", "function quotaRing", '"남음"', '"dots"', '"1호기"', 'id="why"'].every((k) => mh.includes(k)) &&
+      !mh.includes('id="banner"'));
   }
   check("사용량 읽기는 KV 쓰기 0", fenv.FLEET_KV._m.size === w0);
   await fenv.FLEET_KV.put("4ai:state", JSON.stringify({ round_id: "r-none", pipeline_at: new Date().toISOString() }));
@@ -1303,7 +1306,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     check("glance 서버: 색 · 24칸 그래프(마지막 칸 = 지금)", g7 && g7.color === "green" && g7.mem === 50 &&
       g7.spark.cpu.length === 24 && g7.spark.cpu[23] === 98 && g7.spark.cpu[0] === null && g7.spark.mem[23] === 50, JSON.stringify(g7));
     check("glance 할 일 · 알림", g.tasks.user === 1 && g.tasks.top.length >= 1 && g.tasks.top.every((x) => x.length <= 61) &&
-      g.alerts.includes("사용자 할 일 1") && g.alerts.includes("피클 한도 100%") && g.alerts.length <= 5, JSON.stringify([g.tasks, g.alerts]));
+      g.alerts.includes("사용자 할 일 1") && g.alerts.includes("피클 한도 0% 남음") && g.alerts.length <= 5, JSON.stringify([g.tasks, g.alerts]));
     check("glance 에 개인정보 없음", !/@|010-?\d{4}/.test(gtx));
     check("glance 한도 초기화 시계: 피클은 % 몰라도 04:00", gai("pickle").reset === "04:00" && gai("pickle").reset_in_s > 0 &&
       gai("pickle").reset_in_s <= 86400 && (gai("claude").reset === null || typeof gai("claude").reset_in_s === "number"), JSON.stringify(g.ais.map((x) => [x.id, x.reset, x.reset_in_s])));
