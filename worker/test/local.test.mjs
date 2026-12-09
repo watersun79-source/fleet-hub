@@ -302,7 +302,7 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   check("brief 배포 · 의사 · 파이프라인", j.hub.build === "abc123def456" && j.hub.selfupdate.startsWith("updated") && j.doctor.codes[0] === "warn:tests_failing:h1" && j.pipeline.current === "gemini");
   check("brief 한도 한 줄", j.quota.claude_routine_runs === "5/22 green" && j.quota.gemini_flash.startsWith("18/18 resting ~"));
   check("brief 노드 요약", !!j.nodes.h1 && "age_s" in j.nodes.h1 && "tests_ok" in j.nodes.h1);
-  check("brief 어제 요약", j.daily && j.daily.day === "2026-12-07");
+  check("brief 어제 요약(숫자만)", j.daily && j.daily.day === "2026-12-07" && j.daily.turns_done.claude === 20 && !("hourly" in j.daily), JSON.stringify(j.daily));
   r = await worker.fetch(new Request(base + "/4ai/brief?daily=0"), fenv);
   j = await r.json();
   check("brief daily=0 이면 뺀다", !("daily" in j));
@@ -342,9 +342,18 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   check("brief relay.selftest: Chromium ok · 캐글 도는 중", j.relay && j.relay.selftest && j.relay.selftest.render === "ok" &&
     j.relay.selftest.kaggle === "pending" && j.relay.selftest.at === "2026-12-09T00:00:00+00:00", JSON.stringify(j.relay));
   check("brief auto_healed: 수 · 되풀이 · 깃발 · 마지막 3건", j.auto_healed && j.auto_healed.count_24h.bridge_timeout === 2 &&
-    j.auto_healed.recurring[0] === "bridge_timeout" && !!j.auto_healed.flags.bridge_backoff && j.auto_healed.last.length === 3, JSON.stringify(j.auto_healed));
+    j.auto_healed.recurring[0] === "bridge_timeout" && !!j.auto_healed.flags.bridge_backoff && j.auto_healed.last.length === 1, JSON.stringify(j.auto_healed));
   check("brief pickle_inbox + 받기 안내", j.pickle_inbox && j.pickle_inbox.pending === 9 && j.pickle_inbox.ack_received === null &&
     j.pickle_inbox.ack_hint.includes('seq: 6') && j.pickle_inbox.urgent[0].level === "critical", JSON.stringify(j.pickle_inbox));
+  // 2026-12-10 피클 한도 아낌: 기본은 줄인 모양(지난 info 알림 · 시간별 수 뺌) + act(비면 할 일 없음), full=1 이면 예전 그대로
+  check("brief 기본은 짧게 · act", !("items" in j.pickle_inbox) && !("kind" in j.pickle_inbox.urgent[0]) && Array.isArray(j.act) &&
+    j.act.includes("inbox:1") && j.act.every((x) => /^(level|inbox|board):/.test(x)), JSON.stringify(j.act));
+  r = await worker.fetch(new Request(base + "/4ai/brief?full=1"), fenv);
+  j = await r.json();
+  check("brief full=1 은 예전 그대로", j.auto_healed.last.length === 3 && j.pickle_inbox.items.length === 1 && !("act" in j), JSON.stringify(j.auto_healed).slice(0, 120));
+  r = await mcpPost(rpc(39, "tools/call", { name: "get_4ai_brief", arguments: {} }));
+  j = await r.json();
+  check("mcp 글은 들여쓰기 없이(같은 내용 · 더 짧게)", !j.result.content[0].text.includes("\n") && JSON.parse(j.result.content[0].text).act.includes("inbox:1"), j.result.content[0].text.slice(0, 120));
 
   const ackPost = (body, tok) => worker.fetch(new Request(base + "/4ai/pickle/ack", {
     method: "POST", headers: tok ? { authorization: `Bearer ${tok}` } : {}, body: JSON.stringify(body),

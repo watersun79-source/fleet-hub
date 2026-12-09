@@ -54,6 +54,10 @@ MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
          파이프라인, 무료 한도, 어제 하루 요약(hub.daily), 자가 치유 auto_healed(hub.heal), 피클 인수인계
          pickle_inbox(hub.pickle_inbox). 매시 감시는 이것 하나 — KV 읽기만(쓰기 0).
          ?daily=0 · include_daily:false 로 어제 요약을 뺀다.
+         **기본은 짧게(2026-12-10, 피클 한도 아낌)**: 피클은 10분마다 이것을 읽는다(하루 ~144번). 지난 info 알림(items) ·
+         시간별 수(hourly) · 마지막 자가 치유 3건은 빼고(급한 알림은 받지 않은 것 ≤3, 어제는 숫자만), `act` 를 붙인다 —
+         `[]` 이면 할 일 없음(더 읽지 말고 끝낸다), 아니면 `level:warn` · `inbox:N`(6시간 안 급한 알림) · `board:N`(피클 · 사용자 몫).
+         예전 전체는 `?full=1` · `full:true`. MCP 도구 글은 들여쓰기 없이 보낸다(실측 5.8KB → 2.3KB).
 받기     pickle_inbox 를 읽었으면 ack_pickle_inbox {node, seq: ack_upto} — 공개 묶음 밖 순번은 ack_upto 로 줄인다
          (보지 못한 항목은 지워지지 않는다). 오라클이 /4ai/health 의 pickle_ack 를 읽어 그 순번까지 지운다.
 사용량   get_usage(= GET /usage, ?who=chatgpt·gemini·claude·pickle·cloudflare·github·neon·kaggle): 모든 AI 무료 한도
