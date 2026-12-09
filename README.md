@@ -91,11 +91,12 @@ MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
 AI 앱 ──MCP browse──▶ Worker ─(정적 페이지)─▶ edge 받기 → 본문 글만
                          └─(JS 페이지 · 클릭 · 입력 · edge 막힘)─▶ Durable Object BrowserRelay
                                                                  └─WebSocket(오라클이 밖으로 연 연결)─▶ 1·2호기 relay_worker
-                                                                       (헤드리스 Chromium · 사설망 차단 · 끝나면 닫기)
+                                                                       (Lightpanda(가벼움) → 안 되면 Chromium · 사설망 차단 · 끝나면 닫기)
 ```
 
 * `browse {url, find, max_chars, links, mode, actions}` — 결과는 JSON 이 아니라 짧은 글(제목 · 출처 · 본문). `find` 는 그 낱말이
   든 줄과 앞뒤 한 줄만, `max_chars` 기본 3,000. 같은 주소 10분 캐시(DO). 하루 400건(UTC).
+  오라클이 돌렸으면 결과 첫 줄에 쓴 엔진(via) · 최고 메모리(MB)가, 둘째 줄 근처에 넘긴 까닭(`넘김:`)이 보인다.
 * `get_shared_memory {query}` — 공개 저장소 HOT.md 전부 + WARM 색인 검색(없으면 최근 8건) + 최근 메모. 인증 없음.
   사람 · 다른 앱용 같은 내용: `GET /memory?q=` (마크다운, `&format=json`). 앱 지침 문장: `GET /memory/setup`.
 * `remember {text, type}` — 메모를 DO 에 남기고(개인정보 치환) 오라클로 보낸다 → 피클 인수인계 큐(kind=memory).

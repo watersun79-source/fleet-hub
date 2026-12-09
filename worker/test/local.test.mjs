@@ -978,7 +978,9 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     check("RELAY 없음: edge 결과로", !out.isError && out.content[0].text.includes("· edge"), out.content[0].text.slice(0, 200));
     // JS 페이지 → 오라클 Chromium
     const n1 = attach("h1", [], (msg) => ({ type: "result", id: msg.id, ok: true, mem_mb: 500,
-      result: { ok: true, status: 200, title: "SPA", text: "렌더된 본문 " + msg.args.url, links: [["a", "https://spa.test/a"]], via: "chromium" } }));
+      result: msg.args.url.endsWith("/lp")
+        ? { ok: true, status: 200, title: "LP", text: "가벼운 본문", via: "lightpanda", peak_mb: 30, fallback: "lightpanda:empty" }
+        : { ok: true, status: 200, title: "SPA", text: "렌더된 본문 " + msg.args.url, links: [["a", "https://spa.test/a"]], via: "chromium" } }));
     out = await call("browse", { url: "https://spa.test/", token: tok });
     check("hello 전(caps 없음)이면 no_worker → edge 결과 + 참고", out.content[0].text.includes("no_worker"), out.content[0].text.slice(0, 300));
     await relay.webSocketMessage(n1, JSON.stringify({ type: "hello", node: "h1", caps: ["fetch", "memory", "render"], mem_mb: 600, code: "abc" }));
@@ -992,6 +994,9 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     check("같은 주소는 DO 캐시", out.content[0].text.includes("캐시") && n1.sent.filter((x) => x.includes('"job"')).length === 1);
     out = await call("browse", { url: "https://spa.test/", token: tok, fresh: true });
     check("fresh 면 캐시 건너뜀", n1.sent.filter((x) => x.includes('"job"')).length === 2);
+    out = await call("browse", { url: "https://spa.test/lp", token: tok });
+    t = out.content[0].text;
+    check("browse: via lightpanda · 30MB · 넘김 표시", t.includes("lightpanda") && t.includes("30MB") && t.includes("넘김: lightpanda:empty"), t);
     // actions 는 render 로, 캐시하지 않는다
     out = await call("browse", { url: "https://spa.test/form", token: tok, actions: [{ click: "#go" }] });
     const last = JSON.parse(n1.sent.filter((x) => x.includes('"job"')).pop());

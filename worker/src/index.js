@@ -561,7 +561,7 @@ const MCP_TOOLS = [
     title: "원격 브라우저(본문 글만)",
     description:
       "웹 페이지를 서버에서 열어 본문 글(과 링크)만 돌려준다 — 화면 · 이미지 없이라 피클 원격 브라우저보다 한도를 훨씬 덜 쓴다. " +
-      "find 로 필요한 줄만, max_chars 로 길이를 줄인다. mode: auto(기본, JS 페이지면 오라클 Chromium) · fetch · render. " +
+      "find 로 필요한 줄만, max_chars 로 길이를 줄인다. mode: auto(기본, JS 페이지면 오라클 Lightpanda → 안 되면 Chromium) · fetch · render. " +
       "actions 로 클릭 · 입력 · 스크롤(로그인 · 결제 · 가입 · 글 올리기는 하지 않는다). 같은 주소는 10분 캐시. 인증: 슬롯 토큰.",
     inputSchema: {
       type: "object",
@@ -2414,9 +2414,11 @@ function browseResult(res, args, url) {
   if (args.find) { f = findLines(body, args.find); body = f.text; }
   const shown = body.slice(0, max);
   const meta = [`${res.final_url || url}`, `${res.status ?? "?"}`, `${res.via || "?"}${res.node ? "@" + res.node : ""}`];
+  if (typeof res.peak_mb === "number") meta.push(`${res.peak_mb}MB`);
   if (res.cached) meta.push(`캐시 ${res.cache_age_s ?? 0}s`);
   const lines = [`# ${res.title || "(제목 없음)"}`, meta.join(" · ")];
   if (res.note) lines.push(`참고: ${res.note}`);
+  if (res.fallback) lines.push(`넘김: ${clip(res.fallback, 120)}`);
   if (f.matched !== null) lines.push(`find: ${f.matched}줄 일치`);
   let out = lines.join("\n") + "\n\n" + (shown || (f.matched === 0 ? "(일치하는 줄 없음)" : "(본문 없음)"));
   if (body.length > max) out += `\n\n[${body.length}자 중 ${max}자 — find 나 max_chars 로 좁혀라]`;
