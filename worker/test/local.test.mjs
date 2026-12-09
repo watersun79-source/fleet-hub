@@ -466,7 +466,7 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
       (r.headers.get("content-security-policy") || "").includes("connect-src 'self'") &&
       mh.includes('name="apple-mobile-web-app-capable"') && mh.includes("viewport-fit=cover") && mh.includes("safe-area-inset-top") &&
       mh.includes('fetch("/4ai/glance"') && !mh.includes("/4ai/dash.json") && mh.includes("prefers-color-scheme: light") &&
-      mh.includes('id="res"') && mh.includes("data-reset") && mh.includes("최근 결론") && mh.includes("max-height:700px") &&
+      mh.includes('id="res"') && mh.includes("data-reset") && mh.includes("최근 결론") && mh.includes("원격 브라우저") && mh.includes("a.work") && !mh.includes("function spark") &&
       /ICON = \{ green: "(✓|\\u2713)", yellow: "!", red: "(✕|\\u2715)"/.test(mh) && !mh.includes("innerHTML") && mh.includes('href="/4ai/dash"'), `${r.status} ${mh.length}`);
   }
   check("사용량 읽기는 KV 쓰기 0", fenv.FLEET_KV._m.size === w0);
@@ -1289,6 +1289,11 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     check("glance 에 개인정보 없음", !/@|010-?\d{4}/.test(gtx));
     check("glance 한도 초기화 시계: 피클은 % 몰라도 04:00", gai("pickle").reset === "04:00" && gai("pickle").reset_in_s > 0 &&
       gai("pickle").reset_in_s <= 86400 && (gai("claude").reset === null || typeof gai("claude").reset_in_s === "number"), JSON.stringify(g.ais.map((x) => [x.id, x.reset, x.reset_in_s])));
+    check("glance 하는 일 요약: 지금 차례는 역할 · 질문, 다른 AI 는 알린 일 · 차례, 끝에 오늘 낸 수",
+      gai("gemini").work.startsWith("지금 차례: 장기 기억으로 승격할 만한 사실은 무엇인가") && gai("pickle").work.startsWith("04:00 시트 처리") &&
+      gai("chatgpt").work === "이번 회차 건너뜀(몫 아낌) · 오늘 28번 냄" && g.ais.every((x) => x.work.length <= 81), JSON.stringify(g.ais.map((x) => x.work)));
+    check("glance 원격 브라우저: 준비 · 오늘 쓴 수", g.browser && g.browser.ok === true && g.browser.engine === "lightpanda" &&
+      Number.isInteger(g.browser.today) && g.browser.cap > 0, JSON.stringify(g.browser));
     check("glance 최근 결론: 질문 · 확정 두 줄 · 수 · 보상", g.result && g.result.id === "r4-board" && g.result.question === "공용 기억에서 확정할 것은 무엇인가" &&
       g.result.confirmed.length === 2 && g.result.confirmed[0] === "회차 끝에 방금 쓴 값을 다시 읽어 확인한다" &&
       g.result.counts.confirmed === 3 && g.result.counts.unverified === 1 && g.result.counts.conflicts === 0 &&
