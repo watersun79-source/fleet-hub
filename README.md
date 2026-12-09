@@ -67,6 +67,9 @@ MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
          중계 하루 상한(kaggle_runs 20 · kaggle_status_checks 300 · relay_browse 400)도 싣는다. 코랩은 구글이 무료 한도를
          공개하지 않아 늘 미측정(colab, why 와 함께).
 알리기   report_usage {pct 0~100, note?}: 밖에서 셀 수 없는 내 앱 사용량을 그 AI 가 직접 알린다(슬롯 토큰으로 누구인지 정함).
+         창이 여럿이면 windows[{name: 5h·7d·day·week·month, pct, resets_at}] — Claude Code 상태줄 rate_limits 를 그대로 받아도 된다
+         (Orca 방식). MCP 가 없는 곳(상태줄 스크립트)은 POST /usage/report {같은 본문} + Authorization: Bearer <슬롯 토큰>.
+         표에는 창별 % · 가장 빠른 초기화(resets_at) · 가장 빡빡한 창(tightest), 초기화가 지난 창은 뺀다.
          지난 알림보다 5%p 넘게 바뀌었거나 100% 가 됐을 때만 KV 에 쓴다(usage:self 한 키). 피클은 10분 확인 때
          % 가 10 이상 올랐을 때 한 번 — 다 쓰기 전에 다른 AI 가 일을 넘겨받게 한다.
          hot = 70% 넘은 것(brief 의 usage_hot 도 같다). 허브가 상태와 함께 올린 usage 를 읽기만 — KV 쓰기 0,

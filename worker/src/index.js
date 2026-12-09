@@ -524,12 +524,15 @@ const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        pct: { type: "number", minimum: 0, maximum: 100, description: "오늘 사용량 %" },
+        pct: { type: "number", minimum: 0, maximum: 100, description: "오늘 사용량 %(windows 가 있으면 생략 — 가장 높은 창)" },
+        windows: { type: "array", maxItems: 5, description: "한도 창별 % · 초기화(예: Claude 5시간 · 주). Claude Code 상태줄 rate_limits 그대로도 된다",
+          items: { type: "object", properties: { name: { type: "string", enum: ["5h", "7d", "day", "week", "month"] },
+            pct: { type: "number", minimum: 0, maximum: 100 }, resets_at: { type: "string", description: "ISO 시각(또는 epoch 초)" } },
+          required: ["name", "pct"] } },
         note: { type: "string", maxLength: 80, description: "짧은 메모(예: '02:00 전수 점검 뒤')" },
         agent: { type: "string", enum: ["pickle", "chatgpt", "claude", "gemini"], description: "공유 토큰을 쓸 때만" },
         token: { type: "string", description: "슬롯 토큰(헤더를 못 쓸 때만)" },
       },
-      required: ["pct"],
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -771,7 +774,38 @@ const SELF_KEY = "usage:self";
 const SELF_MIN_STEP = 5;
 const SELF_STALE_MS = 24 * 3600 * 1000;
 const SELF_AGENTS = ["pickle", "chatgpt", "claude", "gemini"];
-const APP_LABEL = { pickle: "피클 앱 하루 사용량", chatgpt: "ChatGPT 앱 사용량", claude: "Claude 앱 사용량", gemini: "Gemini 앱 사용량" };
+const APP_LABEL = { pickle: "피클 앱 하루 사용량", chatgpt: "ChatGPT 앱 사용량", claude: "Claude 구독 사용량", gemini: "Gemini 앱 사용량" };
+// 창(window) 여러 개 — Orca(orca.dev)처럼 5시간 · 주 한도를 따로 보이고 가장 빠른 초기화를 앞에 둔다.
+// Claude Code(2.1.80+) 상태줄 JSON 의 rate_limits{five_hour, seven_day}{used_percentage, resets_at} 를 그대로 받아도 된다.
+const WIN_NAMES = ["5h", "7d", "day", "week", "month"];
+const WIN_ALIAS = { five_hour: "5h", seven_day: "7d", "5h": "5h", "7d": "7d", day: "day", week: "week", month: "month" };
+
+function winResetMs(v) {
+  if (typeof v === "number" && Number.isFinite(v)) return v < 1e12 ? v * 1000 : v;   // 초 · 밀리초 둘 다
+  if (typeof v === "string" && v.trim()) { const t = Date.parse(v); return Number.isFinite(t) ? t : null; }
+  return null;
+}
+
+// [{name, pct, resets_at}] 또는 {five_hour: {used_percentage, resets_at}, ...} → [{name, pct, reset(ISO)|null}]
+function parseWindows(raw) {
+  const rows = Array.isArray(raw) ? raw
+    : raw && typeof raw === "object" ? Object.entries(raw).map(([name, w]) => ({ ...(w && typeof w === "object" ? w : {}), name })) : [];
+  const out = [];
+  for (const w of rows.slice(0, 6)) {
+    const name = WIN_ALIAS[String(w && w.name || "").toLowerCase()];
+    if (!name || out.some((x) => x.name === name)) continue;
+    const pct = Number(w.pct ?? w.used_percentage ?? w.utilization);
+    if (!Number.isFinite(pct) || pct < 0 || pct > 100) continue;
+    const r = winResetMs(w.resets_at);
+    out.push({ name, pct: Math.round(pct * 10) / 10, reset: r ? new Date(r).toISOString() : null });
+  }
+  return out.sort((a, b) => WIN_NAMES.indexOf(a.name) - WIN_NAMES.indexOf(b.name));
+}
+
+// 아직 초기화 전인 창만 — 지난 창의 % 로 일을 막지 않는다
+function liveWindows(rec, nowMs) {
+  return Array.isArray(rec && rec.windows) ? rec.windows.filter((w) => !w.reset || Date.parse(w.reset) > nowMs) : [];
+}
 
 const selfCache = new WeakMap();   // KV 별 { v, at } — 한 isolate 안에서 60초 재사용(KV 읽기 아낌)
 async function readSelfUsage(env) {
@@ -800,10 +834,18 @@ function appItem(agent, rec, nowMs) {
   const base = agent === "pickle" ? pickleItem(nowMs)
     : { id: `${agent}_app`, who: agent, label: APP_LABEL[agent] || agent, tracked: false, limit: null, window: "self", resets_at: null };
   if (!selfFresh(rec, agent, nowMs)) return base;
-  const pct = Number(rec.pct);
+  const hadWins = Array.isArray(rec.windows) && rec.windows.length > 0;
+  const wins = liveWindows(rec, nowMs);
+  if (hadWins && !wins.length) return { ...base, why: "알린 창이 모두 초기화됨 — 다음 알림 전" };
+  const pct = wins.length ? Math.max(...wins.map((w) => Number(w.pct))) : Number(rec.pct);
+  const soon = wins.map((w) => w.reset).filter(Boolean).sort()[0];
+  const tight = wins.length ? wins.reduce((a, b) => (Number(b.pct) > Number(a.pct) ? b : a)) : null;
   const { why: _why, ...known } = base;
   return { ...known, tracked: true, limit: 100, used: pct, pct: Math.round(pct),
     state: pct >= 95 ? "red" : pct >= 80 ? "yellow" : "green", source: "self", reported_at: kstMinute(Date.parse(rec.at)),
+    ...(soon ? { resets_at: kstMinute(Date.parse(soon)) } : {}),
+    ...(wins.length ? { windows: wins.map((w) => ({ name: w.name, pct: Math.round(Number(w.pct)),
+      resets_at: w.reset ? kstMinute(Date.parse(w.reset)) : null })), tightest: tight.name } : {}),
     ...(rec.note ? { note: rec.note } : {}) };
 }
 
@@ -811,30 +853,55 @@ function selfHot(self, nowMs) {
   const out = [];
   for (const agent of SELF_AGENTS) {
     const it = appItem(agent, self[agent], nowMs);
-    if (it.tracked && it.pct >= USAGE_HOT_PCT) out.push(`${it.id} ${it.pct}%`);
+    if (it.tracked && it.pct >= USAGE_HOT_PCT) out.push(`${it.id} ${it.tightest ? it.tightest + " " : ""}${it.pct}%`);
   }
   return out;
 }
 
+// 창이 같은지 — 이름 · 초기화 시각이 같고 % 가 SELF_MIN_STEP 안쪽이면 같은 것으로(쓰지 않는다)
+function sameWindows(a, b) {
+  const x = Array.isArray(a) ? a : [], y = Array.isArray(b) ? b : [];
+  if (x.length !== y.length) return false;
+  return x.every((w, i) => w.name === y[i].name && (w.reset || "").slice(0, 16) === (y[i].reset || "").slice(0, 16) &&
+    Math.abs(Number(w.pct) - Number(y[i].pct)) < SELF_MIN_STEP && !(Number(w.pct) >= 100 && Number(y[i].pct) < 100));
+}
+
 async function reportUsage(env, agent, args) {
-  const pct = Number(args.pct);
-  if (args.pct === undefined || args.pct === null || !Number.isFinite(pct) || pct < 0 || pct > 100) {
-    return { status: 400, body: { ok: false, error: "bad_pct", hint: "pct 는 앱이 보여 주는 오늘 사용량 %(0~100)" } };
+  const windows = parseWindows(args.windows ?? args.rate_limits);
+  const given = args.pct !== undefined && args.pct !== null && args.pct !== "";
+  const pct = given ? Number(args.pct) : windows.length ? Math.max(...windows.map((w) => w.pct)) : NaN;
+  if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+    return { status: 400, body: { ok: false, error: "bad_pct",
+      hint: "pct(앱이 보여 주는 오늘 사용량 %, 0~100) 또는 windows[{name: 5h·7d·day·week·month, pct, resets_at}]" } };
   }
   const nowMs = Date.now();
   selfCache.delete(env.FLEET_KV);   // 쓰기 판단은 늘 KV 의 최신 값으로
   const cur = { ...(await readSelfUsage(env)) };
   const prev = cur[agent];
-  if (selfFresh(prev, agent, nowMs) && Math.abs(Number(prev.pct) - pct) < SELF_MIN_STEP && !(pct >= 100 && Number(prev.pct) < 100)) {
+  if (selfFresh(prev, agent, nowMs) && Math.abs(Number(prev.pct) - pct) < SELF_MIN_STEP && !(pct >= 100 && Number(prev.pct) < 100) &&
+      sameWindows(windows, liveWindows(prev, nowMs).length === (prev.windows || []).length ? prev.windows : [])) {
     return { status: 200, body: { ok: true, agent, pct: Number(prev.pct), stored: false,
       note: `지난 알림(${prev.pct}%)과 ${SELF_MIN_STEP}%p 안쪽이라 쓰지 않았다(KV 쓰기 아낌)` } };
   }
   const note = typeof args.note === "string" && args.note.trim() ? clip(scrubText(args.note.trim()), 80) : "";
-  cur[agent] = { pct: Math.round(pct * 10) / 10, at: new Date(nowMs).toISOString(), ...(note ? { note } : {}) };
+  cur[agent] = { pct: Math.round(pct * 10) / 10, at: new Date(nowMs).toISOString(), ...(windows.length ? { windows } : {}),
+    ...(note ? { note } : {}) };
   for (const k of Object.keys(cur)) if (!SELF_AGENTS.includes(k)) delete cur[k];
   await kvPut(env, SELF_KEY, JSON.stringify(cur));
   selfCache.set(env.FLEET_KV, { v: cur, at: Date.now() });
-  return { status: 200, body: { ok: true, agent, pct: cur[agent].pct, stored: true } };
+  return { status: 200, body: { ok: true, agent, pct: cur[agent].pct, stored: true, ...(windows.length ? { windows: windows.length } : {}) } };
+}
+
+// POST /usage/report — MCP 없이 사용량을 알린다(Claude Code 상태줄 스크립트 등). 슬롯 토큰은 Authorization 헤더로만.
+async function handleUsageReport(request, env) {
+  let agent = agentForToken(request.headers.get("authorization") || "", env);
+  let body = {};
+  try { body = await request.json(); } catch { body = {}; }
+  if (!body || typeof body !== "object" || Array.isArray(body)) body = {};
+  if (agent === "shared") agent = SELF_AGENTS.includes(String(body.agent || "").toLowerCase()) ? String(body.agent).toLowerCase() : null;
+  if (!agent || !SELF_AGENTS.includes(agent)) return json({ ok: false, error: "unauthorized", hint: "Authorization: Bearer <그 AI 의 슬롯 토큰>" }, 401);
+  const out = await reportUsage(env, agent, body);
+  return json(out.body, out.status);
 }
 
 async function toolReportUsage(args, request, env) {
@@ -1741,7 +1808,9 @@ footer a { color: var(--accent); text-decoration: none; }
       var reset = i.resets_at ? String(i.resets_at).slice(5, 16).replace("T", " ") : "";
       var isSelf = i.source === "self";
       add(box, meter(i.label, i.used || 0, i.limit || 0, { sev: sev, stack: true, fig: isSelf ? pct + "%" : i.used + " / " + i.limit,
-        sub: isSelf ? "스스로 알림 " + String(i.reported_at || "").slice(11, 16) + " · " + (WINDOW[i.window] || "")
+        sub: isSelf ? "스스로 알림 " + String(i.reported_at || "").slice(11, 16) + " · " + (i.windows && i.windows.length
+            ? i.windows.map(function (w) { return w.name + " " + w.pct + "%" + (w.resets_at ? "(" + String(w.resets_at).slice(11, 16) + ")" : ""); }).join(" · ")
+            : (WINDOW[i.window] || ""))
           : pct + "% · " + (WINDOW[i.window] || i.window || ""),
         title: i.label + (reset ? " · 초기화 " + reset + " KST" : "") }));
     });
@@ -2483,6 +2552,10 @@ async function route(request, env) {
     if (path === "/health") return json({ ok: true, ts: nowSec(), kv_last_error: lastKvError });
     if (path === "/status") return json(await buildStatus(env));
     if (path === "/4ai/brief") return json(await buildBrief(env, url.searchParams.get("daily") !== "0"));
+    if (path === "/usage/report" || path === "/4ai/usage/report") {
+      if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
+      return handleUsageReport(request, env);
+    }
     if (path === "/usage" || path === "/4ai/usage") return json(await buildUsage(env, { who: url.searchParams.get("who") }));
     if (path === "/push") {
       if (request.method !== "POST") return json({ error: "use POST" }, 405);
