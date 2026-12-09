@@ -466,14 +466,17 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
       (r.headers.get("content-security-policy") || "").includes("connect-src 'self'") &&
       mh.includes('name="apple-mobile-web-app-capable"') && mh.includes("viewport-fit=cover") && mh.includes("safe-area-inset-top") &&
       mh.includes('fetch("/4ai/glance"') && !mh.includes("/4ai/dash.json") && mh.includes("prefers-color-scheme: light") &&
-      mh.includes('id="res"') && mh.includes("data-reset") && mh.includes("최근 결론") && mh.includes("원격 브라우저") && mh.includes("a.work") && !mh.includes("function spark") &&
+      mh.includes('id="res"') && mh.includes("data-reset") && mh.includes("최근 결론") && mh.includes("원격 브라우저") && mh.includes("a.work") &&
       /ICON = \{ green: "(✓|\\u2713)", yellow: "!", red: "(✕|\\u2715)"/.test(mh) && !mh.includes("innerHTML") && mh.includes('href="/4ai/dash"'), `${r.status} ${mh.length}`);
     // 2026-12-10 사용자: 라운드 칸은 빼고 · 피클에게 통합 일 · AI 하나에 단독 일 · 누르면 자세히
-    check(`${pth} 맡기기 · 상세 시트`, !mh.includes('id="round"') && !mh.includes("라운드 ") && mh.includes('id="ask"') && mh.includes("피클에게 통합 일 맡기기") &&
-      mh.includes('<dialog class="sheet"') && mh.includes("단독으로 맡기기") && mh.includes('kind = "ask"') && mh.includes("pay.owner = o.owner") &&
+    check(`${pth} 맡기기 · 상세 시트`, !mh.includes('id="round"') && !mh.includes("라운드 ") && mh.includes('id="ask"') && mh.includes("피클에게 맡기기") &&
+      mh.includes('<dialog class="sheet"') && mh.includes('"에게 맡기기"') && mh.includes('kind = "ask"') && mh.includes("pay.owner = o.owner") &&
       mh.includes('fetch("/4ai/board", { method: "POST"') && mh.includes('authorization: "Bearer " + tokGet()') && mh.includes('fetch("/4ai/pair"') &&
       mh.includes('getJSON("/4ai/state")') && mh.includes("_s === 401") && mh.includes("앱 연결 코드 줘") && mh.includes("function openAI") &&
       mh.includes("function openRes") && mh.includes("function openTasks") && mh.includes("function openSrv"));
+    // 2026-12-10 사용자: 한 화면 · 글은 줄이고 iOS 대시보드처럼 그래프 · 차트로 — 링 · 막대 미터 · 열 차트 · 나눈 막대 · 추이 선, 표 보기도 남긴다
+    check(`${pth} 그림 대시보드`, ["function ring", "function meter", "function spark", "function segbar", "하루 낸 차례", "R.trend", "a.done", '"segc"', 'id="tog"', 'el("table")']
+      .every((k) => mh.includes(k)) && !/<canvas|<script src/.test(mh));
   }
   check("사용량 읽기는 KV 쓰기 0", fenv.FLEET_KV._m.size === w0);
   await fenv.FLEET_KV.put("4ai:state", JSON.stringify({ round_id: "r-none", pipeline_at: new Date().toISOString() }));
@@ -1317,6 +1320,11 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       g.result.counts.confirmed === 3 && g.result.counts.unverified === 1 && g.result.counts.conflicts === 0 &&
       g.result.quorum === "3/4" && g.result.reward === 7 && g.result.reward_max === 9 && g.result.consensus === 0.7 && g.result.ago_s >= 0 && g.result.ago_s < 600,
       JSON.stringify(g.result));
+    // 그래프용(2026-12-10 사용자: "텍스트 최소 · 그래프 · 차트") — 보상 추이 ≤12(옛것 → 새것) · AI 별 하루 낸 차례
+    const hk = JSON.parse((await renv.FLEET_KV.get("4ai:history")) || "[]");
+    check("glance 보상 추이 · 하루 낸 차례", Array.isArray(g.result.trend) && g.result.trend.length >= 1 && g.result.trend.length <= 12 &&
+      g.result.trend.every((v) => Number.isFinite(v)) && g.result.trend[g.result.trend.length - 1] === Number(hk[0].reward) &&
+      g.ais.every((x) => "done" in x), JSON.stringify([g.result.trend, g.ais.map((x) => x.done)]));
     // 폰 연결 — AI 가 6자리 코드를 만들고, 폰이 그 코드로 기기 토큰을 받아 /m 에서 일을 맡긴다
     const pairPost = (b) => worker.fetch(new Request(base + "/4ai/pair", { method: "POST", body: JSON.stringify(b) }), renv);
     r = await pairPost({ code: "123456" });
