@@ -2914,6 +2914,8 @@ function boardAis(state, self, board, nowMs) {
       health,
       trust: Number.isFinite(Number(rel[a])) ? Math.round(Number(rel[a]) * 100) / 100 : null,
       open_tasks: tasks.filter((x) => BOARD_OPEN.has(x.state) && x.owner === a).length,
+      quota_top: items.length ? { id: items[0].id, pct: Math.round(Number(items[0].pct)), state: items[0].state || null } : null,
+      today_done: today ? (Number(today.done) || 0) : null,
       says: s && typeof s === "object" ? { state: s.state, doing: s.doing || "", ago_s: t - (Number(s.at) || 0),
         stale: t - (Number(s.at) || 0) > BOARD_SAYS_STALE_S } : null,
     };
@@ -2974,6 +2976,97 @@ async function buildBoard(env, opts = {}) {
     notes: board && Array.isArray(board.notes) ? board.notes : [],
     board_ok: !!board,
     write: "update_board {action: status|add|update} · POST /4ai/board — 슬롯 토큰",
+  };
+}
+
+// ── 한눈에(/4ai/glance) — 아이폰 첫 화면용 ~2KB. 링 % · 색 · 차례 점 · 24칸 그래프를 미리 계산해 앱은 그리기만 한다 ──
+// 2026-12-10 사용자: "한번에 보기 편하게". 색: green · yellow · red. 서버 색에 CPU 는 뺀다(오라클 무료 호기는 steal 로 늘 ~100%).
+const GLANCE_RED = 95;
+const GLANCE_YELLOW = 80;
+const GLANCE_HOURS = 24;
+const GLANCE_COLOR = { ok: "green", warn: "yellow", critical: "red" };
+const GLANCE_RANK = { green: 0, yellow: 1, red: 2 };
+const GLANCE_WHY = { no_state: "허브 상태 없음", state_stale: "허브 상태 오래됨" };
+function glanceWorse(a, b) { return GLANCE_RANK[b] > GLANCE_RANK[a] ? b : a; }
+function glancePct(pct, state) {
+  if (!Number.isFinite(Number(pct))) return null;
+  let c = Number(pct) >= GLANCE_RED ? "red" : Number(pct) >= GLANCE_YELLOW ? "yellow" : "green";
+  if (state === "red") c = "red";
+  else if (state && state !== "green") c = glanceWorse(c, "yellow");
+  return c;
+}
+function glanceWhy(code) {
+  const c = String(code);
+  if (c.startsWith("node_silent:")) return `${c.slice(12)} 소식 없음`;
+  return GLANCE_WHY[c] || c;
+}
+// 24시간을 한 시간씩 24칸 — 칸마다 평균(정수), 점이 없으면 null(앱은 끊어 그린다).
+function glanceSpark(pts, col, t) {
+  const sum = new Array(GLANCE_HOURS).fill(0);
+  const cnt = new Array(GLANCE_HOURS).fill(0);
+  const from = t - GLANCE_HOURS * 3600;
+  for (const p of Array.isArray(pts) ? pts : []) {
+    const v = Number(p && p[col]);
+    if (!Array.isArray(p) || p[col] === null || !Number.isFinite(v) || !(p[0] > from) || p[0] > t) continue;
+    const i = Math.min(GLANCE_HOURS - 1, Math.floor((p[0] - from) / 3600));
+    sum[i] += v; cnt[i] += 1;
+  }
+  return sum.map((v, i) => (cnt[i] ? Math.round(v / cnt[i]) : null));
+}
+
+async function buildGlance(env) {
+  const [state, st, board, series] = await Promise.all([readState(env), buildStatus(env), readBoard(env), readSeries(env)]);
+  const b = await buildBoard(env, { state, status: st, board });
+  const t = Math.floor(Date.now() / 1000);
+  const pl = state && state.pipeline && typeof state.pipeline === "object" ? state.pipeline : {};
+  const alerts = [];
+  const why = (b.why || []).map(glanceWhy);
+  if (!why.length && b.doctor && Array.isArray(b.doctor.codes) && b.level !== "ok") why.push(...b.doctor.codes.slice(0, 3));
+  const ais = BOARD_AGENTS.map((a) => {
+    const c = b.ais[a] || {};
+    const q = c.quota_top;
+    const ring = q ? q.pct : null;
+    const color = q ? glancePct(q.pct, q.state) : "gray";
+    const says = c.says && !c.says.stale ? c.says : null;
+    let line = says && says.doing ? says.doing : turnKo(c.turn) || (c.today_done !== null ? `오늘 낸 차례 ${c.today_done}` : "소식 없음");
+    if (says && says.state === "blocked") line = `막힘 · ${line}`;
+    if (color === "red" || color === "yellow") alerts.push(`${BOARD_NAME[a]} 한도 ${ring}%`);
+    return { id: a, name: BOARD_NAME[a], ring, color, quota: q ? q.id : null, current: c.turn === "current",
+      line: clip(line, 40), tasks: c.open_tasks || 0 };
+  });
+  const servers = Object.entries(b.servers).map(([id, n]) => {
+    let color = n.ok ? "green" : "red";
+    if (n.ok && (n.tests_ok === false || Number(n.mem_pct) >= 90 || Number(n.disk_pct) >= 90)) color = "yellow";
+    if (!n.ok) alerts.push(`${id} 소식 없음`);
+    else if (n.tests_ok === false) alerts.push(`${id} 시험 실패`);
+    const pts = series && series.nodes ? series.nodes[id] : null;
+    return { id, ok: !!n.ok, color, ago_s: n.age_s ?? null, cpu: n.cpu_pct ?? null, mem: n.mem_pct ?? null, disk: n.disk_pct ?? null,
+      tests: n.tests_ok ?? null, spark: pts && pts.length ? { cpu: glanceSpark(pts, 1, t), mem: glanceSpark(pts, 2, t) } : null };
+  });
+  const turns = Array.isArray(pl.turns) ? pl.turns : [];
+  const order = Array.isArray(pl.order) && pl.order.length ? pl.order : turns.length ? turns.map((x) => x && x.agent) : BOARD_AGENTS;
+  const dots = order.filter((a) => typeof a === "string").slice(0, 8).map((a) => {
+    const tr = turns.find((x) => x && x.agent === a);
+    const s = pl.current === a && pl.status === "running" ? "current"
+      : tr && TURN_KO[tr.status] === "냄" ? "done" : tr && tr.status === "skipped" ? "skipped" : "waiting";
+    return { id: a, s };
+  });
+  const open = b.tasks;
+  const user = open.filter((x) => x.owner === "user");
+  if (user.length) alerts.push(`사용자 할 일 ${user.length}`);
+  const color = GLANCE_COLOR[b.level] || "yellow";
+  return {
+    ok: true, at: b.at, level: b.level, color,
+    why: why.length ? why.slice(0, 3).join(" · ") : "모두 정상",
+    ais, servers,
+    round: { progress: b.pipeline.progress ?? null, current: b.pipeline.current ?? null,
+      name: b.pipeline.current ? BOARD_NAME[b.pipeline.current] || b.pipeline.current : null,
+      done: dots.filter((d) => d.s === "done").length, total: dots.length, dots },
+    tasks: { open: open.length, blocked: open.filter((x) => x.state === "blocked").length, user: user.length,
+      top: open.slice(0, 3).map((x) => clip(`${x.id} ${x.title} · ${BOARD_NAME[x.owner] || x.owner}${x.state === "blocked" ? " · 막힘" : ""}`, 60)) },
+    alerts: alerts.slice(0, 5),
+    board_ok: b.board_ok, series_ok: !!series,
+    more: "/4ai/dash.json",
   };
 }
 
@@ -3097,6 +3190,7 @@ async function route(request, env) {
     if (path === "/health") return json({ ok: true, ts: nowSec(), kv_last_error: lastKvError });
     if (path === "/status") return json(await buildStatus(env));
     if (path === "/4ai/brief") return json(await buildBrief(env, url.searchParams.get("daily") !== "0"));
+    if (path === "/4ai/glance") return json(await buildGlance(env));
     if (path === "/4ai/series") {
       const sr = await readSeries(env);
       return json(sr || { ok: false, error: "relay_not_deployed" }, sr ? 200 : 503);
@@ -3313,7 +3407,7 @@ async function route(request, env) {
 
 // 인증 없는 읽기 끝점 — 다른 주소의 앱(피클 미니 앱 · 아이폰 홈 화면 웹앱)이 브라우저에서 바로 읽게 CORS 를 연다.
 // 쿠키 · 인증 헤더는 쓰지 않으므로 * 로 충분하다(쓰기 · 인증 끝점은 그대로).
-const PUBLIC_READ = new Set(["/status", "/4ai/brief", "/4ai/board", "/board", "/4ai/series", "/4ai/dash.json", "/usage", "/4ai/usage",
+const PUBLIC_READ = new Set(["/status", "/4ai/brief", "/4ai/board", "/board", "/4ai/glance", "/4ai/series", "/4ai/dash.json", "/usage", "/4ai/usage",
   "/4ai/state", "/4ai/history", "/4ai/health", "/memory", "/relay/status", "/last-tick"]);
 
 export default {
