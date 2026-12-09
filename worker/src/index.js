@@ -638,6 +638,49 @@ const MCP_TOOLS = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
   },
+  {
+    name: "get_board",
+    title: "협업 판 — 서버 · 모든 AI · 할 일",
+    description:
+      "한 장으로 다 본다: 서버(오라클 1·2호기 · 중계 · 허브 배포), AI 넷(이번 차례 · 오늘 낸 것 · 무료 한도 · 건강 · 스스로 알린 '지금 하는 일'), " +
+      "열린 할 일 · 최근 끝난 일 · 최근 메모. 일을 시작하기 전 · 남에게 넘기기 전에 읽는다. 쓰기는 update_board. " +
+      "기본은 짧은 마크다운(JSON 보다 토큰이 덜 든다), format=json 은 기계용. 인증 불필요.",
+    inputSchema: {
+      type: "object",
+      properties: { format: { type: "string", enum: ["md", "json"], default: "md" } },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: "update_board",
+    title: "협업 판에 쓰기",
+    description:
+      "action=status: 내가 지금 하는 일(doing) · 상태(working · idle · blocked · away)를 알린다 — 같은 말은 10분 안에 다시 쓰지 않는다. " +
+      "action=add: 할 일을 올린다(title · detail · owner: me · chatgpt · claude · gemini · pickle · user · any). " +
+      "kind=ask 면 4-AI 파이프라인이 다음 회차 질문으로 같이 풀고 결과를 note 로 단다. 사람이 할 일은 owner=user — 피클이 사용자에게 전한다. " +
+      "action=update: id 의 state(todo · doing · blocked · done · dropped) · note(결과 · 막힌 이유) · owner(me 면 내가 맡음). " +
+      "개인정보 · 비밀값은 쓰지 않는다(치환된다). 인증: 슬롯 토큰.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["status", "add", "update"] },
+        doing: { type: "string", maxLength: 120, description: "status: 지금 하는 일 한 줄" },
+        state: { type: "string", description: "status: working·idle·blocked·away / add·update: todo·doing·blocked·done·dropped" },
+        title: { type: "string", maxLength: 120, description: "add: 할 일 한 줄" },
+        detail: { type: "string", maxLength: 400, description: "add: 자세히(선택)" },
+        kind: { type: "string", enum: ["task", "ask"], default: "task", description: "ask = 4-AI 가 같이 풀 질문" },
+        owner: { type: "string", enum: ["me", "chatgpt", "claude", "gemini", "pickle", "oracle", "user", "4ai", "any"] },
+        id: { type: "string", description: "update: 할 일 번호(T12)" },
+        note: { type: "string", maxLength: 400, description: "update: 결과 · 막힌 이유 · 넘기는 말" },
+        as: { type: "string", enum: ["chatgpt", "claude", "gemini", "pickle"], description: "공유 토큰을 쓸 때만" },
+        token: { type: "string", description: "슬롯 토큰(헤더를 못 쓸 때만)" },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
 ];
 
 async function toolGet4aiState(args, env) {
@@ -1036,9 +1079,12 @@ async function buildUsage(env, opts = {}) {
   return out;
 }
 
-async function buildBrief(env, includeDaily = true, preState, preStatus) {
-  const st = preStatus || await buildStatus(env);
-  const state = preState !== undefined ? preState : await readState(env);
+async function buildBrief(env, includeDaily = true, preState, preStatus, preBoard) {
+  const [st, state, board] = await Promise.all([
+    preStatus || buildStatus(env),
+    preState !== undefined ? preState : readState(env),
+    preBoard !== undefined ? preBoard : readBoard(env),
+  ]);
   const hub = state && state.hub && typeof state.hub === "object" ? state.hub : {};
   const pl = state && state.pipeline && typeof state.pipeline === "object" ? state.pipeline : {};
   const nodes = {};
@@ -1082,7 +1128,8 @@ async function buildBrief(env, includeDaily = true, preState, preStatus) {
   out.auto_healed = briefHeal(hub);
   out.pickle_inbox = briefInbox(hub, hub.pickle_inbox ? await readPickleAck(env) : null);
   out.relay = hub.relay && typeof hub.relay === "object"
-    ? { node: hub.relay.node ?? null, connected: hub.relay.connected ?? null, browser: hub.relay.browser ?? null } : null;
+    ? { node: hub.relay.node ?? null, connected: hub.relay.connected ?? null, browser: hub.relay.browser ?? null,
+      ...(hub.relay.lightpanda ? { lightpanda: hub.relay.lightpanda } : {}) } : null;
   // 오라클이 스스로 해 본 시험(Chromium 6시간 · 캐글 24시간) — 슬롯 토큰 없이 "되는가"를 본다
   const stest = hub.relay && hub.relay.selftest && typeof hub.relay.selftest === "object" ? hub.relay.selftest : null;
   if (out.relay && stest) {
@@ -1094,6 +1141,8 @@ async function buildBrief(env, includeDaily = true, preState, preStatus) {
   const appHot = selfHot(await readSelfUsage(env), Date.now());   // 피클 앱 등 스스로 알린 사용량(70%↑)
   const hubHot = usage && Array.isArray(usage.hot) ? usage.hot.slice(0, 4).map((x) => clip(x, 60)) : null;
   out.usage_hot = hubHot || appHot.length ? [...appHot, ...(hubHot || [])].slice(0, 4) : null;
+  // 협업 판 요약 — 피클 · 사용자 몫(for_pickle)을 따로. 전체는 get_board.
+  out.board = boardBrief(board);
   if (includeDaily) out.daily = hub.daily ?? null;
   return out;
 }
@@ -1207,6 +1256,8 @@ async function mcpCallTool(name, args, request, env) {
     case "get_shared_memory": return await toolGetSharedMemory(args, env);
     case "remember": return await toolRemember(args, request, env);
     case "kaggle": return await toolKaggle(args, request, env);
+    case "get_board": return await toolGetBoard(args, env);
+    case "update_board": return await toolUpdateBoard(args, request, env);
     default: throw new Error(`unknown tool: ${name}`);
   }
 }
@@ -1234,6 +1285,8 @@ async function mcpOne(msg, request, env) {
           "감시만 할 때는 get_4ai_brief 하나(호기 생존·시험, 배포, 허브 의사 코드, 한도, 어제 하루 요약, 자가 치유 auto_healed, " +
           "피클 인수인계 pickle_inbox)로 충분하다. pickle_inbox 를 읽었으면 ack_pickle_inbox {node, seq: ack_upto} 로 받는다. " +
           "대화 시작 때 get_shared_memory 로 공용 기억을 읽고, 사용자의 새 지시 · 결정은 remember 로 남긴다. " +
+          "서버 · 모든 AI · 할 일은 get_board 한 장 — 일을 시작하면 update_board {action:status, doing} 으로 알리고, " +
+          "남에게 줄 일은 add(사람이 할 일은 owner:user — 피클이 사용자에게), 끝나면 update {id, state:done, note} 로 닫는다. " +
           "모든 AI 무료 한도 · 서버 사용량은 get_usage(70% 넘은 것은 hot) — 많이 쓴 쪽에는 일을 덜 준다. " +
           "피클 앱 사용량은 매일 04:00 KST 초기화 — 피클에게 줄 일은 그 전에 준비해 둔다. " +
           "밖에서 셀 수 없는 내 앱 사용량은 report_usage {pct} 로 알린다(피클은 10분 확인 때 10%p 넘게 오르면 한 번). " +
@@ -1421,8 +1474,8 @@ async function handleLlm(request, env) {
 // 공개 끝점(/status · /4ai/state)에 이미 있는 것만 보여 주므로 인증이 없다. 글은 textContent 로만 넣는다.
 const DASH_HISTORY = 8;
 async function buildDash(env) {
-  const [state, st] = await Promise.all([readState(env), buildStatus(env)]);
-  const brief = await buildBrief(env, false, state, st);
+  const [state, st, rawBoard] = await Promise.all([readState(env), buildStatus(env), readBoard(env)]);
+  const brief = await buildBrief(env, false, state, st, rawBoard);
   const hub = state && state.hub && typeof state.hub === "object" ? state.hub : {};
   const pl = state && state.pipeline && typeof state.pipeline === "object" ? state.pipeline : {};
   const turns = (Array.isArray(pl.turns) ? pl.turns : []).slice(0, 8).map((t) => ({
@@ -1458,6 +1511,7 @@ async function buildDash(env) {
     history,
     llm,
     usage: await buildUsage(env, { state, status: st, llm }),
+    board: await buildBoard(env, { state, status: st, board: rawBoard, brief }),
   };
 }
 
@@ -1573,6 +1627,7 @@ footer a { color: var(--accent); text-decoration: none; }
     <div class="sub" id="updated">불러오는 중…</div>
   </header>
   <section class="card" aria-label="전체 상태"><div class="hero" id="hero"></div></section>
+  <section class="card" aria-label="협업 판"><h2>협업 판 · 모든 AI · 할 일 <span class="sub">· get_board · update_board</span></h2><div id="board"></div></section>
   <section class="card" aria-label="4-AI 라운드"><h2>4-AI 라운드</h2><div id="round"></div></section>
   <section class="card" aria-label="오라클 1·2호기"><h2>오라클 1·2호기</h2><div id="nodes"></div></section>
   <section class="card" aria-label="오늘 무료 몫"><h2>오늘 무료 몫 소진율 <span class="sub">· 눈금 = 오늘 지난 시간</span></h2><div id="quota"></div></section>
@@ -1861,6 +1916,53 @@ footer a { color: var(--accent); text-decoration: none; }
     }
   }
 
+  var AI_NAME = { chatgpt: "ChatGPT", claude: "Claude", gemini: "Gemini", pickle: "피클", oracle: "허브", user: "사용자", "4ai": "4-AI", any: "누구나" };
+  var T_STATE = { todo: ["idle", "○", "할 일"], doing: ["good", "▶", "진행"], blocked: ["critical", "■", "막힘"], done: ["good", "✓", "끝"], dropped: ["idle", "–", "취소"] };
+  var SAYS = { working: "작업 중", idle: "쉬는 중", blocked: "막힘", away: "자리 비움" };
+  function turnText(s) {
+    if (!s) return "";
+    if (s === "current") return "지금 차례";
+    var p = s.split(":");
+    var st = { waiting: "기다림", skipped: "건너뜀", done: "냄", handed_off: "냄", submitted: "냄", live: "냄" }[p[0]] || p[0];
+    return "이번 회차 " + st + (p[1] ? "(" + reasonName(p[1]) + ")" : "");
+  }
+  function renderBoard(d) {
+    var box = document.getElementById("board");
+    box.textContent = "";
+    var b = d.board;
+    if (!b) { add(box, el("div", "empty", "협업 판을 아직 못 읽었다")); return; }
+    var ul = el("ul", "list");
+    ["chatgpt", "claude", "gemini", "pickle"].forEach(function (a) {
+      var c = (b.ais || {})[a];
+      if (!c) return;
+      var bits = [turnText(c.turn)];
+      if (c.today) bits.push("오늘 " + Object.keys(c.today).filter(function (k) { return c.today[k] > 0; })
+        .sort(function (x, y) { return c.today[y] - c.today[x]; }).slice(0, 3)
+        .map(function (k) { return (k === "done" ? "냄" : reasonName(k)) + " " + c.today[k]; }).join(" · "));
+      if (c.quota && c.quota.length) bits.push(c.quota.join(", "));
+      if (c.health) bits.push(c.health);
+      if (c.open_tasks) bits.push("맡은 일 " + c.open_tasks);
+      var says = c.says ? (SAYS[c.says.state] || c.says.state) + (c.says.doing ? " — " + c.says.doing : "") + " · " + ago(c.says.ago_s) : "";
+      var x = add(el("span", "x"), el("b", "", AI_NAME[a]), el("span", "", " " + bits.filter(Boolean).join(" · ")));
+      if (says) add(x, el("div", "sub", "말: " + says + (c.says.stale ? " (묵음)" : "")));
+      var on = c.turn === "current";
+      add(ul, add(el("li"), badge(on ? "good" : "idle", on ? "▶" : "·", on ? "지금 차례" : "", true), x,
+        el("span", "n", c.trust !== null && c.trust !== undefined ? "신뢰 " + c.trust : "")));
+    });
+    add(box, ul);
+    var tasks = (b.tasks || []).concat((b.done || []).slice(0, 3));
+    if (!tasks.length) { add(box, el("div", "hint", b.board_ok ? "열린 할 일 없음 — update_board {action:'add'} 로 올린다" : "할 일 저장소에 닿지 못했다")); return; }
+    var tl = el("ul", "list");
+    tasks.forEach(function (t) {
+      var k = T_STATE[t.state] || ["idle", "?", t.state];
+      add(tl, add(el("li"), el("span", "t", t.id),
+        add(el("span", "x"), badge(k[0], k[1], k[2], true),
+          el("span", "", " " + (t.kind === "ask" ? "질문: " : "") + t.title + (t.note ? " — " + t.note : ""))),
+        el("span", "n", k[2] + " · " + (AI_NAME[t.owner] || t.owner))));
+    });
+    add(box, tl);
+  }
+
   function renderInbox(d) {
     var box = document.getElementById("inbox");
     box.textContent = "";
@@ -1890,7 +1992,9 @@ footer a { color: var(--accent); text-decoration: none; }
   var timer = null;
   function load() {
     fetch("/4ai/dash.json", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (d) {
-      renderHero(d); renderRound(d); renderNodes(d); renderQuota(d); renderUsage(d); renderHeal(d); renderInbox(d);
+      renderHero(d);
+      try { renderBoard(d); } catch (e) { document.getElementById("board").textContent = "협업 판을 그리지 못했다"; }
+      renderRound(d); renderNodes(d); renderQuota(d); renderUsage(d); renderHeal(d); renderInbox(d);
       document.getElementById("updated").textContent = "갱신 " + kstFmt.format(new Date()) + " KST";
     }).catch(function (e) {
       var u = document.getElementById("updated");
@@ -1998,6 +2102,8 @@ export class BrowserRelay {
       if (url.pathname === "/job") return json(await this.job(body || {}));
       if (url.pathname === "/note") return json(await this.addNote(body || {}));
       if (url.pathname === "/notes") return json(await this.notes(body || {}));
+      if (url.pathname === "/board") return json(await this.board());
+      if (url.pathname === "/board/post") return json(await this.boardPost(body || {}));
       if (url.pathname === "/status") return json(await this.status());
     } catch (e) {
       return json({ ok: false, error: "relay_exception", detail: scrubText(String((e && e.message) || e)).slice(0, 160) }, 500);
@@ -2199,6 +2305,78 @@ export class BrowserRelay {
       if (n && !n.delivered) pend.push(n);
     }
     if (pend.length) { try { ws.send(JSON.stringify({ type: "memory", notes: pend.slice(-20) })); } catch (_) { /* 다음 hello 에 */ } }
+  }
+
+  // ── 협업 판: AI 가 스스로 알린 상태(bs) · 할 일(bt) · 다음 번호(bn). KV 가 아니라 DO 저장소 세 키 ──
+  async board() {
+    const status = (await this.state.storage.get("bs")) || {};
+    const tasks = (await this.state.storage.get("bt")) || [];
+    const idx = (await this.state.storage.get("nidx")) || [];
+    const notes = [];
+    for (const id of idx.slice(-BOARD_NOTES).reverse()) {
+      const n = await this.state.storage.get("n:" + id);
+      if (n) notes.push({ ts: n.ts, agent: n.agent, type: n.type, text: clip(n.text, 140) });
+    }
+    return { ok: true, status, tasks, notes };
+  }
+
+  // body.agent 는 Worker 가 토큰으로 정한 이름이다(여기서는 믿는다).
+  async boardPost(body) {
+    const agent = String(body.agent || "");
+    if (!BOARD_WRITERS.includes(agent)) return { ok: false, error: "bad_agent" };
+    const t = nowSec();
+    const action = String(body.action || "");
+    if (action === "status") {
+      const state = BOARD_SAYS.includes(body.state) ? body.state : "working";
+      const doing = boardText(body.doing, BOARD_DOING);
+      const all = (await this.state.storage.get("bs")) || {};
+      const cur = all[agent];
+      if (cur && cur.state === state && cur.doing === doing && t - cur.at < BOARD_SAYS_SAME_S) {
+        return { ok: true, agent, stored: false, status: cur };
+      }
+      all[agent] = { state, doing, at: t };
+      await this.state.storage.put("bs", all);
+      return { ok: true, agent, stored: true, status: all[agent] };
+    }
+    let tasks = (await this.state.storage.get("bt")) || [];
+    const owner = (v, dflt) => (v === "me" ? agent : BOARD_OWNERS.includes(v) ? v : dflt);
+    if (action === "add") {
+      const title = boardText(body.title, BOARD_TITLE);
+      if (title.length < 2) return { ok: false, error: "title_required" };
+      const kind = body.kind === "ask" ? "ask" : "task";
+      const same = tasks.find((x) => BOARD_OPEN.has(x.state) && x.title === title);
+      if (same) return { ok: true, id: same.id, duplicate: true, task: same };
+      if (tasks.filter((x) => BOARD_OPEN.has(x.state)).length >= BOARD_MAX_OPEN) {
+        return { ok: false, error: "board_full", max_open: BOARD_MAX_OPEN };
+      }
+      const n = ((await this.state.storage.get("bn")) || 0) + 1;
+      const state = ["todo", "doing", "blocked"].includes(body.state) ? body.state : "todo";
+      const task = { id: "T" + n, kind, title, detail: boardText(body.detail, BOARD_DETAIL) || null,
+        owner: owner(body.owner, kind === "ask" ? "4ai" : "any"), state, by: agent, at: t, up: t, note: null, log: [] };
+      tasks.push(task);
+      await this.state.storage.put("bn", n);
+      await this.state.storage.put("bt", boardPrune(tasks, t));
+      return { ok: true, id: task.id, task };
+    }
+    if (action === "update") {
+      const id = String(body.id || "").toUpperCase().slice(0, 12);
+      const task = tasks.find((x) => x.id === id);
+      if (!task) return { ok: false, error: "no_task", id };
+      const next = BOARD_STATES.includes(body.state) ? body.state : null;
+      const note = boardText(body.note, BOARD_NOTE);
+      const own = body.owner !== undefined ? owner(body.owner, null) : null;
+      if (!next && !note && !own) return { ok: false, error: "nothing_to_update" };
+      if (next) task.state = next;
+      if (note) task.note = note;
+      if (own) task.owner = own;
+      task.up = t;
+      task.log = [...(task.log || []), { at: t, by: agent, ...(next ? { state: next } : {}), ...(own ? { owner: own } : {}),
+        ...(note ? { note: clip(note, 80) } : {}) }].slice(-BOARD_LOG);
+      tasks = boardPrune(tasks, t);
+      await this.state.storage.put("bt", tasks);
+      return { ok: true, id, task };
+    }
+    return { ok: false, error: "bad_action" };
   }
 
   async status() {
@@ -2477,8 +2655,9 @@ function kst(ts) {
 }
 
 async function sharedMemory(env, query, maxChars) {
-  const [hot, warm, notes] = await Promise.all([
+  const [hot, warm, notes, board] = await Promise.all([
     rawMemory("HOT.md"), rawMemory("WARM.md"), env.RELAY ? relayCall(env, "/notes", { limit: NOTES_SHOW }) : null,
+    buildBoard(env).catch(() => null),
   ]);
   const entries = (warm || "").split("\n").filter((l) => /^W-\d+\|/.test(l));
   const q = String(query || "").trim().toLowerCase();
@@ -2497,8 +2676,10 @@ async function sharedMemory(env, query, maxChars) {
     "# 4-AI 공용 기억",
     "어느 AI · 앱이든 같은 기억이다. 대화 시작 때 한 번 읽고, 사용자의 새 지시 · 결정은 remember 로 남긴다.",
     "## 지금(HOT)", hot ? hot.trim() : "(HOT.md 를 못 읽었다)",
-    warmTitle, warmLines.join("\n") || "(없음)",
   ];
+  // 협업 판(서버 · AI 넷 · 열린 할 일) — MCP 가 없는 앱도 이 주소 하나로 지금 상태를 함께 본다
+  if (board) parts.push(boardMd(board, { compact: true }));
+  parts.push(warmTitle, warmLines.join("\n") || "(없음)");
   if (notes && notes.ok) {
     const nl = (notes.notes || []).map((n) => `- [${kst(n.ts)} ${n.agent}·${n.type}${n.delivered ? "" : " ·피클 대기"}] ${n.text}`);
     parts.push(`## 최근 메모(remember) ${nl.length}/${notes.total}`, nl.join("\n") || "(없음)");
@@ -2533,15 +2714,285 @@ async function toolKaggle(args, request, env) {
   return toolResult(res, !res.ok);
 }
 
+// ── 협업 판(get_board · update_board · /4ai/board) ─────────────────────────────────────────────
+// 2026-12-10 사용자: «서버 상태 · 모든 AI 상태 · 진행 상태를 모든 AI 가 공유하고 협업할 수 있게».
+// 한 번 읽으면 서버 · AI 넷(이번 차례 · 오늘 낸 것 · 한도 · 건강 · 스스로 알린 말) · 할 일 · 최근 메모가 다 보인다.
+// AI 상태는 허브가 이미 올리는 state 로 만든다(AI 토큰 0). AI 가 쓰는 것은 '지금 하는 일' 한 줄과 할 일뿐 —
+// DO 저장소 세 키(bs · bt · bn)라 KV 무료 쓰기(1,000/일)를 건드리지 않는다.
+// kind=ask 할 일은 허브가 다음 파이프라인 회차 질문으로 받아 4-AI 가 같이 풀고, 결과를 note 로 단다.
+// owner=user 는 사람이 할 일 — 피클이 brief.board.for_pickle 에서 보고 사용자에게 전한다.
+const BOARD_AGENTS = ["chatgpt", "claude", "gemini", "pickle"];
+const BOARD_WRITERS = [...BOARD_AGENTS, "oracle"];
+const BOARD_OWNERS = [...BOARD_WRITERS, "user", "4ai", "any"];
+const BOARD_STATES = ["todo", "doing", "blocked", "done", "dropped"];
+const BOARD_OPEN = new Set(["todo", "doing", "blocked"]);
+const BOARD_ORDER = { blocked: 0, doing: 1, todo: 2 };
+const BOARD_SAYS = ["working", "idle", "blocked", "away"];
+const BOARD_SAYS_SAME_S = 600;          // 같은 말을 10분 안에 또 알리면 다시 쓰지 않는다
+const BOARD_SAYS_STALE_S = 12 * 3600;   // 12시간 넘은 말은 '묵음'으로 보인다
+const BOARD_MAX_OPEN = 40;
+const BOARD_KEEP_CLOSED = 20;
+const BOARD_CLOSED_DAYS = 7;
+const BOARD_TITLE = 120;
+const BOARD_DETAIL = 400;
+const BOARD_NOTE = 400;
+const BOARD_DOING = 120;
+const BOARD_LOG = 5;
+const BOARD_NOTES = 3;
+const BOARD_DONE_SHOW_S = 24 * 3600;
+const BOARD_NAME = { chatgpt: "ChatGPT", claude: "Claude", gemini: "Gemini", pickle: "피클", oracle: "허브",
+  user: "사용자", "4ai": "4-AI", any: "누구나" };
+const BOARD_STATE_KO = { todo: "할 일", doing: "진행", blocked: "막힘", done: "끝", dropped: "취소" };
+const BOARD_SAYS_KO = { working: "작업 중", idle: "쉬는 중", blocked: "막힘", away: "자리 비움" };
+const TURN_KO = { waiting: "기다림", skipped: "건너뜀", done: "냄", handed_off: "냄", submitted: "냄", live: "냄", running: "진행" };
+const REASON_KO = { quota_paced: "몫 아낌", no_fire: "Fire 없음", backoff: "중계 쉬기", quota_exhausted: "한도 소진",
+  bridge_error: "중계 오류", daily_cap: "하루 상한", overdue: "시한 초과", test: "시험", done: "냄" };
+
+function boardText(v, n) { return scrubText(String(v ?? "")).replace(/\s+/g, " ").trim().slice(0, n); }
+
+// 열린 일은 모두 두고, 닫힌 일은 7일 · 20개까지만(새것부터).
+function boardPrune(tasks, t) {
+  const closed = tasks.filter((x) => !BOARD_OPEN.has(x.state) && t - (Number(x.up) || 0) < BOARD_CLOSED_DAYS * 86400)
+    .sort((a, b) => b.up - a.up).slice(0, BOARD_KEEP_CLOSED);
+  const keep = new Set(closed);
+  return tasks.filter((x) => BOARD_OPEN.has(x.state) || keep.has(x));
+}
+
+function reasonKey(r) { return String(r || "").split(";")[0].split(":")[0].split(">")[0]; }
+function agoKo(sec) {
+  if (sec === null || sec === undefined || !Number.isFinite(Number(sec))) return "?";
+  const s = Math.max(0, Number(sec));
+  if (s < 90) return `${Math.round(s)}초 전`;
+  if (s < 5400) return `${Math.round(s / 60)}분 전`;
+  if (s < 2 * 86400) return `${(s / 3600).toFixed(1)}시간 전`;
+  return `${Math.round(s / 86400)}일 전`;
+}
+
+async function readBoard(env) {
+  if (!env.RELAY) return null;
+  try {
+    const b = await relayCall(env, "/board");
+    return b && b.ok && Array.isArray(b.tasks) ? b : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function quotaStr(u) {
+  const n = u.source === "self" ? `${u.pct}%` : `${u.used}/${u.limit} ${u.pct}%`;
+  const r = typeof u.resets_at === "string" && u.resets_at.length >= 16 ? " ~" + u.resets_at.slice(11, 16) : "";
+  return `${u.id} ${n}${u.state && u.state !== "green" ? " " + u.state : ""}${r}`;
+}
+
+function boardAis(state, self, board, nowMs) {
+  const hub = state && state.hub && typeof state.hub === "object" ? state.hub : {};
+  const pl = state && state.pipeline && typeof state.pipeline === "object" ? state.pipeline : {};
+  const turns = Array.isArray(pl.turns) ? pl.turns : [];
+  const daily = hub.daily && typeof hub.daily === "object" ? hub.daily : {};
+  const dturns = daily.turns && typeof daily.turns === "object" ? daily.turns : {};
+  const usage = state && state.usage && Array.isArray(state.usage.ai) ? state.usage.ai : [];
+  const rel = state && state.agent_reliability && typeof state.agent_reliability === "object" ? state.agent_reliability : {};
+  const tasks = board ? board.tasks : [];
+  const says = board && board.status && typeof board.status === "object" ? board.status : {};
+  const t = Math.floor(nowMs / 1000);
+  const out = {};
+  for (const a of BOARD_AGENTS) {
+    const turn = turns.find((x) => x && x.agent === a);
+    let turnS = null;
+    if (pl.current === a && pl.status === "running") turnS = "current";
+    else if (turn && turn.status) turnS = turn.status + (turn.skip_reason ? ":" + reasonKey(turn.skip_reason) : "");
+    const items = usage.filter((u) => u && u.who === a && u.tracked && Number.isFinite(Number(u.pct)));
+    const app = appItem(a, self && self[a], nowMs);
+    if (app.tracked) items.push(app);
+    items.sort((x, y) => Number(y.pct) - Number(x.pct));
+    let health = null;
+    if (a === "gemini" && hub.gemini_worker && hub.gemini_worker.state) health = `워커 ${hub.gemini_worker.state}`;
+    if (a === "claude" && daily.fire && typeof daily.fire === "object") {
+      health = `예약 Fire ${Number(daily.fire.fired) || 0}${daily.fire.blocked ? ` · 막힘 ${daily.fire.blocked}` : ""}`;
+    }
+    if (a === "pickle" && hub.pickle_inbox && typeof hub.pickle_inbox === "object") {
+      health = `인수인계 대기 ${Number(hub.pickle_inbox.pending) || 0}`;
+    }
+    const s = says[a];
+    const today = dturns[a] && typeof dturns[a] === "object" ? dturns[a] : null;
+    out[a] = {
+      turn: turnS,
+      today,
+      quota: items.slice(0, 2).map(quotaStr),
+      health,
+      trust: Number.isFinite(Number(rel[a])) ? Math.round(Number(rel[a]) * 100) / 100 : null,
+      open_tasks: tasks.filter((x) => BOARD_OPEN.has(x.state) && x.owner === a).length,
+      says: s && typeof s === "object" ? { state: s.state, doing: s.doing || "", ago_s: t - (Number(s.at) || 0),
+        stale: t - (Number(s.at) || 0) > BOARD_SAYS_STALE_S } : null,
+    };
+  }
+  return out;
+}
+
+function slimTask(x, t) {
+  return { id: x.id, kind: x.kind || "task", title: x.title, owner: x.owner, state: x.state, by: x.by,
+    ago_s: t - (Number(x.up) || 0), ...(x.detail ? { detail: x.detail } : {}), ...(x.note ? { note: x.note } : {}) };
+}
+
+function boardOpen(tasks) {
+  return tasks.filter((x) => BOARD_OPEN.has(x.state))
+    .sort((a, b) => (BOARD_ORDER[a.state] - BOARD_ORDER[b.state]) || (b.up - a.up));
+}
+
+// brief 에 싣는 짧은 요약 — 피클은 10분마다 brief 하나만 읽으므로 피클 · 사용자 몫을 따로 뽑는다.
+function boardBrief(board) {
+  if (!board) return null;
+  const open = boardOpen(board.tasks);
+  const line = (x) => `${x.id} ${BOARD_STATE_KO[x.state] || x.state}·${BOARD_NAME[x.owner] || x.owner} ${clip(x.title, 50)}`;
+  const mine = open.filter((x) => x.owner === "pickle" || x.owner === "user");
+  return {
+    open: open.length, blocked: open.filter((x) => x.state === "blocked").length,
+    for_pickle: mine.slice(0, 3).map(line),
+    top: open.filter((x) => !mine.includes(x)).slice(0, 3).map(line),
+  };
+}
+
+async function buildBoard(env, opts = {}) {
+  const [state, st, board, self] = await Promise.all([
+    opts.state !== undefined ? opts.state : readState(env),
+    opts.status || buildStatus(env),
+    opts.board !== undefined ? opts.board : readBoard(env),
+    readSelfUsage(env),
+  ]);
+  const brief = opts.brief || await buildBrief(env, false, state, st, board);
+  const nowMs = Date.now();
+  const t = Math.floor(nowMs / 1000);
+  const pl = state && state.pipeline && typeof state.pipeline === "object" ? state.pipeline : {};
+  const servers = {};
+  for (const [id, n] of Object.entries(st.nodes)) {
+    const mem = Number(n.mem_total_mb) > 0 ? Math.round((1000 * Number(n.mem_used_mb)) / Number(n.mem_total_mb)) / 10 : null;
+    servers[id] = { ...brief.nodes[id], mem_pct: Number.isFinite(mem) ? mem : null };
+  }
+  const tasks = board ? board.tasks : [];
+  const next = state && Array.isArray(state.next_actions) ? state.next_actions.slice(0, 3)
+    .map((x) => clip(typeof x === "string" ? x : (x && (x.text || x.action)) || JSON.stringify(x), 100)) : [];
+  return {
+    ok: true, at: new Date(nowMs).toISOString(), level: brief.level, why: brief.why,
+    doctor: brief.doctor, servers, relay: brief.relay, hub: brief.hub, render_age_s: brief.render_age_s,
+    pipeline: { ...brief.pipeline, question: pl.question ? clip(pl.question, 120) : null, next },
+    ais: boardAis(state, self, board, nowMs),
+    tasks: boardOpen(tasks).map((x) => slimTask(x, t)),
+    done: tasks.filter((x) => !BOARD_OPEN.has(x.state) && t - (Number(x.up) || 0) < BOARD_DONE_SHOW_S)
+      .sort((a, b) => b.up - a.up).slice(0, 5).map((x) => slimTask(x, t)),
+    notes: board && Array.isArray(board.notes) ? board.notes : [],
+    board_ok: !!board,
+    write: "update_board {action: status|add|update} · POST /4ai/board — 슬롯 토큰",
+  };
+}
+
+function turnKo(s) {
+  if (!s) return null;
+  if (s === "current") return "지금 차례";
+  const [st, why] = s.split(":");
+  return `이번 회차 ${TURN_KO[st] || st}${why ? `(${REASON_KO[why] || why})` : ""}`;
+}
+
+function todayKo(o) {
+  return Object.entries(o).filter(([, v]) => Number(v) > 0).sort((a, b) => b[1] - a[1]).slice(0, 4)
+    .map(([k, v]) => `${REASON_KO[k] || k} ${v}`).join(" · ");
+}
+
+// 마크다운 한 장 — get_board 기본 · /4ai/board?format=md · /memory(compact). JSON 보다 토큰이 덜 든다.
+function boardMd(b, opts = {}) {
+  const h = opts.compact ? "##" : "#";
+  const L = [];
+  const lv = { ok: "정상", warn: "주의", critical: "위급" }[b.level] || b.level;
+  const when = kstMinute(Date.parse(b.at)).slice(5, 16).replace("T", " ");
+  L.push(`${h} 협업 판 · ${when} KST · ${lv}${b.why && b.why.length ? ` (${b.why.slice(0, 4).join(", ")})` : ""}`);
+  const sv = Object.entries(b.servers).map(([id, n]) => `${id} ${n.ok ? "✓" : "✕"} ${agoKo(n.age_s)} CPU ${n.cpu_pct ?? "?"}%` +
+    ` 메모리 ${n.mem_pct ?? "?"}% 디스크 ${n.disk_pct ?? "?"}% 시험 ${n.tests_ok === true ? "✓" : n.tests_ok === false ? "✕" : "?"}`);
+  if (b.relay) {
+    sv.push(`중계 ${b.relay.connected ? "✓" : "✕"} 브라우저 ${b.relay.browser || "?"}${b.relay.lightpanda ? ` · Lightpanda ${b.relay.lightpanda}` : ""}`);
+  }
+  if (b.hub && b.hub.build) sv.push(`허브 ${String(b.hub.build).slice(0, 7)} ${b.hub.in_sync === false ? "설치 대기" : "최신"}`);
+  L.push(`서버: ${sv.join(" | ") || "(보고 없음)"}`);
+  const codes = b.doctor && Array.isArray(b.doctor.codes) ? b.doctor.codes.filter((c) => !String(c).startsWith("info:")) : [];
+  if (codes.length) L.push(`허브 의사: ${codes.slice(0, 4).join(", ")}`);
+  const p = b.pipeline || {};
+  if (p.round_id) {
+    L.push(`라운드 ${p.progress || "?"} · 지금 ${BOARD_NAME[p.current] || p.current || "-"}${p.question ? ` · 질문: ${p.question}` : ""}`);
+  }
+  if (!opts.compact && p.next && p.next.length) L.push(`지난 회차 다음 할 일: ${p.next.join(" / ")}`);
+  L.push("", `${h}# AI 상태`);
+  for (const a of BOARD_AGENTS) {
+    const c = b.ais[a];
+    if (!c) continue;
+    const bits = [turnKo(c.turn)];
+    if (c.today) bits.push(`오늘 ${todayKo(c.today)}`);
+    if (c.quota.length) bits.push(`한도 ${c.quota.join(", ")}`);
+    bits.push(c.health);
+    if (c.trust !== null) bits.push(`신뢰 ${c.trust}`);
+    if (c.open_tasks) bits.push(`맡은 일 ${c.open_tasks}`);
+    if (c.says) {
+      bits.push(`말: ${BOARD_SAYS_KO[c.says.state] || c.says.state}${c.says.doing ? ` — ${c.says.doing}` : ""}` +
+        ` (${agoKo(c.says.ago_s)}${c.says.stale ? ", 묵음" : ""})`);
+    }
+    L.push(`- ${BOARD_NAME[a]}: ${bits.filter(Boolean).join(" · ") || "(정보 없음)"}`);
+  }
+  const open = opts.compact ? b.tasks.slice(0, 8) : b.tasks;
+  L.push("", `${h}# 할 일 · 열림 ${b.tasks.length}`);
+  for (const x of open) {
+    L.push(`- ${x.id} [${BOARD_STATE_KO[x.state] || x.state}·${BOARD_NAME[x.owner] || x.owner}]${x.kind === "ask" ? " 질문:" : ""} ${x.title}` +
+      `${x.note ? ` — ${x.note}` : ""} (${agoKo(x.ago_s)}, ${BOARD_NAME[x.by] || x.by})`);
+  }
+  if (!b.tasks.length) L.push(b.board_ok ? "(없음)" : "(할 일 저장소에 닿지 못했다 — 서버 · AI 상태만)");
+  if (!opts.compact && b.done.length) {
+    L.push("", `${h}# 최근 끝남(24시간)`);
+    for (const x of b.done) L.push(`- ${x.id} [${BOARD_STATE_KO[x.state] || x.state}·${BOARD_NAME[x.owner] || x.owner}] ${x.title}${x.note ? ` — ${x.note}` : ""}`);
+  }
+  if (!opts.compact && b.notes.length) {
+    L.push("", `${h}# 최근 메모(remember)`);
+    for (const n of b.notes) L.push(`- ${kst(n.ts)} ${n.agent}·${n.type}: ${n.text}`);
+  }
+  L.push("", "쓰기 update_board: status(내가 하는 일) · add(할 일 — kind:ask 면 4-AI 가 다음 회차에 같이 푼다, owner:user 는 피클이 사용자에게) · update(id · state · note)");
+  return L.join("\n");
+}
+
+async function boardWrite(request, env, args) {
+  const who = relayAgent(request, env, args);
+  if (!who) return { status: 401, body: { ok: false, error: "unauthorized", hint: BROWSE_HINTS.unauthorized } };
+  let agent = who;
+  if (who === "shared" || who === "oracle") {
+    if (BOARD_AGENTS.includes(args.as)) agent = args.as;
+    else if (who === "oracle") agent = "oracle";
+    else return { status: 400, body: { ok: false, error: "as_required", hint: "공유 토큰은 as(chatgpt·claude·gemini·pickle)를 함께 보낸다" } };
+  }
+  if (!env.RELAY) return { status: 503, body: { ok: false, error: "relay_not_deployed" } };
+  const body = { agent };
+  for (const k of ["action", "state", "doing", "title", "detail", "owner", "kind", "id", "note"]) {
+    if (args[k] !== undefined && args[k] !== null) body[k] = typeof args[k] === "string" ? args[k].slice(0, 2000) : args[k];
+  }
+  const res = await relayCall(env, "/board/post", body);
+  return { status: res.ok ? 200 : 400, body: res };
+}
+
+async function toolGetBoard(args, env) {
+  const b = await buildBoard(env);
+  if (args.format === "json") return toolResult({ hub: HUB_URL, ...b });
+  return { content: [{ type: "text", text: boardMd(b) }] };
+}
+
+async function toolUpdateBoard(args, request, env) {
+  const out = await boardWrite(request, env, args);
+  return toolResult(out.body, out.status !== 200);
+}
+
 const MEMORY_SETUP = `# 4-AI 공용 기억 — 앱 연결
 
-읽기(인증 없음): ${HUB_URL}/memory  (?q=검색어)
-MCP: ${HUB_URL}/mcp  — get_shared_memory · remember · browse · kaggle · get_usage
+읽기(인증 없음): ${HUB_URL}/memory  (?q=검색어) — 공용 기억 + 협업 판 요약
+협업 판(인증 없음): ${HUB_URL}/4ai/board?format=md  — 서버 · 모든 AI 상태 · 할 일
+MCP: ${HUB_URL}/mcp  — get_shared_memory · remember · get_board · update_board · browse · kaggle · get_usage
 사용량(인증 없음): ${HUB_URL}/usage  — 모든 AI 무료 한도 · 서버
 
 ## 앱별 지침에 넣을 문장(ChatGPT 맞춤 지침 · Gemini Gem · Claude 프로젝트 지침)
 대화를 시작하면 ${HUB_URL}/memory 를 먼저 읽고 그 기억대로 답한다.
 사용자가 새 지시 · 결정을 말하면 MCP remember 로 남긴다(MCP 가 없는 앱은 다음 대화에서 피클에게 전한다).
+일을 맡거나 끝내면 MCP update_board 로 협업 판에 적는다(지금 하는 일 · 할 일 올리기 · 닫기).
 웹 확인은 MCP browse 를 쓰고 find 로 필요한 줄만 받는다.
 개인정보(전화 · 주민번호 · 카드 · 이메일 · 주소)는 기억에 쓰지 않는다.
 `;
@@ -2554,6 +3005,22 @@ async function route(request, env) {
     if (path === "/health") return json({ ok: true, ts: nowSec(), kv_last_error: lastKvError });
     if (path === "/status") return json(await buildStatus(env));
     if (path === "/4ai/brief") return json(await buildBrief(env, url.searchParams.get("daily") !== "0"));
+    if (path === "/4ai/board" || path === "/board") {
+      if (request.method === "POST") {
+        const raw = await request.text();
+        if (raw.length > 4096) return json({ ok: false, error: "too_large" }, 413);
+        let body = {};
+        try { body = JSON.parse(raw) || {}; } catch (_) { return json({ ok: false, error: "bad_json" }, 400); }
+        const out = await boardWrite(request, env, typeof body === "object" ? body : {});
+        return json(out.body, out.status);
+      }
+      const b = await buildBoard(env);
+      if (url.searchParams.get("format") === "md") {
+        return new Response(boardMd(b), { headers: { "content-type": "text/markdown; charset=utf-8", "cache-control": "no-store",
+          "access-control-allow-origin": "*" } });
+      }
+      return json(b);
+    }
     if (path === "/usage/report" || path === "/4ai/usage/report") {
       if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
       return handleUsageReport(request, env);

@@ -225,8 +225,8 @@ check("mcp OPTIONS 204 + CORS", r.status === 204 && r.headers.get("access-contro
 
 r = await worker.fetch(new Request(base + "/mcp"), fenv);
 j = await r.json();
-check("mcp GET 안내(200, 405 아님)", r.status === 200 && String(j.transport).includes("streamable") && j.tools.length === 12, JSON.stringify(j).slice(0, 300));
-check("mcp GET 12도구 이름", j.tools.map((t) => t.name).join(",") === "get_4ai_state,get_4ai_guide,get_fleet_status,submit_4ai_turn,get_4ai_brief,get_usage,report_usage,ack_pickle_inbox,browse,get_shared_memory,remember,kaggle");
+check("mcp GET 안내(200, 405 아님)", r.status === 200 && String(j.transport).includes("streamable") && j.tools.length === 14, JSON.stringify(j).slice(0, 300));
+check("mcp GET 14도구 이름", j.tools.map((t) => t.name).join(",") === "get_4ai_state,get_4ai_guide,get_fleet_status,submit_4ai_turn,get_4ai_brief,get_usage,report_usage,ack_pickle_inbox,browse,get_shared_memory,remember,kaggle,get_board,update_board");
 
 r = await mcpPost(rpc(1, "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "0" } }));
 j = await r.json();
@@ -248,7 +248,7 @@ check("mcp notifications/initialized 202 본문없음", r.status === 202 && (awa
 
 r = await mcpPost(rpc(4, "tools/list"));
 j = await r.json();
-check("mcp tools/list 12개", j.result.tools.length === 12);
+check("mcp tools/list 14개", j.result.tools.length === 14);
 check("mcp tools/list 스키마", j.result.tools.every((t) => t.name && t.description && t.inputSchema && t.inputSchema.type === "object"));
 check("mcp submit 도구는 token 인자", JSON.stringify(j.result.tools.find((t) => t.name === "submit_4ai_turn").inputSchema).includes("token"));
 
@@ -612,7 +612,7 @@ j = await r.json();
 check("mcp 잘못된 JSON -32700", j.error && j.error.code === -32700);
 r = await mcpPost([rpc(16, "ping"), rpc(17, "tools/list")]);
 j = await r.json();
-check("mcp 배치 2건", Array.isArray(j) && j.length === 2 && j[0].result && j[1].result.tools.length === 12);
+check("mcp 배치 2건", Array.isArray(j) && j.length === 2 && j[0].result && j[1].result.tools.length === 14);
 r = await worker.fetch(new Request(base + "/mcp/", { method: "POST", headers: MCPH, body: JSON.stringify(rpc(18, "ping")) }), fenv);
 check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result !== undefined);
 
@@ -1111,6 +1111,123 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     check("10분 안 된 실행은 아직 안 봄", kj.kaggle_gpu.open === 1 && relay.lastCheck === null);
     await st.storage.delete("kg:pickle-run-20270115-100000");
 
+    // 협업 판 — 서버 · AI 넷 · 할 일을 한 장으로(DO 저장소, KV 안 씀)
+    const nowIso = new Date().toISOString();
+    r = await worker.fetch(new Request(base + "/4ai/state", { method: "POST", headers: { authorization: "Bearer oracle-token-456" },
+      body: JSON.stringify({ state: {
+        round_id: "r4-board", at: nowIso, pipeline_at: nowIso, agent_reliability: { claude: 0.7693, pickle: 0.4231 },
+        next_actions: ["메모리 승격 후보 확인", { text: "h2 시험 다시" }],
+        pipeline: { status: "running", current: "gemini", progress: "2/4", question: "장기 기억으로 승격할 만한 사실은 무엇인가",
+          turns: [{ agent: "chatgpt", status: "skipped", skip_reason: "quota_paced;skip_now" }, { agent: "claude", status: "done" },
+            { agent: "gemini", status: "waiting" }, { agent: "pickle", status: "waiting" }] },
+        hub: { build: "4ececf338195", in_sync: true, gemini_worker: { state: "ok" },
+          daily: { turns: { chatgpt: { done: 28, quota_paced: 89, daily_cap: 0 }, claude: { done: 10, no_fire: 3 } }, fire: { fired: 24, blocked: 10 } },
+          pickle_inbox: { node: "h1", pending: 27, ack_upto: 12, acked: 6, items: [] },
+          relay: { node: "h1", connected: true, browser: "ready", lightpanda: "ready" } },
+        usage: { ai: [{ id: "workers_ai_gpt_oss", who: "chatgpt", tracked: true, limit: 30, used: 26, pct: 87, state: "yellow",
+          resets_at: "2026-12-10T09:00+09:00" }, { id: "gemini_flash", who: "gemini", tracked: true, limit: 18, used: 16, pct: 89, state: "resting" }] },
+      } }) }), renv);
+    check("협업 판 시험용 state 게시", r.status === 200);
+    out = await call("update_board", { action: "status", doing: "04:00 시트 처리" });
+    check("update_board 토큰 없으면 거절", out.isError && out.structuredContent.error === "unauthorized");
+    out = await call("update_board", { action: "status", doing: "04:00 시트 처리", token: tok });
+    check("status 알림 저장(피클)", !out.isError && out.structuredContent.stored === true && out.structuredContent.agent === "pickle", JSON.stringify(out.structuredContent));
+    out = await call("update_board", { action: "status", doing: "04:00 시트 처리", token: tok });
+    check("같은 말 10분 안에는 다시 안 씀", out.structuredContent.stored === false);
+    out = await call("update_board", { action: "add", title: "Lightpanda 메모리 다시 재기", owner: "me", token: "agent-claude-1" });
+    check("add → T1 · me 는 나", !out.isError && out.structuredContent.id === "T1" && out.structuredContent.task.owner === "claude" &&
+      out.structuredContent.task.state === "todo", JSON.stringify(out.structuredContent));
+    out = await call("update_board", { action: "add", title: "Lightpanda  메모리 다시 재기", token: tok });
+    check("열린 같은 제목은 한 번(공백 정리)", out.structuredContent.duplicate === true && out.structuredContent.id === "T1");
+    out = await call("update_board", { action: "add", title: "Copilot 켤지 결정 — 연락 010-1234-5678", owner: "user", token: tok });
+    check("사람 몫 · 개인정보 치환", out.structuredContent.id === "T2" && out.structuredContent.task.title.includes("[PII:phone]") &&
+      !out.structuredContent.task.title.includes("1234-5678"), JSON.stringify(out.structuredContent));
+    out = await call("update_board", { action: "add", kind: "ask", title: "gpt-oss 하루 30회를 어디에 먼저 쓸까", token: "agent-gemini-1" });
+    check("질문(ask)은 4-AI 몫", out.structuredContent.id === "T3" && out.structuredContent.task.owner === "4ai" && out.structuredContent.task.kind === "ask");
+    out = await call("update_board", { action: "add", title: "x", token: tok });
+    check("제목 너무 짧으면 거절", out.isError && out.structuredContent.error === "title_required");
+    out = await call("update_board", { action: "update", id: "t1", state: "doing", note: "h1 에서 재는 중", token: "agent-claude-1" });
+    check("update: 소문자 id · 상태 · 메모 · 기록", !out.isError && out.structuredContent.task.state === "doing" &&
+      out.structuredContent.task.log.length === 1 && out.structuredContent.task.log[0].by === "claude", JSON.stringify(out.structuredContent));
+    out = await call("update_board", { action: "update", id: "T9", state: "done", token: tok });
+    check("없는 할 일", out.isError && out.structuredContent.error === "no_task");
+    out = await call("update_board", { action: "update", id: "T1", token: tok });
+    check("바꿀 것 없으면 거절", out.isError && out.structuredContent.error === "nothing_to_update");
+    out = await call("update_board", { action: "delete", id: "T1", token: tok });
+    check("모르는 action 거절", out.isError && out.structuredContent.error === "bad_action");
+    r = await worker.fetch(new Request(base + "/4ai/board", { method: "POST", headers: { authorization: "Bearer oracle-token-456" },
+      body: JSON.stringify({ action: "update", id: "T3", state: "doing", note: "r4-board 회차 질문으로 받음" }) }), renv);
+    j = await r.json();
+    check("POST /4ai/board 허브(oracle) 토큰 → by oracle", r.status === 200 && j.task.log.slice(-1)[0].by === "oracle", JSON.stringify(j));
+    r = await worker.fetch(new Request(base + "/4ai/board", { method: "POST", headers: { authorization: "Bearer oracle-token-456" },
+      body: JSON.stringify({ action: "status", as: "gemini", doing: "T3 질문 차례 기다림", state: "idle" }) }), renv);
+    j = await r.json();
+    check("허브는 as 로 그 AI 대신 알림", r.status === 200 && j.agent === "gemini", JSON.stringify(j));
+    r = await worker.fetch(new Request(base + "/4ai/board", { method: "POST", body: "{}" }), renv);
+    check("POST /4ai/board 토큰 없으면 401", r.status === 401);
+
+    out = await call("get_board", {});
+    t = out.content[0].text;
+    check("get_board 마크다운: 서버 · AI 넷 · 할 일 · 메모", !out.isError && out.structuredContent === undefined && t.startsWith("# 협업 판") &&
+      t.includes("h1 ✓") && t.includes("Lightpanda ready") && t.includes("라운드 2/4 · 지금 Gemini") &&
+      t.includes("- ChatGPT: 이번 회차 건너뜀(몫 아낌) · 오늘 몫 아낌 89 · 냄 28") && t.includes("workers_ai_gpt_oss 26/30 87% yellow ~09:00") &&
+      t.includes("- Gemini: 지금 차례") && t.includes("워커 ok") && t.includes("말: 쉬는 중 — T3 질문 차례 기다림") &&
+      t.includes("- 피클:") && t.includes("인수인계 대기 27") && t.includes("말: 작업 중 — 04:00 시트 처리") &&
+      t.includes("Claude: 이번 회차 냄") && t.includes("예약 Fire 24 · 막힘 10") && t.includes("맡은 일 1") &&
+      t.includes("T1 [진행·Claude] Lightpanda 메모리 다시 재기 — h1 에서 재는 중") && t.includes("T2 [할 일·사용자]") &&
+      t.includes("T3 [진행·4-AI] 질문:") && t.includes("지난 회차 다음 할 일: 메모리 승격 후보 확인 / h2 시험 다시") &&
+      t.includes("최근 메모") && !t.includes("1234-5678") && t.length < 3000, t);
+    check("열린 일 순서: 진행 먼저", t.indexOf("T3 [진행") < t.indexOf("T2 [할 일") && t.indexOf("T1 [진행") < t.indexOf("T2 [할 일"));
+    out = await call("get_board", { format: "json" });
+    const bj = out.structuredContent;
+    check("get_board json: AI 카드", bj.ais.chatgpt.turn === "skipped:quota_paced" && bj.ais.gemini.turn === "current" &&
+      bj.ais.claude.trust === 0.77 && bj.ais.pickle.says.doing === "04:00 시트 처리" && bj.ais.claude.open_tasks === 1 &&
+      bj.ais.gemini.quota[0].startsWith("gemini_flash 16/18") && bj.tasks.length === 3 && bj.board_ok === true &&
+      bj.servers.h1 && bj.notes.length >= 1, JSON.stringify(bj.ais));
+    r = await worker.fetch(new Request(base + "/4ai/brief"), renv);
+    j = await r.json();
+    check("brief.board: 열린 수 · 피클 · 사용자 몫 따로", j.board && j.board.open === 3 && j.board.for_pickle.length === 1 &&
+      j.board.for_pickle[0].startsWith("T2 할 일·사용자") && j.board.top.length === 2 && j.relay.lightpanda === "ready", JSON.stringify(j.board));
+    r = await worker.fetch(new Request(base + "/4ai/board?format=md"), renv);
+    t = await r.text();
+    check("GET /4ai/board?format=md", r.status === 200 && r.headers.get("content-type").includes("markdown") && t.includes("T2"));
+    r = await worker.fetch(new Request(base + "/4ai/board"), renv);
+    j = await r.json();
+    check("GET /4ai/board json", j.ok && j.tasks.length === 3 && j.write.includes("update_board"));
+    r = await worker.fetch(new Request(base + "/memory"), renv);
+    t = await r.text();
+    check("/memory 에 협업 판 요약(짧게, 메모는 한 번만)", t.includes("## 협업 판") && t.includes("### AI 상태") && t.includes("T2") &&
+      t.split("최근 메모(remember)").length === 2 && !t.includes("최근 끝남") && t.indexOf("## 협업 판") < t.indexOf("## 색인(WARM)"), t.slice(0, 600));
+    r = await worker.fetch(new Request(base + "/4ai/dash.json"), renv);
+    j = await r.json();
+    check("dash.json 에 board", j.board && j.board.ais && j.board.tasks.length === 3);
+    r = await worker.fetch(new Request(base + "/4ai/dash"), renv);
+    check("대시보드에 협업 판 카드", (await r.text()).includes('id="board"'));
+
+    out = await call("update_board", { action: "update", id: "T1", state: "done", note: "Lightpanda 27MB", token: "agent-claude-1" });
+    t = (await call("get_board", {})).content[0].text;
+    check("닫으면 최근 끝남으로", out.structuredContent.task.state === "done" && t.includes("최근 끝남") && t.includes("T1 [끝·Claude]") && t.includes("열림 2"), t);
+    // 닫힌 지 7일 넘은 일은 다음 쓰기 때 지운다
+    const bt = st._m.get("bt");
+    bt.push({ id: "T0", kind: "task", title: "오래된 일", owner: "any", state: "done", by: "pickle", at: 1, up: 1, note: null, log: [] });
+    st._m.set("bt", bt);
+    await call("update_board", { action: "update", id: "T2", note: "피클이 사용자에게 물음", token: tok });
+    check("7일 넘은 닫힌 일 정리", !st._m.get("bt").some((x) => x.id === "T0") && st._m.get("bt").length === 3);
+    // 열린 일 40개 상한
+    const full = st._m.get("bt");
+    for (let i = 0; i < 38; i++) full.push({ id: "X" + i, kind: "task", title: "채움 " + i, owner: "any", state: "todo", by: "pickle", at: 1, up: 1, log: [] });
+    st._m.set("bt", full);
+    out = await call("update_board", { action: "add", title: "하나 더", token: tok });
+    check("열린 일 40개 넘으면 board_full", out.isError && out.structuredContent.error === "board_full");
+    st._m.set("bt", full.filter((x) => !x.id.startsWith("X")));
+    // 중계(DO)가 없는 Worker 도 판은 열린다(서버 · AI 만)
+    r = await worker.fetch(new Request(base + "/4ai/board?format=md"), fenv);
+    t = await r.text();
+    check("RELAY 없음: 서버 · AI 상태만 · 쓰기는 503", r.status === 200 && t.includes("할 일 저장소에 닿지 못했다") && t.includes("ChatGPT"));
+    r = await worker.fetch(new Request(base + "/4ai/board", { method: "POST", headers: { authorization: "Bearer agent-pickle-1" },
+      body: JSON.stringify({ action: "status", doing: "x" }) }), fenv);
+    check("RELAY 없음: 쓰기 503", r.status === 503);
+
     // 오라클 연결 끝점
     r = await worker.fetch(new Request(base + "/relay/connect?node=h1", { headers: { upgrade: "websocket" } }), renv);
     check("/relay/connect 토큰 없으면 401", r.status === 401);
@@ -1123,7 +1240,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     r = await worker.fetch(new Request(base + "/relay/status"), renv);
     j = await r.json();
     check("/relay/status 공개", j.ok && j.nodes.length === 1 && j.nodes[0].caps.includes("kaggle"), JSON.stringify(j));
-    check("중계는 KV 에 쓰지 않는다", ![...fenv.FLEET_KV._m.keys()].some((k) => k.startsWith("relay") || k.startsWith("n:") || k.startsWith("c:")));
+    check("중계는 KV 에 쓰지 않는다", ![...fenv.FLEET_KV._m.keys()].some((k) => k.startsWith("relay") || k.startsWith("n:") || k.startsWith("c:") || ["bs", "bt", "bn"].includes(k)));
   } finally {
     globalThis.fetch = realFetch;
   }
