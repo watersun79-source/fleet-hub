@@ -47,8 +47,8 @@ JSON-RPC 2.0 Streamable HTTP(세션·SSE 없는 stateless).
 ```
 MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
 도구     get_4ai_state · get_4ai_guide · get_fleet_status · submit_4ai_turn · get_4ai_brief · get_usage
-         · ack_pickle_inbox · browse · get_shared_memory · remember · kaggle
-인증     읽기(get_* 6종) 없음 / submit · browse · remember · kaggle 은 슬롯 토큰(Bearer 헤더 또는 arguments.token)
+         · report_usage · ack_pickle_inbox · browse · get_shared_memory · remember · kaggle
+인증     읽기(get_* 6종) 없음 / submit · report_usage · browse · remember · kaggle 은 슬롯 토큰(Bearer 헤더 또는 arguments.token)
          / ack_pickle_inbox 는 피클 슬롯 토큰
 감시     get_4ai_brief(= GET /4ai/brief): level(ok·warn·critical)+이유, 호기 생존·시험, 배포, 허브 의사 코드,
          파이프라인, 무료 한도, 어제 하루 요약(hub.daily), 자가 치유 auto_healed(hub.heal), 피클 인수인계
@@ -59,7 +59,11 @@ MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
 사용량   get_usage(= GET /usage, ?who=chatgpt·gemini·claude·pickle·cloudflare·github·neon·kaggle): 모든 AI 무료 한도
          (쓴 양 / 한도 / % / 초기화 KST, 세지 않는 것은 tracked:false — 0 아님), 허브 호기 서버(메모리 · 스왑 · 디스크
          · steal · 프로세스 MB), 1·2호기 /push 기록, Worker gpt-oss 카운터, Cloudflare 분석(토큰 있을 때).
-         피클 앱은 앱 밖에서 셀 수 없어 초기화 시각(매일 04:00 KST)만 싣는다(pickle_app).
+         피클 앱은 앱 밖에서 셀 수 없어 초기화 시각(매일 04:00 KST)을 싣고(pickle_app), 피클이 report_usage 로
+         알린 % 가 있으면 그것도(source:self — 04:00 초기화 뒤 알린 것만).
+알리기   report_usage {pct 0~100, note?}: 밖에서 셀 수 없는 내 앱 사용량을 그 AI 가 직접 알린다(슬롯 토큰으로 누구인지 정함).
+         지난 알림보다 5%p 넘게 바뀌었거나 100% 가 됐을 때만 KV 에 쓴다(usage:self 한 키). 피클은 10분 확인 때
+         % 가 10 이상 올랐을 때 한 번 — 다 쓰기 전에 다른 AI 가 일을 넘겨받게 한다.
          hot = 70% 넘은 것(brief 의 usage_hot 도 같다). 허브가 상태와 함께 올린 usage 를 읽기만 — KV 쓰기 0,
          usage 만 바뀐 상태 게시는 KV 에 다시 쓰지 않는다(30분 심장박동 때 새로).
 관제     GET /4ai/dash — 사람용 모바일 카드 화면(같은 숫자 + 사용량 카드, 60초 갱신).
