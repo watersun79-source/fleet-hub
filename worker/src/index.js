@@ -514,6 +514,27 @@ const MCP_TOOLS = [
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   },
   {
+    name: "report_usage",
+    title: "내 앱 사용량 알리기",
+    description:
+      "밖에서 셀 수 없는 앱 사용량(피클 앱 하루 몫 등)을 그 AI 가 직접 알린다 — get_usage · /usage · /4ai/dash · " +
+      "brief usage_hot 에 바로 보여 다른 AI 가 많이 쓴 쪽에 일을 덜 준다. pct = 앱이 보여 주는 오늘 사용량 %(0~100). " +
+      "지난 알림보다 5%p 넘게 바뀌었을 때만 저장한다(KV 쓰기 아낌) — 10분 확인 때 % 가 10 이상 올랐을 때 한 번이면 충분하다. " +
+      "피클 값은 04:00 KST 초기화 뒤에 알린 것만 보인다. 인증: 그 AI 의 슬롯 토큰.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pct: { type: "number", minimum: 0, maximum: 100, description: "오늘 사용량 %" },
+        note: { type: "string", maxLength: 80, description: "짧은 메모(예: '02:00 전수 점검 뒤')" },
+        agent: { type: "string", enum: ["pickle", "chatgpt", "claude", "gemini"], description: "공유 토큰을 쓸 때만" },
+        token: { type: "string", description: "슬롯 토큰(헤더를 못 쓸 때만)" },
+      },
+      required: ["pct"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
     name: "ack_pickle_inbox",
     title: "피클 인수인계 받기",
     description:
@@ -742,6 +763,91 @@ function pickleItem(nowMs = Date.now()) {
     resets_at: kstMinute(t), reset_in_s: Math.round((t - nowMs) / 1000) };
 }
 
+// ── 앱 사용량 스스로 알림(report_usage) ────────────────────────────────────────
+// 피클 앱 하루 몫처럼 밖에서 셀 수 없는 사용량은 그 AI 가 앱에 보이는 % 를 직접 알린다.
+// 2026-12-09 피클이 하루 몫을 다 써서(04:00 KST 초기화) 사용자가 모든 AI · 서버 사용량을 보자고 했다 — 피클 것이 가장 필요하다.
+// KV 한 키(usage:self)에 AI 별 마지막 값. 5%p 넘게 바뀌었거나 초기화를 지났을 때만 쓴다(하루 수십 건 이하).
+const SELF_KEY = "usage:self";
+const SELF_MIN_STEP = 5;
+const SELF_STALE_MS = 24 * 3600 * 1000;
+const SELF_AGENTS = ["pickle", "chatgpt", "claude", "gemini"];
+const APP_LABEL = { pickle: "피클 앱 하루 사용량", chatgpt: "ChatGPT 앱 사용량", claude: "Claude 앱 사용량", gemini: "Gemini 앱 사용량" };
+
+const selfCache = new WeakMap();   // KV 별 { v, at } — 한 isolate 안에서 60초 재사용(KV 읽기 아낌)
+async function readSelfUsage(env) {
+  const c = selfCache.get(env.FLEET_KV);
+  if (c && Math.abs(Date.now() - c.at) < 60 * 1000) return c.v;
+  let v = {};
+  try {
+    const x = JSON.parse((await env.FLEET_KV.get(SELF_KEY)) || "null");
+    if (x && typeof x === "object" && !Array.isArray(x)) v = x;
+  } catch { /* 깨진 값은 비어 있는 것으로 */ }
+  selfCache.set(env.FLEET_KV, { v, at: Date.now() });
+  return v;
+}
+
+// 가장 최근 초기화 시각 — 피클만 안다(04:00 KST). 다른 앱은 24시간 지나면 묵은 값으로 본다.
+function lastReset(agent, nowMs) {
+  return agent === "pickle" ? nextKstHour(PICKLE_RESET_HOUR_KST, nowMs) - 86400 * 1000 : nowMs - SELF_STALE_MS;
+}
+
+function selfFresh(rec, agent, nowMs) {
+  const at = rec && typeof rec === "object" ? Date.parse(rec.at) : NaN;
+  return Number.isFinite(at) && at > lastReset(agent, nowMs) && at <= nowMs + 60 * 1000 && Number.isFinite(Number(rec.pct));
+}
+
+function appItem(agent, rec, nowMs) {
+  const base = agent === "pickle" ? pickleItem(nowMs)
+    : { id: `${agent}_app`, who: agent, label: APP_LABEL[agent] || agent, tracked: false, limit: null, window: "self", resets_at: null };
+  if (!selfFresh(rec, agent, nowMs)) return base;
+  const pct = Number(rec.pct);
+  return { ...base, tracked: true, limit: 100, used: pct, pct: Math.round(pct),
+    state: pct >= 95 ? "red" : pct >= 80 ? "yellow" : "green", source: "self", reported_at: kstMinute(Date.parse(rec.at)),
+    ...(rec.note ? { note: rec.note } : {}) };
+}
+
+function selfHot(self, nowMs) {
+  const out = [];
+  for (const agent of SELF_AGENTS) {
+    const it = appItem(agent, self[agent], nowMs);
+    if (it.tracked && it.pct >= USAGE_HOT_PCT) out.push(`${it.id} ${it.pct}%`);
+  }
+  return out;
+}
+
+async function reportUsage(env, agent, args) {
+  const pct = Number(args.pct);
+  if (args.pct === undefined || args.pct === null || !Number.isFinite(pct) || pct < 0 || pct > 100) {
+    return { status: 400, body: { ok: false, error: "bad_pct", hint: "pct 는 앱이 보여 주는 오늘 사용량 %(0~100)" } };
+  }
+  const nowMs = Date.now();
+  selfCache.delete(env.FLEET_KV);   // 쓰기 판단은 늘 KV 의 최신 값으로
+  const cur = { ...(await readSelfUsage(env)) };
+  const prev = cur[agent];
+  if (selfFresh(prev, agent, nowMs) && Math.abs(Number(prev.pct) - pct) < SELF_MIN_STEP && !(pct >= 100 && Number(prev.pct) < 100)) {
+    return { status: 200, body: { ok: true, agent, pct: Number(prev.pct), stored: false,
+      note: `지난 알림(${prev.pct}%)과 ${SELF_MIN_STEP}%p 안쪽이라 쓰지 않았다(KV 쓰기 아낌)` } };
+  }
+  const note = typeof args.note === "string" && args.note.trim() ? clip(scrubText(args.note.trim()), 80) : "";
+  cur[agent] = { pct: Math.round(pct * 10) / 10, at: new Date(nowMs).toISOString(), ...(note ? { note } : {}) };
+  for (const k of Object.keys(cur)) if (!SELF_AGENTS.includes(k)) delete cur[k];
+  await kvPut(env, SELF_KEY, JSON.stringify(cur));
+  selfCache.set(env.FLEET_KV, { v: cur, at: Date.now() });
+  return { status: 200, body: { ok: true, agent, pct: cur[agent].pct, stored: true } };
+}
+
+async function toolReportUsage(args, request, env) {
+  const headerTok = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+  const argTok = typeof args.token === "string" ? args.token.trim() : "";
+  let agent = agentForToken(`Bearer ${headerTok || argTok}`, env);
+  if (agent === "shared") agent = SELF_AGENTS.includes(String(args.agent || "").toLowerCase()) ? String(args.agent).toLowerCase() : null;
+  if (!agent || !SELF_AGENTS.includes(agent)) {
+    return toolResult({ ok: false, error: "unauthorized", hint: "그 AI 의 슬롯 토큰(Authorization 헤더 또는 arguments.token)이 필요하다." }, true);
+  }
+  const out = await reportUsage(env, agent, args);
+  return toolResult({ hub: HUB_URL, ...out.body }, out.status !== 200);
+}
+
 function usageItems(u) {
   const out = [];
   for (const i of Array.isArray(u && u.ai) ? u.ai.slice(0, 40) : []) {
@@ -763,11 +869,18 @@ async function buildUsage(env, opts = {}) {
   const age = Number.isFinite(at) ? Math.max(0, Math.round((Date.now() - at) / 1000)) : null;
   const who = USAGE_WHO.includes(opts.who) ? opts.who : null;
   const all = usageItems(u);
-  if (!all.some((i) => i.who === "pickle")) all.push(pickleItem());
+  const nowMs = Date.now();
+  const self = opts.self || await readSelfUsage(env);
+  for (const agent of SELF_AGENTS) {   // 피클은 늘(초기화 시각), 다른 앱은 스스로 알렸을 때만
+    if (agent !== "pickle" && !selfFresh(self[agent], agent, nowMs)) continue;
+    const item = appItem(agent, self[agent], nowMs);
+    const k = all.findIndex((x) => x.id === item.id);
+    if (k >= 0) all[k] = item; else all.push(item);
+  }
   const ai = who ? all.filter((i) => i.who === who) : all;
   const hubNode = u && typeof u.node === "string" && u.node ? u.node : null;
   const nodes = {};
-  const hot = Array.isArray(u && u.hot) ? u.hot.slice(0, 6).map((x) => clip(x, 80)) : [];
+  const hot = [...selfHot(self, nowMs), ...(Array.isArray(u && u.hot) ? u.hot.slice(0, 6).map((x) => clip(x, 80)) : [])];
   for (const [id, n] of Object.entries(st.nodes)) {
     const mem = Number(n.mem_total_mb) > 0 ? Math.round((1000 * Number(n.mem_used_mb)) / Number(n.mem_total_mb)) / 10 : null;
     const row = { ok: n.ok === true, age_s: n.age_s, cpu_pct: n.cpu_pct ?? null, mem_pct: Number.isFinite(mem) ? mem : null,
@@ -794,6 +907,7 @@ async function buildUsage(env, opts = {}) {
     },
     cloudflare: u && u.cloudflare && typeof u.cloudflare === "object" ? u.cloudflare : null,
     note: "tracked:false = 아직 세지 않음(0 이 아니다) · pct = used/limit · resets_at 은 KST · " +
+      "source:self = 그 AI 가 report_usage 로 알린 앱 사용량(피클은 04:00 KST 초기화 뒤 알린 것만) · " +
       "Cloudflare 수는 읽기 전용 분석 토큰(CF_ANALYTICS_TOKEN)이 오라클에 있을 때만",
   };
   if (who) out.who = who;
@@ -856,7 +970,9 @@ async function buildBrief(env, includeDaily = true, preState, preStatus) {
       at: (stest.render && stest.render.at) || (stest.kaggle && stest.kaggle.at) || null };
   }
   const usage = state && state.usage && typeof state.usage === "object" ? state.usage : null;
-  out.usage_hot = usage && Array.isArray(usage.hot) ? usage.hot.slice(0, 4).map((x) => clip(x, 60)) : null;
+  const appHot = selfHot(await readSelfUsage(env), Date.now());   // 피클 앱 등 스스로 알린 사용량(70%↑)
+  const hubHot = usage && Array.isArray(usage.hot) ? usage.hot.slice(0, 4).map((x) => clip(x, 60)) : null;
+  out.usage_hot = hubHot || appHot.length ? [...appHot, ...(hubHot || [])].slice(0, 4) : null;
   if (includeDaily) out.daily = hub.daily ?? null;
   return out;
 }
@@ -965,6 +1081,7 @@ async function mcpCallTool(name, args, request, env) {
     case "get_usage": return toolResult(await buildUsage(env, { who: typeof args.who === "string" ? args.who : null }));
     case "submit_4ai_turn": return await toolSubmit4aiTurn(args, request, env);
     case "ack_pickle_inbox": return await toolAckPickleInbox(args, request, env);
+    case "report_usage": return await toolReportUsage(args, request, env);
     case "browse": return await toolBrowse(args, request, env);
     case "get_shared_memory": return await toolGetSharedMemory(args, env);
     case "remember": return await toolRemember(args, request, env);
@@ -998,6 +1115,7 @@ async function mcpOne(msg, request, env) {
           "대화 시작 때 get_shared_memory 로 공용 기억을 읽고, 사용자의 새 지시 · 결정은 remember 로 남긴다. " +
           "모든 AI 무료 한도 · 서버 사용량은 get_usage(70% 넘은 것은 hot) — 많이 쓴 쪽에는 일을 덜 준다. " +
           "피클 앱 사용량은 매일 04:00 KST 초기화 — 피클에게 줄 일은 그 전에 준비해 둔다. " +
+          "밖에서 셀 수 없는 내 앱 사용량은 report_usage {pct} 로 알린다(피클은 10분 확인 때 10%p 넘게 오르면 한 번). " +
           "웹 확인은 browse(find 로 필요한 줄만) — 원격 브라우저 화면보다 한도를 훨씬 덜 쓴다. " +
           "무거운 일은 직접 하지 말고 나눈다: JS 앱 · 클릭 = browse(mode render, 오라클 Chromium), " +
           "계산 · 학습 · 대량 처리(GPU 포함) = kaggle, 사람이 열어야 하는 노트북(구글 로그인 · 드라이브 · 대화형 GPU) = 코랩 링크 " +
@@ -1538,7 +1656,8 @@ footer a { color: var(--accent); text-decoration: none; }
     }
   }
 
-  var WINDOW = { day_utc: "하루(UTC)", day_pt: "하루(PT)", day_kst: "하루(KST)", week_utc: "주", month_utc: "달" };
+  var WINDOW = { day_utc: "하루(UTC)", day_pt: "하루(PT)", day_kst: "하루(KST)", week_utc: "주", month_utc: "달",
+    day_kst_04: "하루(04시 KST)", self: "스스로 알림" };
   var PROC = { relay_worker: "중계", gemini_worker: "Gemini 워커", chromium: "Chromium", copilot: "Copilot", hub_round: "허브 회차" };
   function renderUsage(d) {
     var box = document.getElementById("usage");
@@ -1561,8 +1680,11 @@ footer a { color: var(--accent); text-decoration: none; }
       var pct = typeof i.pct === "number" ? i.pct : 0;
       var sev = i.state === "resting" || pct >= 95 ? "critical" : pct >= 70 ? "warning" : "accent";
       var reset = i.resets_at ? String(i.resets_at).slice(5, 16).replace("T", " ") : "";
-      add(box, meter(i.label, i.used || 0, i.limit || 0, { sev: sev, stack: true, fig: i.used + " / " + i.limit,
-        sub: pct + "% · " + (WINDOW[i.window] || i.window || ""), title: i.label + " · 초기화 " + reset + " KST" }));
+      var isSelf = i.source === "self";
+      add(box, meter(i.label, i.used || 0, i.limit || 0, { sev: sev, stack: true, fig: isSelf ? pct + "%" : i.used + " / " + i.limit,
+        sub: isSelf ? "스스로 알림 " + String(i.reported_at || "").slice(11, 16) + " · " + (WINDOW[i.window] || "")
+          : pct + "% · " + (WINDOW[i.window] || i.window || ""),
+        title: i.label + (reset ? " · 초기화 " + reset + " KST" : "") }));
     });
     var s = u.server || {};
     var srv = el("div", "kv");
