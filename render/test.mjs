@@ -35,5 +35,10 @@ const full = page({ nodes: {} }, { pipeline: {}, usage }, null);
 check("page: /usage 없으면 상태의 usage", full.includes("사용량 <span") && full.includes("Gemini Flash"));
 const full2 = page({ nodes: {} }, { pipeline: {}, usage }, { ...usage, ai: [usage.ai[1]], nodes: { h2: { mem_pct: 40, disk_pct: 20 } } });
 check("page: /usage 가 있으면 그것을 먼저", !full2.includes("Gemini Flash") && full2.includes("h2 메모리 40%"));
+const kc = usageCard({ ...usage, ai: [
+  { id: "kaggle_gpu_hours", who: "kaggle", label: "Kaggle GPU 시간(허브가 돌린 것 · 최근 7일)", tracked: true, limit: 27, used: 1.5, pct: 6, state: "green", window: "7d", source: "relay" },
+  { id: "colab", who: "colab", label: "Colab 무료 런타임", tracked: false, limit: null, why: "구글이 무료 한도를 공개 안 함" }] });
+check("캐글 GPU(최근 7일) · 코랩 미측정", kc.includes("<b>Kaggle</b>") && kc.includes("1.5/27") && kc.includes("최근 7일") &&
+  kc.includes("Colab 무료 런타임 (구글이 무료 한도를 공개 안 함)"));
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

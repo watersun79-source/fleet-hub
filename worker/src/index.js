@@ -394,7 +394,7 @@ function toolResult(payload, isError = false) {
 }
 
 // get_usage · /usage 의 who 값(허브 usage.py LABELS 의 who 와 같다)
-const USAGE_WHO = ["chatgpt", "gemini", "claude", "pickle", "cloudflare", "github", "neon", "kaggle", "other"];
+const USAGE_WHO = ["chatgpt", "gemini", "claude", "pickle", "cloudflare", "github", "neon", "kaggle", "colab", "oracle", "other"];
 
 const MCP_TOOLS = [
   {
@@ -849,6 +849,49 @@ async function toolReportUsage(args, request, env) {
   return toolResult({ hub: HUB_URL, ...out.body }, out.status !== 200);
 }
 
+// 캐글 · 원격 브라우저 · 코랩 — 허브 장부 밖이라 Worker 가 붙인다(2026-12-10 "캐글, 코랩?")
+// 캐글은 남은 GPU 시간을 API 로 주지 않는다 → 중계(BrowserRelay)가 허브가 돌린 GPU 실행의 실제 초를 모은 것(최근 7일).
+// 코랩은 구글이 무료 한도를 공개하지 않고 API 도 없다 → 늘 미측정(까닭과 함께).
+const RELAY_USAGE = [
+  ["kaggle_run", "kaggle_runs", "kaggle", "캐글 실행(허브 하루 상한)"],
+  ["kaggle_status", "kaggle_status_checks", "kaggle", "캐글 상태 확인(허브 하루 상한)"],
+  ["browse", "relay_browse", "oracle", "원격 브라우저(오라클) 하루 상한"],
+];
+const COLAB_ITEM = { id: "colab", who: "colab", label: "Colab 무료 런타임", tracked: false, limit: null, window: null, resets_at: null,
+  why: "구글이 무료 한도를 공개 안 함 · 사람이 여는 노트북만" };
+
+function usageState(pct) { return pct >= 95 ? "red" : pct >= 80 ? "yellow" : "green"; }
+
+function relayItems(relay, hubKaggle, nowMs) {
+  if (!relay || relay.ok !== true) return [];
+  const out = [];
+  const g = relay.kaggle_gpu;
+  if (g && typeof g === "object") {
+    const limit = hubKaggle && Number(hubKaggle.limit) > 0 ? Number(hubKaggle.limit) : 27;
+    const used = Math.round((Number(g.secs) || 0) / 360) / 10;   // 시간, 소수 한 자리
+    const pct = Math.round((100 * used) / limit);
+    out.push({ id: "kaggle_gpu_hours", who: "kaggle", label: "Kaggle GPU 시간(허브가 돌린 것 · 최근 7일)", tracked: true, limit, used, pct,
+      state: usageState(pct), window: "7d", resets_at: null, source: "relay", runs: Number(g.runs) || 0,
+      open_runs: Number(g.open) || 0, note: "캐글 웹에서 직접 쓴 시간은 빠짐 — 남은 시간은 캐글 노트북 설정 화면" });
+  }
+  const today = relay.today && typeof relay.today === "object" ? relay.today : {};
+  const caps = relay.caps && typeof relay.caps === "object" ? relay.caps : {};
+  const d = new Date(nowMs);
+  const reset = kstMinute(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1));
+  for (const [job, id, who, label] of RELAY_USAGE) {
+    const limit = Number(caps[job]);
+    if (!(limit > 0)) continue;
+    const used = Number(today[job]) || 0;
+    const pct = Math.round((100 * used) / limit);
+    out.push({ id, who, label, tracked: true, limit, used, pct, state: usageState(pct), window: "day_utc", resets_at: reset, source: "relay" });
+  }
+  return out;
+}
+
+async function relayUsage(env) {
+  try { return await relayCall(env, "/status"); } catch { return null; }
+}
+
 function usageItems(u) {
   const out = [];
   for (const i of Array.isArray(u && u.ai) ? u.ai.slice(0, 40) : []) {
@@ -879,10 +922,18 @@ async function buildUsage(env, opts = {}) {
     const k = all.findIndex((x) => x.id === item.id);
     if (k >= 0) all[k] = item; else all.push(item);
   }
+  const relay = opts.relay !== undefined ? opts.relay : await relayUsage(env);
+  const fromRelay = relayItems(relay, all.find((x) => x.id === "kaggle_gpu_hours"), nowMs);
+  for (const item of fromRelay) {
+    const k = all.findIndex((x) => x.id === item.id);
+    if (k >= 0) all[k] = item; else all.push(item);
+  }
+  all.push(COLAB_ITEM);
   const ai = who ? all.filter((i) => i.who === who) : all;
   const hubNode = u && typeof u.node === "string" && u.node ? u.node : null;
   const nodes = {};
-  const hot = [...selfHot(self, nowMs), ...(Array.isArray(u && u.hot) ? u.hot.slice(0, 6).map((x) => clip(x, 80)) : [])];
+  const hot = [...selfHot(self, nowMs), ...(Array.isArray(u && u.hot) ? u.hot.slice(0, 6).map((x) => clip(x, 80)) : []),
+    ...fromRelay.filter((i) => i.pct >= USAGE_HOT_PCT).map((i) => `${i.id} ${i.used}/${i.limit} (${i.pct}%)`)];
   for (const [id, n] of Object.entries(st.nodes)) {
     const mem = Number(n.mem_total_mb) > 0 ? Math.round((1000 * Number(n.mem_used_mb)) / Number(n.mem_total_mb)) / 10 : null;
     const row = { ok: n.ok === true, age_s: n.age_s, cpu_pct: n.cpu_pct ?? null, mem_pct: Number.isFinite(mem) ? mem : null,
@@ -910,6 +961,7 @@ async function buildUsage(env, opts = {}) {
     cloudflare: u && u.cloudflare && typeof u.cloudflare === "object" ? u.cloudflare : null,
     note: "tracked:false = 아직 세지 않음(0 이 아니다) · pct = used/limit · resets_at 은 KST · " +
       "source:self = 그 AI 가 report_usage 로 알린 앱 사용량(피클은 04:00 KST 초기화 뒤 알린 것만) · " +
+      "source:relay = Worker 중계가 센 것(캐글 GPU 는 허브가 돌린 몫만, open_runs = 끝을 아직 확인 못 한 GPU 실행) · " +
       "Cloudflare 수는 읽기 전용 분석 토큰(CF_ANALYTICS_TOKEN)이 오라클에 있을 때만",
   };
   if (who) out.who = who;
@@ -1659,13 +1711,13 @@ footer a { color: var(--accent); text-decoration: none; }
   }
 
   var WINDOW = { day_utc: "하루(UTC)", day_pt: "하루(PT)", day_kst: "하루(KST)", week_utc: "주", month_utc: "달",
-    day_kst_04: "하루(04시 KST)", self: "스스로 알림" };
+    day_kst_04: "하루(04시 KST)", self: "스스로 알림", "7d": "최근 7일" };
   var PROC = { relay_worker: "중계", gemini_worker: "Gemini 워커", chromium: "Chromium", copilot: "Copilot", hub_round: "허브 회차" };
   function renderUsage(d) {
     var box = document.getElementById("usage");
     box.textContent = "";
     var u = d.usage;
-    if (!u || !u.ai || !u.ai.some(function (i) { return i.who !== "pickle"; })) {
+    if (!u || !u.ai || (!u.at && !u.ai.some(function (i) { return i.tracked; }))) {
       add(box, el("div", "empty", "허브가 아직 사용량을 올리지 않았다(배포 전)")); return;
     }
     var shown = d.quota_detail || {};
@@ -1804,6 +1856,13 @@ const RELAY_CACHE_S = 600;
 const RELAY_CACHE_MAX = 40;
 const RELAY_CACHE_TEXT = 20000;
 const RELAY_DAILY_CAPS = { browse: 400, kaggle_run: 20, kaggle_status: 300 };
+// 캐글 GPU 시간: gpu 실행마다 kg:<slug>{at} 를 두고, status 가 끝(complete 등)을 알리면 오라클이 잰 run_secs
+// (없으면 시작부터 지금까지, 상한 12시간)를 그날 kgd:<day> 에 더한다. 끝을 아무도 안 보면 /status 가 30분에 한 번 대신 본다.
+const KAGGLE_DONE = new Set(["complete", "error", "cancelacknowledged", "cancelrequested"]);
+const KAGGLE_MAX_S = 12 * 3600;
+const KAGGLE_GPU_DAYS = 7;
+const KAGGLE_CHECK_AFTER_S = 600;
+const KAGGLE_RECHECK_S = 1800;
 const NOTE_MAX = 1000;
 const NOTES_KEEP = 300;
 const NOTES_SHOW = 12;
@@ -1947,7 +2006,61 @@ export class BrowserRelay {
     const res = m && m.result && typeof m.result === "object" ? { ...m.result } : { ok: !!(m && m.ok), error: m && m.error };
     res.node = node;
     if (ck && res.ok) await this.cachePut(ck, res, t);
+    if (res.ok && job.startsWith("kaggle")) {
+      try { await this.kaggleMeter(job, args, res, t, node); } catch (_) { /* 세기가 일을 막지 않는다 */ }
+    }
     return res;
+  }
+
+  async kaggleMeter(job, args, res, t, node) {
+    if (job === "kaggle_run") {
+      if (args.gpu === true && res.slug) await this.state.storage.put("kg:" + res.slug, { at: t, node });
+      return;
+    }
+    const slug = String(res.slug || "").split("/").pop();
+    if (!slug || !KAGGLE_DONE.has(String(res.status || "").toLowerCase())) return;
+    const key = "kg:" + slug;
+    const open = await this.state.storage.get(key);
+    if (!open) return;   // GPU 실행이 아니었거나 이미 셌다
+    const measured = Number.isFinite(Number(res.run_secs)) && res.run_secs !== null && res.run_secs !== undefined;
+    const secs = Math.round(Math.max(0, Math.min(KAGGLE_MAX_S, measured ? Number(res.run_secs) : t - Number(open.at || t))));
+    const dk = "kgd:" + dayUtc();
+    const cur = (await this.state.storage.get(dk)) || { secs: 0, runs: 0, est: 0 };
+    cur.secs += secs; cur.runs += 1; if (!measured) cur.est += 1;
+    await this.state.storage.put(dk, cur);
+    await this.state.storage.delete(key);
+    const keep = new Set(Array.from({ length: KAGGLE_GPU_DAYS + 1 }, (_, d) => "kgd:" + new Date(Date.now() - d * 86400000).toISOString().slice(0, 10)));
+    const days = await this.state.storage.list({ prefix: "kgd:" });
+    for (const k of days.keys()) if (!keep.has(k)) await this.state.storage.delete(k);
+  }
+
+  async kaggleGpu() {
+    let secs = 0, runs = 0, est = 0;
+    const from = new Date(Date.now() - (KAGGLE_GPU_DAYS - 1) * 86400000).toISOString().slice(0, 10);
+    const days = await this.state.storage.list({ prefix: "kgd:" });
+    for (const [k, v] of days) {
+      if (k.slice(4) < from || !v) continue;
+      secs += Number(v.secs) || 0; runs += Number(v.runs) || 0; est += Number(v.est) || 0;
+    }
+    const opens = await this.state.storage.list({ prefix: "kg:" });
+    const t = nowSec();
+    let open = 0, due = null;
+    for (const [k, v] of opens) {
+      const at = Number(v && v.at) || 0;
+      if (t - at > KAGGLE_GPU_DAYS * 86400) { await this.state.storage.delete(k); continue; }   // 일주일 넘게 못 본 것은 버린다
+      open += 1;
+      if (!due && t - at >= KAGGLE_CHECK_AFTER_S && t - (Number(v.chk) || 0) >= KAGGLE_RECHECK_S) due = { key: k, v };
+    }
+    return { days: KAGGLE_GPU_DAYS, secs, hours: Math.round(secs / 360) / 10, runs, est, open, due };
+  }
+
+  // 끝을 아무도 확인하지 않은 GPU 실행 하나를 대신 본다(기다리지 않는다 — 사용량 읽기를 늦추지 않게)
+  async kaggleCheckDue(due) {
+    if (!due || !this.pick("kaggle_status", false)) return false;
+    await this.state.storage.put(due.key, { ...due.v, chk: nowSec() });
+    const p = this.job({ job: "kaggle_status", args: { slug: due.key.slice(3) } }).catch(() => null);
+    if (this.state.waitUntil) { try { this.state.waitUntil(p); } catch (_) { /* 없는 런타임 */ } }
+    return p;
   }
 
   async cachePut(key, res, t) {
@@ -2022,11 +2135,13 @@ export class BrowserRelay {
   async status() {
     const counts = (await this.state.storage.get("d:" + dayUtc())) || {};
     const idx = (await this.state.storage.get("nidx")) || [];
+    const { due, ...kaggleGpu } = await this.kaggleGpu();
+    if (due) this.lastCheck = this.kaggleCheckDue(due);
     return {
       ok: true,
       nodes: this.nodes().map(({ a }) => ({ node: a.node, caps: a.caps || [], mem_mb: a.mem_mb ?? null, since: a.since ?? null,
         busy: (this.busy.get(a.node) || 0) > 0 })),
-      today: counts, caps: RELAY_DAILY_CAPS, notes: idx.length,
+      today: counts, caps: RELAY_DAILY_CAPS, notes: idx.length, kaggle_gpu: kaggleGpu,
     };
   }
 
