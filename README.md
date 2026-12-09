@@ -56,9 +56,10 @@ MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
          ?daily=0 · include_daily:false 로 어제 요약을 뺀다.
 받기     pickle_inbox 를 읽었으면 ack_pickle_inbox {node, seq: ack_upto} — 공개 묶음 밖 순번은 ack_upto 로 줄인다
          (보지 못한 항목은 지워지지 않는다). 오라클이 /4ai/health 의 pickle_ack 를 읽어 그 순번까지 지운다.
-사용량   get_usage(= GET /usage, ?who=chatgpt·gemini·claude·cloudflare·github·neon·kaggle): 모든 AI 무료 한도
+사용량   get_usage(= GET /usage, ?who=chatgpt·gemini·claude·pickle·cloudflare·github·neon·kaggle): 모든 AI 무료 한도
          (쓴 양 / 한도 / % / 초기화 KST, 세지 않는 것은 tracked:false — 0 아님), 허브 호기 서버(메모리 · 스왑 · 디스크
          · steal · 프로세스 MB), 1·2호기 /push 기록, Worker gpt-oss 카운터, Cloudflare 분석(토큰 있을 때).
+         피클 앱은 앱 밖에서 셀 수 없어 초기화 시각(매일 04:00 KST)만 싣는다(pickle_app).
          hot = 70% 넘은 것(brief 의 usage_hot 도 같다). 허브가 상태와 함께 올린 usage 를 읽기만 — KV 쓰기 0,
          usage 만 바뀐 상태 게시는 KV 에 다시 쓰지 않는다(30분 심장박동 때 새로).
 관제     GET /4ai/dash — 사람용 모바일 카드 화면(같은 숫자 + 사용량 카드, 60초 갱신).
