@@ -760,7 +760,7 @@ function kstMinute(ms) { return new Date(ms + 9 * 3600 * 1000).toISOString().sli
 function pickleItem(nowMs = Date.now()) {
   const t = nextKstHour(PICKLE_RESET_HOUR_KST, nowMs);
   return { id: "pickle_app", who: "pickle", label: "피클 앱 하루 사용량", tracked: false, limit: null, window: "day_kst_04",
-    resets_at: kstMinute(t), reset_in_s: Math.round((t - nowMs) / 1000) };
+    resets_at: kstMinute(t), reset_in_s: Math.round((t - nowMs) / 1000), why: "피클이 report_usage 로 알리기 전" };
 }
 
 // ── 앱 사용량 스스로 알림(report_usage) ────────────────────────────────────────
@@ -801,7 +801,8 @@ function appItem(agent, rec, nowMs) {
     : { id: `${agent}_app`, who: agent, label: APP_LABEL[agent] || agent, tracked: false, limit: null, window: "self", resets_at: null };
   if (!selfFresh(rec, agent, nowMs)) return base;
   const pct = Number(rec.pct);
-  return { ...base, tracked: true, limit: 100, used: pct, pct: Math.round(pct),
+  const { why: _why, ...known } = base;
+  return { ...known, tracked: true, limit: 100, used: pct, pct: Math.round(pct),
     state: pct >= 95 ? "red" : pct >= 80 ? "yellow" : "green", source: "self", reported_at: kstMinute(Date.parse(rec.at)),
     ...(rec.note ? { note: rec.note } : {}) };
 }
@@ -855,6 +856,7 @@ function usageItems(u) {
     const row = { id: i.id, who: USAGE_WHO.includes(i.who) ? i.who : "other", label: i.label ? clip(i.label, 60) : i.id,
       tracked: i.tracked === true, limit: i.limit ?? null, window: i.window ?? null, resets_at: i.resets_at || null };
     if (row.tracked) { row.used = i.used ?? null; row.pct = i.pct ?? null; row.state = i.state ?? null; }
+    else if (typeof i.why === "string" && i.why) row.why = clip(i.why, 40);   // 못 세는 까닭(허브가 붙임)
     out.push(row);
   }
   return out;
@@ -1675,7 +1677,12 @@ footer a { color: var(--accent); text-decoration: none; }
     }
     var rest = [];
     u.ai.forEach(function (i) {
-      if (!i.tracked) { rest.push(i.label + (i.limit === null && i.resets_at ? " (초기화 " + String(i.resets_at).slice(11, 16) + ")" : "")); return; }
+      if (!i.tracked) {
+        var bits = [];
+        if (i.limit === null && i.resets_at) bits.push("초기화 " + String(i.resets_at).slice(11, 16));
+        if (i.why) bits.push(i.why);
+        rest.push(i.label + (bits.length ? " (" + bits.join(" · ") + ")" : "")); return;
+      }
       if (shown[i.id]) return;   // 위 '오늘 무료 몫' 카드에 이미 있다
       var pct = typeof i.pct === "number" ? i.pct : 0;
       var sev = i.state === "resting" || pct >= 95 ? "critical" : pct >= 70 ? "warning" : "accent";

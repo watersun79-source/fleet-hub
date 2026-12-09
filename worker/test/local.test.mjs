@@ -415,7 +415,8 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
       at: new Date(Date.now() - 5 * 60 * 1000).toISOString(), node: "h1",
       ai: [item("workers_ai_gpt_oss", "chatgpt", 21, 30), item("gemini_flash", "gemini", 3, 18),
            item("cf_kv_writes", "cloudflare", 450, 900),
-           { id: "kaggle_gpu_hours", who: "kaggle", label: "Kaggle GPU 시간", window: "week_utc", resets_at: "", tracked: false, limit: 27 }],
+           { id: "kaggle_gpu_hours", who: "kaggle", label: "Kaggle GPU 시간", window: "week_utc", resets_at: "", tracked: false, limit: 27,
+             why: "캐글 API 가 남은 시간을 안 줌" }],
       server: { mem_total_mb: 954, mem_avail_mb: 120, mem_pct: 87.4, swap_pct: 12, disk_pct: 61, steal_pct: 22.5, procs_mb: { relay_worker: 80 } },
       hot: ["mem 87%", "workers_ai_gpt_oss 21/30 (70%)"],
       cloudflare: { day: "2026-12-09", requests: 4000, kv: { read: 10, write: 450 } },
@@ -429,6 +430,8 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
     /T04:00\+09:00$/.test(pk.resets_at) && pk.reset_in_s > 0 && pk.reset_in_s <= 86400, JSON.stringify(pk));
   check("/usage 200 · 모든 한도 · 미측정은 숫자 없음", r.status === 200 && j.ai.length === 5 && j.untracked === 2 &&
     j.ai[3].tracked === false && !("used" in j.ai[3]) && j.ai[0].used === 21 && j.ai[0].pct === 70, JSON.stringify(j.ai));
+  check("/usage 미측정 까닭(허브 것 · 피클 것)", j.ai[3].why === "캐글 API 가 남은 시간을 안 줌" && pk.why.includes("report_usage") &&
+    !("why" in j.ai[0]), JSON.stringify(j.ai[3]));
   check("/usage 서버 · 호기 · Worker · Cloudflare", j.server.steal_pct === 22.5 && j.node === "h1" && "h1" in j.nodes &&
     typeof j.worker.llm.used === "number" && j.cloudflare.kv.write === 450 && j.stale === false && j.age_s >= 290, JSON.stringify(j).slice(0, 400));
   check("/usage hot 은 허브 것 그대로", j.hot[0] === "mem 87%" && j.hot.includes("workers_ai_gpt_oss 21/30 (70%)"), JSON.stringify(j.hot));
@@ -491,6 +494,7 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   r = await worker.fetch(new Request(base + "/usage?who=pickle"), fenv);
   j = await r.json();
   check("/usage 피클 앱이 측정됨(source:self)", j.ai.length === 1 && j.ai[0].tracked === true && j.ai[0].pct === 42 && j.ai[0].limit === 100 &&
+    !("why" in j.ai[0]) &&
     j.ai[0].source === "self" && j.ai[0].state === "green" && /\+09:00$/.test(j.ai[0].reported_at) && /T04:00\+09:00$/.test(j.ai[0].resets_at), JSON.stringify(j.ai));
   r = await worker.fetch(new Request(base + "/usage?who=chatgpt"), fenv);
   j = await r.json();

@@ -117,8 +117,12 @@ export function usageCard(usage) {
   const rest = usage.ai.filter((i) => !(i.tracked && Number(i.limit) > 0));
   // 허브 상태에는 피클 앱 칸이 없다(Worker 가 붙인다) — 새 Worker 전에도 초기화 시각은 보이게
   if (!usage.ai.some((i) => i.who === "pickle")) rest.unshift({ who: "pickle", label: "피클 앱 하루 사용량", why: "04:00 KST 초기화" });
-  const untracked = rest.map((i) => `${esc(i.label || i.id)}${i.why ? ` (${esc(i.why)})`
-    : i.who === "pickle" && i.resets_at ? ` (초기화 ${esc(String(i.resets_at).slice(11, 16))})` : ""}`).join(" · ");
+  const untracked = rest.map((i) => {
+    const bits = [];
+    if (i.who === "pickle" && i.resets_at) bits.push(`초기화 ${String(i.resets_at).slice(11, 16)}`);
+    if (i.why) bits.push(i.why);
+    return `${esc(i.label || i.id)}${bits.length ? ` (${esc(bits.join(" · "))})` : ""}`;
+  }).join(" · ");
   const s = usage.server || {};
   const srv = [["메모리", s.mem_pct, "%"], ["스왑", s.swap_pct, "%"], ["디스크", s.disk_pct, "%"], ["CPU steal", s.steal_pct, "%"],
     ["load", s.load1, ""], ["가동", s.uptime_d, "일"]]

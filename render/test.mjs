@@ -24,6 +24,9 @@ check("쉬는 한도 표시", html.includes("89% 쉼"));
 check("미측정은 숫자 없이 이유와", html.includes("미측정(0 아님)") && html.includes("Kaggle GPU 시간 (API 없음)") && !html.includes("04:00 KST 초기화"));
 const noPk = usageCard({ ...usage, ai: usage.ai.filter((i) => i.who !== "pickle") });
 check("상태 usage 에 피클 칸이 없어도 초기화 시각", noPk.includes("피클 앱 하루 사용량 (04:00 KST 초기화)"));
+const pkWhy = usageCard({ ...usage, ai: [{ id: "pickle_app", who: "pickle", label: "피클 앱 하루 사용량", tracked: false, limit: null,
+  resets_at: "2026-12-11T04:00+09:00", why: "피클이 report_usage 로 알리기 전" }] });
+check("Worker 피클 칸: 초기화 시각 · 까닭 둘 다", pkWhy.includes("피클 앱 하루 사용량 (초기화 04:00 · 피클이 report_usage 로 알리기 전)"));
 check("서버 줄", html.includes("CPU steal <b>75.7%</b>") && html.includes("메모리 <b>30.2%</b>"));
 check("이스케이프", !html.includes("<img src=x>") && html.includes("&lt;img src=x&gt;"));
 check("허브 기록 몇 분 전", /허브 기록 [45]분 전/.test(html));
