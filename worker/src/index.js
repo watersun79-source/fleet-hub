@@ -1553,6 +1553,295 @@ function dashPage() {
   });
 }
 
+// ── 아이폰 첫 화면(/4ai/m) — /4ai/glance 하나만 60초마다 읽어 위젯처럼 그린다. 홈 화면에 추가하면 앱처럼 열린다 ──
+// 2026-12-10 사용자: "아이폰 스타일", "한번에 보기 편하게". 상태 색에는 늘 아이콘(✓ ! ✕)과 숫자를 같이 붙인다(색만으로 읽지 않게).
+function mPage() {
+  return new Response(M_HTML, {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8", "cache-control": "no-store",
+      "content-security-policy": DASH_CSP, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
+    },
+  });
+}
+
+const M_HTML = `<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="4-AI">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#F2F2F7" media="(prefers-color-scheme: light)">
+<title>4-AI 한눈에</title>
+<style>
+:root{--bg:#000;--card:#1C1C1E;--fill:#2C2C2E;--ink:#fff;--ink2:rgba(235,235,245,.62);--ink3:rgba(235,235,245,.32);--sep:rgba(84,84,88,.55);
+--green:#30D158;--yellow:#FF9F0A;--red:#FF453A;--gray:#8E8E93;--blue:#0A84FF;--track:rgba(255,255,255,.13);--line:rgba(235,235,245,.75)}
+@media (prefers-color-scheme: light){:root{--bg:#F2F2F7;--card:#fff;--fill:#E5E5EA;--ink:#000;--ink2:rgba(60,60,67,.62);--ink3:rgba(60,60,67,.32);
+--sep:rgba(60,60,67,.22);--green:#34C759;--yellow:#FF9500;--red:#FF3B30;--blue:#007AFF;--track:rgba(0,0,0,.08);--line:rgba(60,60,67,.7)}}
+*{box-sizing:border-box;margin:0;padding:0}
+html{-webkit-text-size-adjust:100%;background:var(--bg)}
+body{color:var(--ink);font:15px/1.3 -apple-system,BlinkMacSystemFont,"SF Pro Text","Apple SD Gothic Neo",system-ui,sans-serif;-webkit-font-smoothing:antialiased;
+max-width:520px;margin:0 auto;padding:calc(env(safe-area-inset-top) + 10px) 16px calc(env(safe-area-inset-bottom) + 24px)}
+button{font:inherit;color:inherit;background:none;border:0}
+header{display:flex;align-items:flex-end;justify-content:space-between;gap:8px;margin:2px 4px 10px}
+h1{font:700 34px/1.05 -apple-system,"SF Pro Display",system-ui,sans-serif;letter-spacing:.2px}
+.sub{color:var(--ink2);font-size:13px;margin-top:3px}
+.pill{display:inline-flex;align-items:center;gap:6px;background:var(--card);border-radius:999px;padding:6px 12px 6px 7px;font-weight:600;font-size:14px;white-space:nowrap}
+.ic{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--gray);color:#fff;font:700 12px/1 system-ui,sans-serif;flex:none}
+.ic.green{background:var(--green)}.ic.yellow{background:var(--yellow)}.ic.red{background:var(--red)}.ic.sm{width:16px;height:16px;font-size:10px}
+.card{background:var(--card);border-radius:22px;padding:14px}
+.banner{display:flex;align-items:center;gap:10px;margin-bottom:10px;padding:10px 14px;border-radius:18px;font-size:14px}
+.banner span.t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.banner .more{color:var(--ink2);font-size:13px}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;margin-bottom:10px}
+.ai{position:relative;min-width:0;min-height:108px;display:flex;flex-direction:column;gap:4px;padding:12px 14px}
+.ai.now{box-shadow:inset 0 0 0 2px var(--blue)}
+.ai .top{display:flex;align-items:center;gap:10px}
+.ai .pct{font:700 26px/1 -apple-system,"SF Pro Rounded","SF Pro Display",system-ui,sans-serif;font-variant-numeric:tabular-nums;display:flex;align-items:center;gap:5px}
+.ai .pct small{font-size:14px;color:var(--ink2);font-weight:600}
+.ai .nm{font-weight:600;font-size:15px;display:flex;align-items:center;gap:6px}
+.badge{background:var(--blue);color:#fff;border-radius:6px;padding:1px 6px;font-size:11px;font-weight:700}
+.ai .ln{color:var(--ink2);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sec{color:var(--ink2);font-size:13px;margin:0 2px 8px;display:flex;justify-content:space-between}
+.srv{display:flex;align-items:center;gap:8px;padding:4px 0}
+.srv+.srv{border-top:.5px solid var(--sep)}
+.srv .id{width:46px;font-weight:600;display:flex;flex-direction:column;gap:3px;font-size:15px}
+.srv .id small{color:var(--ink2);font-weight:400;font-size:11px}
+.mini{display:flex;flex-direction:column;align-items:center;width:42px;position:relative}
+.mini b{position:absolute;top:0;left:0;width:42px;height:42px;display:grid;place-items:center;font-size:11px;font-weight:700;font-variant-numeric:tabular-nums}
+.mini small{font-size:10px;color:var(--ink2);margin-top:2px}
+.sp{flex:1;min-width:0;display:flex;flex-direction:column;align-items:stretch;touch-action:none}
+.sp svg{width:100%;height:36px;display:block}
+.sp small{font-size:10px;color:var(--ink2);text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.round{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px;padding:12px 14px}
+.dots{display:flex;gap:12px}
+.dot{display:flex;flex-direction:column;align-items:center;gap:3px;font-size:10px;color:var(--ink2)}
+.dot i{display:block;width:14px;height:14px;border-radius:50%;border:2px solid var(--ink3)}
+.dot.done i{background:var(--green);border-color:var(--green)}
+.dot.current i{background:var(--blue);border-color:var(--blue);box-shadow:0 0 0 4px rgba(10,132,255,.25)}
+.dot.skipped i{border-style:dashed}
+.round .t{font-weight:600;font-size:15px;text-align:right}
+.round .t small{display:block;color:var(--ink2);font-weight:400;font-size:12px}
+.cell{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;text-align:left;cursor:pointer}
+.cell .v{color:var(--ink2);font-size:14px;white-space:nowrap}
+.chev{color:var(--ink3);font-weight:600;transition:transform .2s;display:inline-block}
+.cell[aria-expanded="true"] .chev{transform:rotate(90deg)}
+#more{display:none;margin-top:10px}
+#more.open{display:block}
+.list{padding:4px 14px}
+.row{display:flex;justify-content:space-between;gap:10px;padding:10px 0;font-size:14px}
+.row+.row{border-top:.5px solid var(--sep)}
+.row .k{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.row .v{color:var(--ink2);white-space:nowrap;font-variant-numeric:tabular-nums}
+table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:7px 4px;border-top:.5px solid var(--sep)}
+th{color:var(--ink2);font-weight:500;border-top:0}
+a.link{display:block;text-align:center;color:var(--blue);text-decoration:none;padding:14px;font-size:15px}
+.err{color:var(--ink2);font-size:13px;text-align:center;margin:8px}
+@media (prefers-reduced-motion: reduce){.chev{transition:none}}
+</style>
+</head>
+<body>
+<header>
+  <div><h1>4-AI</h1><div class="sub" id="ago">불러오는 중…</div></div>
+  <div class="pill" id="pill" role="status"><span class="ic" id="pic">…</span><span id="ptx">확인 중</span></div>
+</header>
+<div id="banner"></div>
+<div class="grid" id="ais"></div>
+<div class="card" id="srvs"></div>
+<div class="card round" id="round"></div>
+<div class="card" style="margin-top:10px;padding:12px 14px"><button class="cell" id="tcell" aria-expanded="false" aria-controls="more" style="margin-top:0"><span>할 일</span><span class="v" id="tv">–</span></button></div>
+<div id="more">
+  <div class="sec" style="margin-top:14px">할 일 · 알림</div>
+  <div class="card list" id="tlist"></div>
+  <div class="sec" style="margin-top:14px">표로 보기</div>
+  <div class="card" id="tbl"></div>
+  <a class="link" href="/4ai/dash">자세한 관제판 ›</a>
+</div>
+<div class="err" id="err" hidden></div>
+<script>
+(function () {
+  "use strict";
+  var NS = "http://www.w3.org/2000/svg";
+  var ICON = { green: "✓", yellow: "!", red: "✕", gray: "–" };
+  var LV = { green: "모두 정상", yellow: "주의", red: "위급" };
+  var last = null, lastAt = 0;
+  function $(id) { return document.getElementById(id); }
+  function el(t, c, x) { var e = document.createElement(t); if (c) e.className = c; if (x !== undefined && x !== null) e.textContent = String(x); return e; }
+  function sv(t, a) { var e = document.createElementNS(NS, t); for (var k in a) e.setAttribute(k, a[k]); return e; }
+  function icon(c, sm) { var i = el("span", "ic " + (c || "gray") + (sm ? " sm" : ""), ICON[c] || ICON.gray); i.setAttribute("aria-hidden", "true"); return i; }
+  function ring(pct, color, size, w) {
+    var r = (size - w) / 2, c = 2 * Math.PI * r, h = size / 2;
+    var s = sv("svg", { viewBox: "0 0 " + size + " " + size, width: size, height: size, "aria-hidden": "true" });
+    var tr = sv("circle", { cx: h, cy: h, r: r, fill: "none", "stroke-width": w }); tr.style.stroke = "var(--track)"; s.appendChild(tr);
+    if (pct !== null && pct !== undefined && pct > 0) {
+      var p = sv("circle", { cx: h, cy: h, r: r, fill: "none", "stroke-width": w, "stroke-linecap": "round",
+        "stroke-dasharray": (Math.min(100, pct) / 100 * c).toFixed(2) + " " + c.toFixed(2), transform: "rotate(-90 " + h + " " + h + ")" });
+      p.style.stroke = "var(--" + (color || "gray") + ")"; s.appendChild(p);
+    }
+    return s;
+  }
+  function pctColor(v) { return v === null || v === undefined ? "gray" : v >= 95 ? "red" : v >= 90 ? "yellow" : "green"; }
+  function agoText(sec) { return sec < 60 ? "방금" : sec < 3600 ? Math.round(sec / 60) + "분 전" : Math.round(sec / 3600) + "시간 전"; }
+  function n(v) { return v === null || v === undefined ? "–" : Math.round(v); }
+
+  function spark(vals) {
+    var W = 160, H = 36, box = el("div", "sp"), cap = el("small");
+    var s = sv("svg", { viewBox: "0 0 " + W + " " + H, preserveAspectRatio: "none", role: "img" });
+    var base = sv("line", { x1: 0, x2: W, y1: H - 1, y2: H - 1, "stroke-width": 1 }); base.style.stroke = "var(--sep)"; s.appendChild(base);
+    var cnt = vals.length, d = "", pen = false, lastI = -1;
+    function X(i) { return 2 + i * (W - 4) / Math.max(1, cnt - 1); }
+    function Y(v) { return H - 3 - Math.max(0, Math.min(100, v)) / 100 * (H - 6); }
+    for (var i = 0; i < cnt; i++) {
+      if (vals[i] === null || vals[i] === undefined) { pen = false; continue; }
+      d += (pen ? "L" : "M") + X(i).toFixed(1) + " " + Y(vals[i]).toFixed(1); pen = true; lastI = i;
+    }
+    var path = sv("path", { d: d || "M0 0", fill: "none", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round",
+      "vector-effect": "non-scaling-stroke" });
+    path.style.stroke = "var(--line)"; s.appendChild(path);
+    var now = lastI >= 0 ? vals[lastI] : null;
+    var def = "메모리 24시간" + (now !== null ? " · 지금 " + now + "%" : " · 기록 없음");
+    s.setAttribute("aria-label", def);
+    cap.textContent = def;
+    function at(ev) {
+      var r = s.getBoundingClientRect(), x = (ev.touches ? ev.touches[0].clientX : ev.clientX) - r.left;
+      var i = Math.round((x / r.width * W - 2) / ((W - 4) / Math.max(1, cnt - 1)));
+      i = Math.max(0, Math.min(cnt - 1, i));
+      var h = cnt - 1 - i, v = vals[i];
+      cap.textContent = (h === 0 ? "지금" : h + "시간 전") + " 메모리 " + (v === null || v === undefined ? "기록 없음" : v + "%");
+    }
+    box.addEventListener("pointermove", at);
+    box.addEventListener("pointerdown", at);
+    box.addEventListener("pointerleave", function () { cap.textContent = def; });
+    box.appendChild(s); box.appendChild(cap);
+    return box;
+  }
+
+  function render(g) {
+    var col = g.color || "gray";
+    $("pic").className = "ic " + col; $("pic").textContent = ICON[col] || ICON.gray;
+    $("ptx").textContent = LV[col] || "확인 중";
+    $("pill").setAttribute("aria-label", "전체 상태 " + (LV[col] || "") + " · " + (g.why || ""));
+
+    var b = $("banner"); b.replaceChildren();
+    var al = Array.isArray(g.alerts) ? g.alerts : [];
+    if (al.length || (g.why && g.why !== "모두 정상")) {
+      var bn = el("div", "card banner");
+      bn.appendChild(icon(col === "green" ? "yellow" : col, true));
+      bn.appendChild(el("span", "t", g.why && g.why !== "모두 정상" ? g.why : al[0]));
+      var rest = (g.why && g.why !== "모두 정상") ? al.length : al.length - 1;
+      if (rest > 0) bn.appendChild(el("span", "more", "+" + rest));
+      b.appendChild(bn);
+    }
+
+    var box = $("ais"); box.replaceChildren();
+    (g.ais || []).forEach(function (a) {
+      var c = el("div", "card ai" + (a.current ? " now" : ""));
+      c.setAttribute("aria-label", a.name + " 한도 " + (a.ring === null ? "모름" : a.ring + "%") + (a.current ? " · 지금 차례" : "") + " · " + a.line);
+      var top = el("div", "top");
+      top.appendChild(ring(a.ring, a.color, 44, 7));
+      var pc = el("div", "pct");
+      pc.appendChild(document.createTextNode(a.ring === null ? "–" : a.ring));
+      if (a.ring !== null) pc.appendChild(el("small", "", "%"));
+      if (a.color === "yellow" || a.color === "red") pc.appendChild(icon(a.color, true));
+      top.appendChild(pc); c.appendChild(top);
+      var nm = el("div", "nm", a.name);
+      if (a.current) nm.appendChild(el("span", "badge", "지금"));
+      c.appendChild(nm);
+      c.appendChild(el("div", "ln", a.line + (a.tasks ? " · 할 일 " + a.tasks : "")));
+      box.appendChild(c);
+    });
+
+    var sb = $("srvs"); sb.replaceChildren();
+    (g.servers || []).forEach(function (s) {
+      var r = el("div", "srv");
+      var id = el("div", "id"); var t = el("span"); t.appendChild(document.createTextNode(s.id + " ")); t.appendChild(icon(s.color, true));
+      id.appendChild(t); id.appendChild(el("small", "", s.ok ? (s.tests === false ? "시험 실패" : agoText(s.ago_s || 0)) : "소식 없음"));
+      r.appendChild(id);
+      [["CPU", s.cpu, "gray"], ["메모리", s.mem, pctColor(s.mem)], ["디스크", s.disk, pctColor(s.disk)]].forEach(function (m) {
+        var mi = el("div", "mini"); mi.appendChild(ring(m[1], m[2], 42, 5)); mi.appendChild(el("b", "", n(m[1])));
+        mi.appendChild(el("small", "", m[0])); mi.setAttribute("aria-label", m[0] + " " + n(m[1]) + "%"); r.appendChild(mi);
+      });
+      r.appendChild(s.spark && s.spark.mem ? spark(s.spark.mem) : el("div", "sp", ""));
+      sb.appendChild(r);
+    });
+    if (!(g.servers || []).length) sb.appendChild(el("div", "err", "서버 기록 없음"));
+
+    var rd = $("round"), ro = g.round || {}; rd.replaceChildren();
+    var dots = el("div", "dots");
+    (ro.dots || []).forEach(function (d) {
+      var a = (g.ais || []).filter(function (x) { return x.id === d.id; })[0];
+      var dt = el("div", "dot " + d.s); dt.appendChild(el("i")); dt.appendChild(el("span", "", a ? a.name : d.id));
+      dt.setAttribute("aria-label", (a ? a.name : d.id) + " " + ({ done: "냄", skipped: "건너뜀", current: "지금 차례", waiting: "기다림" }[d.s] || d.s));
+      dots.appendChild(dt);
+    });
+    rd.appendChild(dots);
+    var rt = el("div", "t", ro.name ? ro.name + " 차례" : "쉬는 중");
+    rt.appendChild(el("small", "", "라운드 " + (ro.progress || (ro.done + "/" + ro.total))));
+    rd.appendChild(rt);
+
+    var tk = g.tasks || {};
+    $("tv").replaceChildren(document.createTextNode((tk.open || 0) + "개 · 막힘 " + (tk.blocked || 0) + " · 사용자 몫 " + (tk.user || 0) + " "),
+      el("span", "chev", "›"));
+
+    var tl = $("tlist"); tl.replaceChildren();
+    (tk.top || []).forEach(function (x) { var rw = el("div", "row"); rw.appendChild(el("span", "k", x)); tl.appendChild(rw); });
+    al.forEach(function (x) { var rw = el("div", "row"); rw.appendChild(el("span", "k", x)); rw.appendChild(el("span", "v", "알림")); tl.appendChild(rw); });
+    if (!tl.childNodes.length) tl.appendChild(el("div", "row", "열린 할 일 · 알림 없음"));
+
+    var tb = el("table"), hd = el("tr");
+    ["AI", "한도", "상태", "지금"].forEach(function (h) { hd.appendChild(el("th", "", h)); }); tb.appendChild(hd);
+    (g.ais || []).forEach(function (a) {
+      var tr = el("tr");
+      [a.name, a.ring === null ? "–" : a.ring + "%", { green: "여유", yellow: "주의", red: "거의 다 씀", gray: "모름" }[a.color] || a.color, a.line]
+        .forEach(function (v) { tr.appendChild(el("td", "", v)); });
+      tb.appendChild(tr);
+    });
+    (g.servers || []).forEach(function (s) {
+      var tr = el("tr");
+      [s.id, "CPU " + n(s.cpu) + "%", "메모리 " + n(s.mem) + "%", "디스크 " + n(s.disk) + "%"].forEach(function (v) { tr.appendChild(el("td", "", v)); });
+      tb.appendChild(tr);
+    });
+    $("tbl").replaceChildren(tb);
+  }
+
+  function tick() {
+    if (!lastAt) return;
+    var s = Math.max(0, Math.round((Date.now() - lastAt) / 1000));
+    $("ago").textContent = agoText(s) + " 갱신";
+  }
+  function load() {
+    fetch("/4ai/glance", { cache: "no-store" }).then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    }).then(function (g) {
+      last = g; lastAt = Date.parse(g.at) || Date.now();
+      $("err").hidden = true;
+      render(g); tick();
+    }).catch(function () {
+      $("err").hidden = false; $("err").textContent = last ? "연결이 끊겨 마지막 값을 보여 주는 중" : "허브에 닿지 못했다 · 잠시 뒤 다시";
+      if (!last) { $("pic").className = "ic gray"; $("pic").textContent = ICON.gray; $("ptx").textContent = "연결 안 됨"; }
+    });
+  }
+  $("tcell").addEventListener("click", function () {
+    var open = $("more").classList.toggle("open");
+    $("tcell").setAttribute("aria-expanded", open ? "true" : "false");
+  });
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) load(); });
+  load();
+  setInterval(load, 60000);
+  setInterval(tick, 15000);
+})();
+</script>
+</body>
+</html>
+`;
+
 const DASH_HTML = `<!doctype html>
 <html lang="ko">
 <head>
@@ -3277,6 +3566,7 @@ async function route(request, env) {
     }
 
     if (path === "/4ai/dash") return dashPage();
+    if (path === "/4ai/m" || path === "/m") return mPage();
     if (path === "/4ai/dash.json") return json(await buildDash(env));
 
     if (path === "/4ai/guide") {

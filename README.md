@@ -105,6 +105,9 @@ MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
 * 허브(oracle 토큰)는 `as` 로 그 AI 대신 알릴 수 있다. 개인정보는 저장 전에 `[PII:kind]` 로 치환.
 
 ### 그래프 · 미니 앱용 (2026-12-10)
+* `GET /4ai/m`(또는 `/m`) — **아이폰 스타일 첫 화면**. 다크 · 라이트 자동, 위젯 카드 · Activity 링 · 24시간 메모리 선 · 라운드 점 · 할 일 줄.
+  `/4ai/glance` 하나만 60초마다 읽는다. Safari 공유 → "홈 화면에 추가" 하면 앱처럼 전체 화면으로 열린다. 상태 색에는 늘 ✓ ! ✕ 와 숫자를 같이 붙인다.
+  "할 일" 줄을 누르면 할 일 · 알림 목록과 표로 보기(숫자 그대로)가 펼쳐진다. 자세한 것은 `/4ai/dash`.
 * `GET /4ai/glance` — **아이폰 첫 화면 한 장**(~1.7KB). 앱은 계산 없이 그리기만 한다.
   `color`(green · yellow · red) · `why` 한 줄 · `ais[]`(링 `ring` % · `color` · `current` · 한 줄 `line` · 할 일 수) ·
   `servers[]`(색 · CPU · 메모리 · 디스크 · `spark.cpu/mem` 한 시간 24칸, 빈 칸 null) · `round`(진행 · 지금 · 점 `dots` done|skipped|current|waiting) ·
