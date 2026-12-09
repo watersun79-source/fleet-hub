@@ -5,6 +5,7 @@
  *  - POST /push   (Bearer HUB_TOKEN)  각 노드가 5~10분마다 자기 상태를 밀어 넣는다(KV 기록은 노드당 9분에 한 번).
  *  - GET  /status                     모아 둔 상태 + 마지막 수신 후 경과 초.
  *  - GET  /health                     살아있는지.
+ *  - GET  /usage                      모든 AI 무료 한도 · 오라클 1·2호기 · Worker 사용량 한 장(?who=chatgpt 등). KV 쓰기 0.
  *  - GET  /keepalive                  Render 무료 웹서비스 깨우기(ping) 1회.
  *  - cron (10분마다)                  Render ping + 노드 침묵 감시(기록은 바뀔 때 · 1시간마다).
  *  - POST /mcp    (MCP)               원격 MCP 서버(JSON-RPC 2.0 Streamable HTTP).
@@ -17,7 +18,7 @@
  *   → fetch 경로 put 이 예외로 죽어 /push · POST /4ai/state 가 500(1101). 그래서
  *   · 모든 KV 쓰기는 kvPut/kvDel 로 — 실패하면 1101 대신 503 + 실제 오류 문구(detail) + retry_after_s.
  *   · 노드 기록 9분에 한 번(중요 필드가 바뀌면 바로), tick 기록은 바뀔 때 · 1시간마다, 4ai 상태는
- *     pipeline_at 만 바뀐 게시를 건너뜀(30분 심장박동), history 는 줄이 바뀔 때만, 빈 ack 는 쓰지 않음.
+ *     pipeline_at · usage 만 바뀐 게시를 건너뜀(30분 심장박동), history 는 줄이 바뀔 때만, 빈 ack 는 쓰지 않음.
  *   예산(5분 push 기준): 노드 ≈ 320 · tick ≈ 30 · 4ai ≈ 150~250 · 제출·LLM ≈ 100 → 약 600~700/일.
  */
 
@@ -193,9 +194,13 @@ function kvFailResponse(info) {
 }
 
 function sameJson(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
-function withoutPipelineAt(obj) {
+// 게시마다 바뀌지만 내용은 아닌 필드 — 같은 상태인지 볼 때 뺀다(30분 심장박동 때는 그래도 새로 쓴다).
+// usage: 허브 사용량 한 장(tools/4ai-hub/four_ai_hub/usage.py) — 숫자만 바뀐 게시로 KV 쓰기를 늘리지 않는다.
+const STATE_VOLATILE = ["pipeline_at", "usage"];
+function withoutVolatile(obj) {
   if (!obj || typeof obj !== "object") return obj;
-  const { pipeline_at: _ignored, ...rest } = obj;
+  const rest = { ...obj };
+  for (const k of STATE_VOLATILE) delete rest[k];
   return rest;
 }
 
@@ -388,6 +393,9 @@ function toolResult(payload, isError = false) {
   };
 }
 
+// get_usage · /usage 의 who 값(허브 usage.py LABELS 의 who 와 같다)
+const USAGE_WHO = ["chatgpt", "gemini", "claude", "cloudflare", "github", "neon", "kaggle", "other"];
+
 const MCP_TOOLS = [
   {
     name: "get_4ai_state",
@@ -477,12 +485,29 @@ const MCP_TOOLS = [
     title: "허브 한 장 요약(감시용)",
     description:
       "4-AI 허브 전체를 ~1KB 한 장으로 돌려준다: level(ok·warn·critical)과 이유, 호기별 생존·시험·HEAD, " +
-      "배포(build·in_sync·selfupdate), 허브 의사 코드, 파이프라인 진행, 무료 한도 사용량, 어제 하루 요약(daily). " +
+      "배포(build·in_sync·selfupdate), 허브 의사 코드, 파이프라인 진행, 무료 한도 사용량, 70% 넘은 사용량(usage_hot), 어제 하루 요약(daily). " +
       "매시 감시는 이것 하나로 충분하다 — get_4ai_state(include_full_state) · get_fleet_status 는 level 이 ok 가 아닐 때만. 인증 불필요.",
     inputSchema: {
       type: "object",
       properties: {
         include_daily: { type: "boolean", default: true, description: "false 면 어제 하루 요약(daily)을 뺀다(더 짧게)" },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: "get_usage",
+    title: "모든 AI · 서버 사용량",
+    description:
+      "무료 한도 전부(ChatGPT 칸 gpt-oss · Gemini Flash/Lite · Claude 예약 실행 · Copilot · Cloudflare Workers 요청 · KV 읽기/쓰기 · " +
+      "GitHub Models · Neon · Kaggle)의 쓴 양 / 한도 / % / 초기화 시각(KST)과 오라클 1·2호기 CPU · 메모리 · 스왑 · 디스크 · steal · " +
+      "프로세스 메모리, Worker 자체 카운터를 한 장으로 돌려준다. hot = 70% 넘은 것. tracked:false 는 아직 세지 않는 것(0 이 아니다). " +
+      "일을 나누기 전에 본다 — 많이 쓴 쪽은 피한다. 인증 불필요.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        who: { type: "string", enum: USAGE_WHO, description: "이 AI · 서비스 한도만(서버 · Worker 는 늘 함께)" },
       },
       additionalProperties: false,
     },
@@ -693,6 +718,70 @@ function briefInbox(hub, ack) {
   return { ...b, ack_received: acked, ack_hint: b.pending ? `ack_pickle_inbox {node: "${node}", seq: ${b.ack_upto}}` : null };
 }
 
+// ── 사용량(/usage · MCP get_usage) ─────────────────────────────────────────────
+// 허브가 상태와 함께 올린 usage(모든 AI 한도 · 그 호기 서버) + /push 노드 기록 + Worker 자체 카운터.
+// KV 읽기만, 쓰기 0. 세지 않는 한도는 tracked:false 로 두고 숫자를 지어내지 않는다.
+const USAGE_STALE_S = 45 * 60;   // 허브 심장박동 30분 + 여유
+const USAGE_HOT_PCT = 70;
+
+function usageItems(u) {
+  const out = [];
+  for (const i of Array.isArray(u && u.ai) ? u.ai.slice(0, 40) : []) {
+    if (!i || typeof i !== "object" || typeof i.id !== "string") continue;
+    const row = { id: i.id, who: USAGE_WHO.includes(i.who) ? i.who : "other", label: i.label ? clip(i.label, 60) : i.id,
+      tracked: i.tracked === true, limit: i.limit ?? null, window: i.window ?? null, resets_at: i.resets_at || null };
+    if (row.tracked) { row.used = i.used ?? null; row.pct = i.pct ?? null; row.state = i.state ?? null; }
+    out.push(row);
+  }
+  return out;
+}
+
+async function buildUsage(env, opts = {}) {
+  const state = opts.state !== undefined ? opts.state : await readState(env);
+  const st = opts.status || await buildStatus(env);
+  const llm = opts.llm || await llmQuota(env);
+  const u = state && state.usage && typeof state.usage === "object" ? state.usage : null;
+  const at = u && u.at ? Date.parse(u.at) : NaN;
+  const age = Number.isFinite(at) ? Math.max(0, Math.round((Date.now() - at) / 1000)) : null;
+  const who = USAGE_WHO.includes(opts.who) ? opts.who : null;
+  const all = usageItems(u);
+  const ai = who ? all.filter((i) => i.who === who) : all;
+  const hubNode = u && typeof u.node === "string" && u.node ? u.node : null;
+  const nodes = {};
+  const hot = Array.isArray(u && u.hot) ? u.hot.slice(0, 6).map((x) => clip(x, 80)) : [];
+  for (const [id, n] of Object.entries(st.nodes)) {
+    const mem = Number(n.mem_total_mb) > 0 ? Math.round((1000 * Number(n.mem_used_mb)) / Number(n.mem_total_mb)) / 10 : null;
+    const row = { ok: n.ok === true, age_s: n.age_s, cpu_pct: n.cpu_pct ?? null, mem_pct: Number.isFinite(mem) ? mem : null,
+      mem_total_mb: n.mem_total_mb ?? null, disk_pct: n.disk_pct ?? null, load1: n.load1 ?? null,
+      uptime_d: Number(n.uptime_s) > 0 ? Math.round(Number(n.uptime_s) / 8640) / 10 : null };
+    nodes[id] = row;
+    if (id === hubNode) continue;   // 허브 호기의 메모리 · 디스크는 허브 hot 에 이미 있다
+    if (typeof row.mem_pct === "number" && row.mem_pct >= 85) hot.push(`${id} mem ${Math.round(row.mem_pct)}%`);
+    if (typeof row.disk_pct === "number" && row.disk_pct >= 85) hot.push(`${id} disk ${Math.round(row.disk_pct)}%`);
+  }
+  if (llm.cap > 0 && (100 * llm.used) / llm.cap >= USAGE_HOT_PCT) hot.push(`worker_llm ${llm.used}/${llm.cap}`);
+  const out = {
+    ok: true, hub: HUB_URL, now: st.now, at: u ? u.at ?? null : null, age_s: age,
+    stale: age === null || age > USAGE_STALE_S, node: hubNode,
+    hot,
+    ai,
+    untracked: all.filter((i) => !i.tracked).length,
+    server: u && u.server && typeof u.server === "object" ? u.server : null,
+    nodes,
+    worker: {
+      llm: { day: llm.day, used: llm.used, cap: llm.cap },
+      kv_last_error: lastKvError ? { ts: lastKvError.ts, op: lastKvError.op, quota: lastKvError.quota } : null,
+      render_age_s: st.render ? st.render.last_ok_age_s ?? null : null,
+    },
+    cloudflare: u && u.cloudflare && typeof u.cloudflare === "object" ? u.cloudflare : null,
+    note: "tracked:false = 아직 세지 않음(0 이 아니다) · pct = used/limit · resets_at 은 KST · " +
+      "Cloudflare 수는 읽기 전용 분석 토큰(CF_ANALYTICS_TOKEN)이 오라클에 있을 때만",
+  };
+  if (who) out.who = who;
+  if (!u) out.why = "no_usage_yet";   // 허브가 아직 usage 를 올리지 않았다(배포 전)
+  return out;
+}
+
 async function buildBrief(env, includeDaily = true, preState, preStatus) {
   const st = preStatus || await buildStatus(env);
   const state = preState !== undefined ? preState : await readState(env);
@@ -747,6 +836,8 @@ async function buildBrief(env, includeDaily = true, preState, preStatus) {
     out.relay.selftest = { render: one(stest.render), kaggle: one(stest.kaggle),
       at: (stest.render && stest.render.at) || (stest.kaggle && stest.kaggle.at) || null };
   }
+  const usage = state && state.usage && typeof state.usage === "object" ? state.usage : null;
+  out.usage_hot = usage && Array.isArray(usage.hot) ? usage.hot.slice(0, 4).map((x) => clip(x, 60)) : null;
   if (includeDaily) out.daily = hub.daily ?? null;
   return out;
 }
@@ -852,6 +943,7 @@ async function mcpCallTool(name, args, request, env) {
     case "get_4ai_guide": return await toolGet4aiGuide(env);
     case "get_fleet_status": return await toolGetFleetStatus(args, env);
     case "get_4ai_brief": return await toolGet4aiBrief(args, env);
+    case "get_usage": return toolResult(await buildUsage(env, { who: typeof args.who === "string" ? args.who : null }));
     case "submit_4ai_turn": return await toolSubmit4aiTurn(args, request, env);
     case "ack_pickle_inbox": return await toolAckPickleInbox(args, request, env);
     case "browse": return await toolBrowse(args, request, env);
@@ -885,6 +977,7 @@ async function mcpOne(msg, request, env) {
           "감시만 할 때는 get_4ai_brief 하나(호기 생존·시험, 배포, 허브 의사 코드, 한도, 어제 하루 요약, 자가 치유 auto_healed, " +
           "피클 인수인계 pickle_inbox)로 충분하다. pickle_inbox 를 읽었으면 ack_pickle_inbox {node, seq: ack_upto} 로 받는다. " +
           "대화 시작 때 get_shared_memory 로 공용 기억을 읽고, 사용자의 새 지시 · 결정은 remember 로 남긴다. " +
+          "모든 AI 무료 한도 · 서버 사용량은 get_usage(70% 넘은 것은 hot) — 많이 쓴 쪽에는 일을 덜 준다. " +
           "웹 확인은 browse(find 로 필요한 줄만) — 원격 브라우저 화면보다 한도를 훨씬 덜 쓴다. " +
           "무거운 일은 직접 하지 말고 나눈다: JS 앱 · 클릭 = browse(mode render, 오라클 Chromium), " +
           "계산 · 학습 · 대량 처리(GPU 포함) = kaggle, 사람이 열어야 하는 노트북(구글 로그인 · 드라이브 · 대화형 GPU) = 코랩 링크 " +
@@ -1088,6 +1181,7 @@ async function buildDash(env) {
     const mem = Number(n.mem_total_mb) > 0 ? Math.round((1000 * Number(n.mem_used_mb)) / Number(n.mem_total_mb)) / 10 : null;
     nodeDetail[id] = { mem_pct: Number.isFinite(mem) ? mem : null, load1: n.load1 ?? null, workers_ok: n.workers_ok ?? null };
   }
+  const llm = await llmQuota(env);
   const history = (await fouraiHistory(env)).slice(0, DASH_HISTORY).map((h) => ({
     round_id: h.round_id ?? null, at: h.at ?? null, reward: h.reward ?? null, quorum: h.quorum ?? null,
   }));
@@ -1103,7 +1197,8 @@ async function buildDash(env) {
     node_detail: nodeDetail,
     heal: hub.heal && typeof hub.heal === "object" ? hub.heal : null,
     history,
-    llm: await llmQuota(env),
+    llm,
+    usage: await buildUsage(env, { state, status: st, llm }),
   };
 }
 
@@ -1222,9 +1317,10 @@ footer a { color: var(--accent); text-decoration: none; }
   <section class="card" aria-label="4-AI 라운드"><h2>4-AI 라운드</h2><div id="round"></div></section>
   <section class="card" aria-label="오라클 1·2호기"><h2>오라클 1·2호기</h2><div id="nodes"></div></section>
   <section class="card" aria-label="오늘 무료 몫"><h2>오늘 무료 몫 소진율 <span class="sub">· 눈금 = 오늘 지난 시간</span></h2><div id="quota"></div></section>
+  <section class="card" aria-label="사용량"><h2>사용량 · 모든 AI · 서버 <span class="sub">· 70% 넘으면 노랑</span></h2><div id="usage"></div></section>
   <section class="card" aria-label="자가 치유"><h2>자가 치유 (최근 24시간)</h2><div id="heal"></div></section>
   <section class="card" aria-label="피클 인수인계"><h2>피클 인수인계</h2><div id="inbox"></div></section>
-  <footer><a href="/4ai/brief">brief JSON</a> · <a href="/4ai/dash.json">dash JSON</a> · <a href="/status">status</a> · 60초마다 갱신</footer>
+  <footer><a href="/4ai/brief">brief JSON</a> · <a href="/4ai/dash.json">dash JSON</a> · <a href="/usage">usage JSON</a> · <a href="/status">status</a> · 60초마다 갱신</footer>
 </main>
 <script>
 (function () {
@@ -1422,6 +1518,41 @@ footer a { color: var(--accent); text-decoration: none; }
     }
   }
 
+  var WINDOW = { day_utc: "하루(UTC)", day_pt: "하루(PT)", day_kst: "하루(KST)", week_utc: "주", month_utc: "달" };
+  var PROC = { relay_worker: "중계", gemini_worker: "Gemini 워커", chromium: "Chromium", copilot: "Copilot", hub_round: "허브 회차" };
+  function renderUsage(d) {
+    var box = document.getElementById("usage");
+    box.textContent = "";
+    var u = d.usage;
+    if (!u || !u.ai || !u.ai.length) { add(box, el("div", "empty", "허브가 아직 사용량을 올리지 않았다(배포 전)")); return; }
+    var shown = d.quota_detail || {};
+    add(box, el("p", "q", "허브 기록 " + ago(u.age_s) + (u.node ? " · " + u.node : "") + (u.stale ? " · 오래됨" : "")));
+    if (u.hot && u.hot.length) {
+      var hc = el("div", "chips");
+      u.hot.forEach(function (h) { add(hc, add(el("span", "chip"), badge("warning", "!", "70% 넘음", true), el("span", "", h))); });
+      add(box, hc);
+    }
+    var rest = [];
+    u.ai.forEach(function (i) {
+      if (!i.tracked) { rest.push(i.label); return; }
+      if (shown[i.id]) return;   // 위 '오늘 무료 몫' 카드에 이미 있다
+      var pct = typeof i.pct === "number" ? i.pct : 0;
+      var sev = i.state === "resting" || pct >= 95 ? "critical" : pct >= 70 ? "warning" : "accent";
+      var reset = i.resets_at ? String(i.resets_at).slice(5, 16).replace("T", " ") : "";
+      add(box, meter(i.label, i.used || 0, i.limit || 0, { sev: sev, stack: true, fig: i.used + " / " + i.limit,
+        sub: pct + "% · " + (WINDOW[i.window] || i.window || ""), title: i.label + " · 초기화 " + reset + " KST" }));
+    });
+    var s = u.server || {};
+    var srv = el("div", "kv");
+    [["스왑", s.swap_pct, "%"], ["steal", s.steal_pct, "%"], ["디스크 여유", s.disk_free_gb, "GB"], ["메모리 여유", s.mem_avail_mb, "MB"]]
+      .forEach(function (x) { if (typeof x[1] === "number") add(srv, add(el("span", "", x[0] + " "), el("b", "", x[1] + x[2]))); });
+    var procs = s.procs_mb || {};
+    Object.keys(procs).forEach(function (k) { add(srv, add(el("span", "chip"), el("span", "", (PROC[k] || k) + " " + procs[k] + "MB"))); });
+    if (srv.childNodes.length) add(box, srv);
+    if (rest.length) add(box, el("div", "hint", "미측정(0 아님): " + rest.join(" · ")));
+    if (u.cloudflare && u.cloudflare.error) add(box, el("div", "hint", "Cloudflare 분석 오류: " + u.cloudflare.error));
+  }
+
   function healName(code) { return HEAL[code] || code; }
   function actionName(a) {
     a = String(a || "");
@@ -1487,7 +1618,7 @@ footer a { color: var(--accent); text-decoration: none; }
   var timer = null;
   function load() {
     fetch("/4ai/dash.json", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (d) {
-      renderHero(d); renderRound(d); renderNodes(d); renderQuota(d); renderHeal(d); renderInbox(d);
+      renderHero(d); renderRound(d); renderNodes(d); renderQuota(d); renderUsage(d); renderHeal(d); renderInbox(d);
       document.getElementById("updated").textContent = "갱신 " + kstFmt.format(new Date()) + " KST";
     }).catch(function (e) {
       var u = document.getElementById("updated");
@@ -2068,7 +2199,8 @@ async function toolKaggle(args, request, env) {
 const MEMORY_SETUP = `# 4-AI 공용 기억 — 앱 연결
 
 읽기(인증 없음): ${HUB_URL}/memory  (?q=검색어)
-MCP: ${HUB_URL}/mcp  — get_shared_memory · remember · browse · kaggle
+MCP: ${HUB_URL}/mcp  — get_shared_memory · remember · browse · kaggle · get_usage
+사용량(인증 없음): ${HUB_URL}/usage  — 모든 AI 무료 한도 · 서버
 
 ## 앱별 지침에 넣을 문장(ChatGPT 맞춤 지침 · Gemini Gem · Claude 프로젝트 지침)
 대화를 시작하면 ${HUB_URL}/memory 를 먼저 읽고 그 기억대로 답한다.
@@ -2085,6 +2217,7 @@ async function route(request, env) {
     if (path === "/health") return json({ ok: true, ts: nowSec(), kv_last_error: lastKvError });
     if (path === "/status") return json(await buildStatus(env));
     if (path === "/4ai/brief") return json(await buildBrief(env, url.searchParams.get("daily") !== "0"));
+    if (path === "/usage" || path === "/4ai/usage") return json(await buildUsage(env, { who: url.searchParams.get("who") }));
     if (path === "/push") {
       if (request.method !== "POST") return json({ error: "use POST" }, 405);
       return handlePush(request, env);
@@ -2184,7 +2317,7 @@ async function route(request, env) {
         const prevAt = prevState && prevState.pipeline_at ? Date.parse(prevState.pipeline_at) : NaN;
         const recent = Number.isFinite(prevAt) && Date.now() - prevAt >= 0 && Date.now() - prevAt < STATE_HEARTBEAT_S * 1000;
         let stored = false;
-        if (!(prevState && recent && sameJson(withoutPipelineAt(prevState), withoutPipelineAt(state)))) {
+        if (!(prevState && recent && sameJson(withoutVolatile(prevState), withoutVolatile(state)))) {
           await kvPut(env, "4ai:state", JSON.stringify(state).slice(0, FOURAI_STATE_MAX));
           stored = true;
         }

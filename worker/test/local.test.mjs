@@ -225,13 +225,14 @@ check("mcp OPTIONS 204 + CORS", r.status === 204 && r.headers.get("access-contro
 
 r = await worker.fetch(new Request(base + "/mcp"), fenv);
 j = await r.json();
-check("mcp GET 안내(200, 405 아님)", r.status === 200 && String(j.transport).includes("streamable") && j.tools.length === 10, JSON.stringify(j).slice(0, 300));
-check("mcp GET 10도구 이름", j.tools.map((t) => t.name).join(",") === "get_4ai_state,get_4ai_guide,get_fleet_status,submit_4ai_turn,get_4ai_brief,ack_pickle_inbox,browse,get_shared_memory,remember,kaggle");
+check("mcp GET 안내(200, 405 아님)", r.status === 200 && String(j.transport).includes("streamable") && j.tools.length === 11, JSON.stringify(j).slice(0, 300));
+check("mcp GET 11도구 이름", j.tools.map((t) => t.name).join(",") === "get_4ai_state,get_4ai_guide,get_fleet_status,submit_4ai_turn,get_4ai_brief,get_usage,ack_pickle_inbox,browse,get_shared_memory,remember,kaggle");
 
 r = await mcpPost(rpc(1, "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "0" } }));
 j = await r.json();
 check("mcp initialize 2025-03-26 에코", j.result && j.result.protocolVersion === "2025-03-26", JSON.stringify(j).slice(0, 300));
 check("mcp initialize serverInfo/capabilities", j.result.serverInfo.name === "pickle-fleet-hub" && !!j.result.capabilities.tools && typeof j.result.instructions === "string");
+check("mcp initialize 안내에 get_usage", j.result.instructions.includes("get_usage"));
 check("mcp initialize CORS", r.headers.get("access-control-allow-origin") === "*" && r.headers.get("content-type").includes("application/json"));
 
 r = await mcpPost(rpc(2, "initialize", { protocolVersion: "2024-11-05", capabilities: {} }));
@@ -246,7 +247,7 @@ check("mcp notifications/initialized 202 본문없음", r.status === 202 && (awa
 
 r = await mcpPost(rpc(4, "tools/list"));
 j = await r.json();
-check("mcp tools/list 10개", j.result.tools.length === 10);
+check("mcp tools/list 11개", j.result.tools.length === 11);
 check("mcp tools/list 스키마", j.result.tools.every((t) => t.name && t.description && t.inputSchema && t.inputSchema.type === "object"));
 check("mcp submit 도구는 token 인자", JSON.stringify(j.result.tools.find((t) => t.name === "submit_4ai_turn").inputSchema).includes("token"));
 
@@ -402,6 +403,58 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   if (savedAck === null) fenv.FLEET_KV._m.delete("4ai:pickle_ack"); else await fenv.FLEET_KV.put("4ai:pickle_ack", savedAck);
 }
 
+// 사용량 — /usage · MCP get_usage · brief usage_hot · 대시보드 usage(KV 쓰기 0)
+{
+  const saved = await fenv.FLEET_KV.get("4ai:state");
+  const item = (id, who, used, limit, extra = {}) => ({ id, who, label: id, window: "day_utc", resets_at: "2026-12-10T09:00+09:00",
+    tracked: true, limit, used, pct: Math.round((100 * used) / limit), state: "green", ...extra });
+  await fenv.FLEET_KV.put("4ai:state", JSON.stringify({
+    round_id: "r-usage", pipeline_at: new Date().toISOString(), hub: {},
+    usage: {
+      at: new Date(Date.now() - 5 * 60 * 1000).toISOString(), node: "h1",
+      ai: [item("workers_ai_gpt_oss", "chatgpt", 21, 30), item("gemini_flash", "gemini", 3, 18),
+           item("cf_kv_writes", "cloudflare", 450, 900),
+           { id: "kaggle_gpu_hours", who: "kaggle", label: "Kaggle GPU 시간", window: "week_utc", resets_at: "", tracked: false, limit: 27 }],
+      server: { mem_total_mb: 954, mem_avail_mb: 120, mem_pct: 87.4, swap_pct: 12, disk_pct: 61, steal_pct: 22.5, procs_mb: { relay_worker: 80 } },
+      hot: ["mem 87%", "workers_ai_gpt_oss 21/30 (70%)"],
+      cloudflare: { day: "2026-12-09", requests: 4000, kv: { read: 10, write: 450 } },
+    },
+  }));
+  const w0 = fenv.FLEET_KV._m.size;
+  r = await worker.fetch(new Request(base + "/usage"), fenv);
+  j = await r.json();
+  check("/usage 200 · 모든 한도 · 미측정은 숫자 없음", r.status === 200 && j.ai.length === 4 && j.untracked === 1 &&
+    j.ai[3].tracked === false && !("used" in j.ai[3]) && j.ai[0].used === 21 && j.ai[0].pct === 70, JSON.stringify(j.ai));
+  check("/usage 서버 · 호기 · Worker · Cloudflare", j.server.steal_pct === 22.5 && j.node === "h1" && "h1" in j.nodes &&
+    typeof j.worker.llm.used === "number" && j.cloudflare.kv.write === 450 && j.stale === false && j.age_s >= 290, JSON.stringify(j).slice(0, 400));
+  check("/usage hot 은 허브 것 그대로", j.hot[0] === "mem 87%" && j.hot.includes("workers_ai_gpt_oss 21/30 (70%)"), JSON.stringify(j.hot));
+  r = await worker.fetch(new Request(base + "/usage?who=gemini"), fenv);
+  j = await r.json();
+  check("/usage?who=gemini 만", j.who === "gemini" && j.ai.length === 1 && j.ai[0].id === "gemini_flash" && !!j.server, JSON.stringify(j.ai));
+  r = await worker.fetch(new Request(base + "/4ai/usage?who=bogus"), fenv);
+  j = await r.json();
+  check("/4ai/usage 모르는 who 는 전체", !("who" in j) && j.ai.length === 4);
+  r = await mcpPost(rpc(50, "tools/call", { name: "get_usage", arguments: { who: "cloudflare" } }));
+  j = await r.json();
+  check("mcp get_usage", j.result && !j.result.isError && j.result.structuredContent.ai.length === 1 &&
+    j.result.structuredContent.ai[0].id === "cf_kv_writes", JSON.stringify(j).slice(0, 300));
+  r = await worker.fetch(new Request(base + "/4ai/brief"), fenv);
+  j = await r.json();
+  check("brief usage_hot", Array.isArray(j.usage_hot) && j.usage_hot[0] === "mem 87%", JSON.stringify(j.usage_hot));
+  r = await worker.fetch(new Request(base + "/4ai/dash.json"), fenv);
+  j = await r.json();
+  check("/4ai/dash.json usage", j.usage && j.usage.ai.length === 4 && j.usage.server.mem_pct === 87.4, JSON.stringify(Object.keys(j)));
+  r = await worker.fetch(new Request(base + "/4ai/dash"), fenv);
+  const html = await r.text();
+  check("/4ai/dash 사용량 카드", html.includes('id="usage"') && html.includes("renderUsage(d)") && !html.includes("innerHTML"));
+  check("사용량 읽기는 KV 쓰기 0", fenv.FLEET_KV._m.size === w0);
+  await fenv.FLEET_KV.put("4ai:state", JSON.stringify({ round_id: "r-none", pipeline_at: new Date().toISOString() }));
+  r = await worker.fetch(new Request(base + "/usage"), fenv);
+  j = await r.json();
+  check("/usage 허브 usage 없으면 why", j.ok && j.why === "no_usage_yet" && j.ai.length === 0 && j.stale === true && !!j.nodes.h1);
+  if (saved === null) fenv.FLEET_KV._m.delete("4ai:state"); else await fenv.FLEET_KV.put("4ai:state", saved);
+}
+
 // submit_4ai_turn — 토큰 없음 → isError
 r = await mcpPost(rpc(10, "tools/call", { name: "submit_4ai_turn", arguments: { agent: "claude", claims: [{ key: "k", text: "v" }] } }));
 j = await r.json();
@@ -444,7 +497,7 @@ j = await r.json();
 check("mcp 잘못된 JSON -32700", j.error && j.error.code === -32700);
 r = await mcpPost([rpc(16, "ping"), rpc(17, "tools/list")]);
 j = await r.json();
-check("mcp 배치 2건", Array.isArray(j) && j.length === 2 && j[0].result && j[1].result.tools.length === 10);
+check("mcp 배치 2건", Array.isArray(j) && j.length === 2 && j[0].result && j[1].result.tools.length === 11);
 r = await worker.fetch(new Request(base + "/mcp/", { method: "POST", headers: MCPH, body: JSON.stringify(rpc(18, "ping")) }), fenv);
 check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result !== undefined);
 
@@ -609,6 +662,9 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     r = await postState(s4, { ...st, pipeline_at: iso(fake) });
     j = await r.json();
     check("pipeline_at 만 바뀐 게시는 쓰지 않음", !j.stored && !j.history_stored && s4.FLEET_KV.puts === 2, JSON.stringify(j));
+    r = await postState(s4, { ...st, usage: { at: iso(fake), hot: ["mem 90%"] }, pipeline_at: iso(fake) });
+    j = await r.json();
+    check("usage 만 바뀐 게시도 쓰지 않음(KV 쓰기 아낌)", !j.stored && s4.FLEET_KV.puts === 2, JSON.stringify(j));
     r = await postState(s4, { ...st, pipeline: { progress: "1/4" }, pipeline_at: iso(fake) });
     j = await r.json();
     check("진행이 바뀌면 state 만 씀(history 줄은 그대로)", j.stored && !j.history_stored && s4.FLEET_KV.puts === 3, JSON.stringify(j));
