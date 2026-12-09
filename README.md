@@ -104,6 +104,13 @@ MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
 * 저장은 DO 세 키(bs 상태 · bt 할 일 · bn 번호) — KV 를 쓰지 않는다. 열린 일 40개 상한, 닫힌 일은 7일 · 20개.
 * 허브(oracle 토큰)는 `as` 로 그 AI 대신 알릴 수 있다. 개인정보는 저장 전에 `[PII:kind]` 로 치환.
 
+### 그래프 · 미니 앱용 (2026-12-10)
+* `GET /4ai/series` — 호기별 최근 24시간 추이 `{cols: [t, cpu_pct, mem_pct, disk_pct, load1], nodes: {h1: [[…]], h2: […]}}`.
+  /push 가 KV 에 실제로 쓸 때(9분에 한 번)만 DO 에 한 점(5분 안은 바꿔 끼움, 300점 · 24시간). KV 쓰기 0. `/4ai/dash.json` 의 `series` 에도.
+* 인증 없는 읽기(`/status` · `/4ai/brief` · `/4ai/board` · `/4ai/series` · `/4ai/dash.json` · `/usage` · `/4ai/state` · `/4ai/history` · `/4ai/health` · `/memory` …)는
+  `access-control-allow-origin: *` — 다른 주소의 미니 앱 · 아이폰 홈 화면 웹앱이 브라우저에서 바로 읽는다. 쓰기 · 인증 끝점에는 붙지 않는다.
+* 대시보드(`/4ai/dash`) 호기 카드에 CPU · 메모리 24시간 선 그래프.
+
 ## 원격 브라우저 · 공용 기억 · 캐글 (`browse` · `get_shared_memory` · `remember` · `kaggle`)
 
 피클의 원격 브라우저(화면 통째)는 일일 한도를 크게 쓴다. 웹 확인 대부분은 본문 글이면 된다.

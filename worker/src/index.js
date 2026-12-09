@@ -232,6 +232,30 @@ async function fouraiSubmit(authHeader, body, env) {
   return { status: 200, body: { ok: true, submission_id: subId, agent, queued: true } };
 }
 
+// ── 24시간 추이(그래프용) — 기록이 KV 에 실제로 쓰일 때만(9분에 한 번) DO 저장소에 한 점. KV 쓰기 0 ──
+// 2026-12-10 사용자: 아이폰에서 한눈에 보는 그래프 대시보드(피클 미니 앱). 점 = [초, CPU%, 메모리%, 디스크%, load1].
+const SERIES_KEEP_S = 24 * 3600;
+const SERIES_MAX = 300;
+const SERIES_MIN_GAP_S = 300;
+function seriesPoint(rec) {
+  const num = (v) => (Number.isFinite(Number(v)) && v !== null && v !== "" ? Math.round(Number(v) * 10) / 10 : null);
+  const mem = Number(rec.mem_total_mb) > 0 ? (100 * Number(rec.mem_used_mb)) / Number(rec.mem_total_mb) : null;
+  return [rec.recv_ts, num(rec.cpu_pct), num(mem), num(rec.disk_pct), num(rec.load1)];
+}
+async function seriesAdd(env, id, rec) {
+  if (!env.RELAY) return;
+  try { await relayCall(env, "/series/add", { node: id, p: seriesPoint(rec) }); } catch (_) { /* 그래프는 덤 — 기록을 막지 않는다 */ }
+}
+async function readSeries(env) {
+  if (!env.RELAY) return null;
+  try {
+    const r = await relayCall(env, "/series");
+    return r && r.ok ? r : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 async function handlePush(request, env) {
   if (!tokenOk(request.headers.get("authorization"), env.HUB_TOKEN)) {
     return json({ error: "unauthorized" }, 401);
@@ -256,6 +280,7 @@ async function handlePush(request, env) {
     }
   }
   await kvPut(env, `node:${id}`, JSON.stringify(record));
+  await seriesAdd(env, id, record);
 
   const ids = await nodeIds(env);
   if (!ids.includes(id)) {
@@ -1512,6 +1537,7 @@ async function buildDash(env) {
     llm,
     usage: await buildUsage(env, { state, status: st, llm }),
     board: await buildBoard(env, { state, status: st, board: rawBoard, brief }),
+    series: await readSeries(env),
   };
 }
 
@@ -1587,6 +1613,10 @@ header h1 { font-size: 34px; line-height: 1.15; font-weight: 700; margin: 8px 0 
 .node-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
 .node-head .title { font-weight: 600; }
 .node-head .meta { margin-left: auto; font-size: 12px; color: var(--ink-2); }
+.spark { display: block; width: 100%; height: 46px; margin-top: 8px; }
+.spark .cpu { stroke: var(--accent); } .spark .mem { stroke: var(--good); }
+.spark-legend { font-size: 11px; color: var(--ink-2); display: flex; gap: 10px; }
+.spark-legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 4px; }
 .meter-row { display: grid; grid-template-columns: 7.5em 1fr 5.5em; gap: 10px; align-items: center; margin: 7px 0; font-size: 13px; }
 .meter-row .lbl { color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .meter-row .fig { text-align: right; font-variant-numeric: tabular-nums; color: var(--ink); }
@@ -1803,8 +1833,45 @@ footer a { color: var(--accent); text-decoration: none; }
         add(el("span", "chip"), badge(tests[0], tests[1], tests[2], true), el("span", "", tests[2])),
         n.head ? add(el("span", "chip"), el("span", "", "HEAD " + n.head)) : null,
         typeof x.load1 === "number" ? add(el("span", "chip"), el("span", "", "load " + x.load1)) : null));
+      var pts = d.series && d.series.nodes ? d.series.nodes[id] : null;
+      if (pts && pts.length >= 2) {
+        add(row, spark(pts));
+        var legend = el("div", "spark-legend");
+        var c1 = el("i"); c1.style.background = "var(--accent)";
+        var c2 = el("i"); c2.style.background = "var(--good)";
+        add(legend, add(el("span"), c1, el("span", "", "CPU")), add(el("span"), c2, el("span", "", "메모리")),
+          el("span", "", "최근 " + Math.round((pts[pts.length - 1][0] - pts[0][0]) / 3600) + "시간"));
+        add(row, legend);
+      }
       add(box, row);
     });
+  }
+
+  // 24시간 추이(0~100%) — CPU · 메모리 두 줄. 점 = [초, CPU, 메모리, 디스크, load1]
+  function spark(pts) {
+    var NS = "http://www.w3.org/2000/svg", W = 300, H = 46;
+    var svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("class", "spark");
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", "최근 CPU · 메모리 추이");
+    var t0 = pts[0][0], t1 = pts[pts.length - 1][0] || t0 + 1;
+    [[1, "cpu"], [2, "mem"]].forEach(function (k) {
+      var d = pts.filter(function (p) { return typeof p[k[0]] === "number"; }).map(function (p) {
+        var x = ((p[0] - t0) / Math.max(1, t1 - t0)) * W, y = H - 2 - (Math.max(0, Math.min(100, p[k[0]])) / 100) * (H - 4);
+        return x.toFixed(1) + "," + y.toFixed(1);
+      });
+      if (d.length < 2) return;
+      var pl = document.createElementNS(NS, "polyline");
+      pl.setAttribute("points", d.join(" "));
+      pl.setAttribute("fill", "none");
+      pl.setAttribute("stroke-width", "2");
+      pl.setAttribute("vector-effect", "non-scaling-stroke");
+      pl.setAttribute("class", k[1]);
+      svg.appendChild(pl);
+    });
+    return svg;
   }
 
   function renderQuota(d) {
@@ -2103,6 +2170,8 @@ export class BrowserRelay {
       if (url.pathname === "/note") return json(await this.addNote(body || {}));
       if (url.pathname === "/notes") return json(await this.notes(body || {}));
       if (url.pathname === "/board") return json(await this.board());
+      if (url.pathname === "/series") return json(await this.series());
+      if (url.pathname === "/series/add") return json(await this.seriesAdd(body || {}));
       if (url.pathname === "/board/post") return json(await this.boardPost(body || {}));
       if (url.pathname === "/status") return json(await this.status());
     } catch (e) {
@@ -2305,6 +2374,29 @@ export class BrowserRelay {
       if (n && !n.delivered) pend.push(n);
     }
     if (pend.length) { try { ws.send(JSON.stringify({ type: "memory", notes: pend.slice(-20) })); } catch (_) { /* 다음 hello 에 */ } }
+  }
+
+  // ── 24시간 추이: 호기별 한 키(s:h1 · s:h2) ──
+  async seriesAdd(body) {
+    const node = String(body.node || "");
+    const p = Array.isArray(body.p) ? body.p.slice(0, 5).map((v) => (Number.isFinite(Number(v)) && v !== null ? Number(v) : null)) : null;
+    if (!/^[a-z0-9_-]{1,24}$/.test(node) || !p || !p[0]) return { ok: false, error: "bad_point" };
+    let pts = (await this.state.storage.get("s:" + node)) || [];
+    const last = pts[pts.length - 1];
+    if (last && p[0] - last[0] < SERIES_MIN_GAP_S) pts[pts.length - 1] = p;   // 5분 안이면 바꿔 끼운다
+    else pts.push(p);
+    pts = pts.filter((x) => p[0] - x[0] <= SERIES_KEEP_S).slice(-SERIES_MAX);
+    await this.state.storage.put("s:" + node, pts);
+    const idx = (await this.state.storage.get("sidx")) || [];
+    if (!idx.includes(node)) { idx.push(node); await this.state.storage.put("sidx", idx.slice(-8)); }
+    return { ok: true, node, points: pts.length };
+  }
+
+  async series() {
+    const idx = (await this.state.storage.get("sidx")) || [];
+    const nodes = {};
+    for (const n of idx) nodes[n] = (await this.state.storage.get("s:" + n)) || [];
+    return { ok: true, cols: ["t", "cpu_pct", "mem_pct", "disk_pct", "load1"], nodes };
   }
 
   // ── 협업 판: AI 가 스스로 알린 상태(bs) · 할 일(bt) · 다음 번호(bn). KV 가 아니라 DO 저장소 세 키 ──
@@ -3005,6 +3097,10 @@ async function route(request, env) {
     if (path === "/health") return json({ ok: true, ts: nowSec(), kv_last_error: lastKvError });
     if (path === "/status") return json(await buildStatus(env));
     if (path === "/4ai/brief") return json(await buildBrief(env, url.searchParams.get("daily") !== "0"));
+    if (path === "/4ai/series") {
+      const sr = await readSeries(env);
+      return json(sr || { ok: false, error: "relay_not_deployed" }, sr ? 200 : 503);
+    }
     if (path === "/4ai/board" || path === "/board") {
       if (request.method === "POST") {
         const raw = await request.text();
@@ -3215,10 +3311,20 @@ async function route(request, env) {
     return json({ error: "not_found" }, 404);
 }
 
+// 인증 없는 읽기 끝점 — 다른 주소의 앱(피클 미니 앱 · 아이폰 홈 화면 웹앱)이 브라우저에서 바로 읽게 CORS 를 연다.
+// 쿠키 · 인증 헤더는 쓰지 않으므로 * 로 충분하다(쓰기 · 인증 끝점은 그대로).
+const PUBLIC_READ = new Set(["/status", "/4ai/brief", "/4ai/board", "/board", "/4ai/series", "/4ai/dash.json", "/usage", "/4ai/usage",
+  "/4ai/state", "/4ai/history", "/4ai/health", "/memory", "/relay/status", "/last-tick"]);
+
 export default {
   async fetch(request, env) {
     try {
-      return await route(request, env);
+      const res = await route(request, env);
+      if (request.method === "GET") {
+        const path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
+        if (PUBLIC_READ.has(path)) { try { res.headers.set("access-control-allow-origin", "*"); } catch (_) { /* 불변 헤더 */ } }
+      }
+      return res;
     } catch (e) {
       // 예외를 Cloudflare 1101 로 흘리지 않는다 — 원인 문구를 돌려줘 호기 로그만으로 가를 수 있게.
       if (e instanceof KvWriteError) return kvFailResponse(e.info);
