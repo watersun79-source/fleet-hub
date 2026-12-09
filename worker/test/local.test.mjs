@@ -225,8 +225,8 @@ check("mcp OPTIONS 204 + CORS", r.status === 204 && r.headers.get("access-contro
 
 r = await worker.fetch(new Request(base + "/mcp"), fenv);
 j = await r.json();
-check("mcp GET 안내(200, 405 아님)", r.status === 200 && String(j.transport).includes("streamable") && j.tools.length === 14, JSON.stringify(j).slice(0, 300));
-check("mcp GET 14도구 이름", j.tools.map((t) => t.name).join(",") === "get_4ai_state,get_4ai_guide,get_fleet_status,submit_4ai_turn,get_4ai_brief,get_usage,report_usage,ack_pickle_inbox,browse,get_shared_memory,remember,kaggle,get_board,update_board");
+check("mcp GET 안내(200, 405 아님)", r.status === 200 && String(j.transport).includes("streamable") && j.tools.length === 15, JSON.stringify(j).slice(0, 300));
+check("mcp GET 15도구 이름", j.tools.map((t) => t.name).join(",") === "get_4ai_state,get_4ai_guide,get_fleet_status,submit_4ai_turn,get_4ai_brief,get_usage,report_usage,ack_pickle_inbox,browse,get_shared_memory,remember,kaggle,get_board,pair_app,update_board");
 
 r = await mcpPost(rpc(1, "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "0" } }));
 j = await r.json();
@@ -248,7 +248,7 @@ check("mcp notifications/initialized 202 본문없음", r.status === 202 && (awa
 
 r = await mcpPost(rpc(4, "tools/list"));
 j = await r.json();
-check("mcp tools/list 14개", j.result.tools.length === 14);
+check("mcp tools/list 15개", j.result.tools.length === 15);
 check("mcp tools/list 스키마", j.result.tools.every((t) => t.name && t.description && t.inputSchema && t.inputSchema.type === "object"));
 check("mcp submit 도구는 token 인자", JSON.stringify(j.result.tools.find((t) => t.name === "submit_4ai_turn").inputSchema).includes("token"));
 
@@ -468,6 +468,12 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
       mh.includes('fetch("/4ai/glance"') && !mh.includes("/4ai/dash.json") && mh.includes("prefers-color-scheme: light") &&
       mh.includes('id="res"') && mh.includes("data-reset") && mh.includes("최근 결론") && mh.includes("원격 브라우저") && mh.includes("a.work") && !mh.includes("function spark") &&
       /ICON = \{ green: "(✓|\\u2713)", yellow: "!", red: "(✕|\\u2715)"/.test(mh) && !mh.includes("innerHTML") && mh.includes('href="/4ai/dash"'), `${r.status} ${mh.length}`);
+    // 2026-12-10 사용자: 라운드 칸은 빼고 · 피클에게 통합 일 · AI 하나에 단독 일 · 누르면 자세히
+    check(`${pth} 맡기기 · 상세 시트`, !mh.includes('id="round"') && !mh.includes("라운드 ") && mh.includes('id="ask"') && mh.includes("피클에게 통합 일 맡기기") &&
+      mh.includes('<dialog class="sheet"') && mh.includes("단독으로 맡기기") && mh.includes('kind = "ask"') && mh.includes("pay.owner = o.owner") &&
+      mh.includes('fetch("/4ai/board", { method: "POST"') && mh.includes('authorization: "Bearer " + tokGet()') && mh.includes('fetch("/4ai/pair"') &&
+      mh.includes('getJSON("/4ai/state")') && mh.includes("_s === 401") && mh.includes("앱 연결 코드 줘") && mh.includes("function openAI") &&
+      mh.includes("function openRes") && mh.includes("function openTasks") && mh.includes("function openSrv"));
   }
   check("사용량 읽기는 KV 쓰기 0", fenv.FLEET_KV._m.size === w0);
   await fenv.FLEET_KV.put("4ai:state", JSON.stringify({ round_id: "r-none", pipeline_at: new Date().toISOString() }));
@@ -623,7 +629,7 @@ j = await r.json();
 check("mcp 잘못된 JSON -32700", j.error && j.error.code === -32700);
 r = await mcpPost([rpc(16, "ping"), rpc(17, "tools/list")]);
 j = await r.json();
-check("mcp 배치 2건", Array.isArray(j) && j.length === 2 && j[0].result && j[1].result.tools.length === 14);
+check("mcp 배치 2건", Array.isArray(j) && j.length === 2 && j[0].result && j[1].result.tools.length === 15);
 r = await worker.fetch(new Request(base + "/mcp/", { method: "POST", headers: MCPH, body: JSON.stringify(rpc(18, "ping")) }), fenv);
 check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result !== undefined);
 
@@ -1311,6 +1317,53 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       g.result.counts.confirmed === 3 && g.result.counts.unverified === 1 && g.result.counts.conflicts === 0 &&
       g.result.quorum === "3/4" && g.result.reward === 7 && g.result.reward_max === 9 && g.result.consensus === 0.7 && g.result.ago_s >= 0 && g.result.ago_s < 600,
       JSON.stringify(g.result));
+    // 폰 연결 — AI 가 6자리 코드를 만들고, 폰이 그 코드로 기기 토큰을 받아 /m 에서 일을 맡긴다
+    const pairPost = (b) => worker.fetch(new Request(base + "/4ai/pair", { method: "POST", body: JSON.stringify(b) }), renv);
+    r = await pairPost({ code: "123456" });
+    check("코드 없으면 연결 거절", r.status === 403 && (await r.json()).error === "no_code");
+    out = await call("pair_app", { action: "new" });
+    check("pair_app 토큰 없으면 거절", out.isError === true);
+    out = await call("pair_app", { action: "new", token: tok });
+    const pcode = out.structuredContent.code;
+    check("pair_app 6자리 · 10분 · 앱 주소", /^\d{6}$/.test(pcode) && out.structuredContent.expires_in_s === 600 && out.structuredContent.app.endsWith("/m"),
+      JSON.stringify(out.structuredContent));
+    r = await pairPost({ code: pcode === "000000" ? "111111" : "000000" });
+    j = await r.json();
+    check("틀린 코드: 남은 횟수", r.status === 403 && j.error === "bad_code" && j.left === 4, JSON.stringify(j));
+    r = await pairPost({ code: pcode, label: "내 아이폰" });
+    j = await r.json();
+    const dtok = j.token;
+    check("맞는 코드 → 기기 토큰(dv_)", r.status === 200 && j.ok && /^dv_[A-Za-z0-9_-]{40,}$/.test(dtok) && j.label === "내 아이폰", JSON.stringify(j));
+    check("DO 에는 토큰이 아니라 해시만", ![...st._m.values()].some((v) => JSON.stringify(v).includes(dtok.slice(3, 20))));
+    r = await pairPost({ code: pcode });
+    check("코드는 한 번만", r.status === 403);
+    const postAs = (tk, b) => worker.fetch(new Request(base + "/4ai/board", { method: "POST", headers: { authorization: "Bearer " + tk },
+      body: JSON.stringify(b) }), renv);
+    r = await postAs(dtok, { action: "add", title: "Gemini 혼자: 오늘 한도 쓰임 정리", owner: "gemini" });
+    j = await r.json();
+    check("폰 → Gemini 단독 일", r.status === 200 && j.ok && j.task.owner === "gemini" && j.task.by === "user" && j.task.kind === "task", JSON.stringify(j));
+    r = await postAs(dtok, { action: "add", kind: "ask", title: "통합: 이번 주 무료 한도 계획", owner: "pickle" });
+    j = await r.json();
+    check("폰 → 통합 일(4-AI 회차 · 피클 지휘)", j.ok && j.task.kind === "ask" && j.task.owner === "4ai", JSON.stringify(j));
+    r = await postAs(dtok, { action: "add", title: "엉뚱한 주인", owner: "user" });
+    check("폰은 AI 넷 · 4-AI 에게만 맡긴다", (await r.json()).error === "bad_owner");
+    r = await postAs(dtok, { action: "status", doing: "x" });
+    check("폰은 status 를 쓰지 않는다", (await r.json()).error === "user_no_status");
+    r = await postAs(dtok, { action: "update", id: j.task ? j.task.id : "T1", state: "dropped" });
+    check("폰은 일 취소(update) 가능", (await r.json()).ok === true);
+    r = await postAs("dv_" + "x".repeat(43), { action: "add", title: "가짜 토큰", owner: "gemini" });
+    check("가짜 기기 토큰 401", r.status === 401);
+    out = await call("pair_app", { action: "list", token: tok });
+    check("pair_app list", out.structuredContent.devices.length === 1 && out.structuredContent.devices[0].label === "내 아이폰" &&
+      out.structuredContent.code_open === false, JSON.stringify(out.structuredContent));
+    out = await call("pair_app", { action: "revoke", id: "all", token: tok });
+    r = await postAs(dtok, { action: "add", title: "끊긴 뒤", owner: "gemini" });
+    check("끊은 폰은 401", out.structuredContent.revoked === 1 && r.status === 401);
+    out = await call("pair_app", { action: "new", token: tok });
+    for (let i = 0; i < 5; i++) r = await pairPost({ code: out.structuredContent.code === "000000" ? "111111" : "000000" });
+    check("5번 틀리면 코드 버림", (await r.json()).error === "too_many_tries");
+    r = await pairPost({ code: out.structuredContent.code });
+    check("버린 코드는 맞아도 거절", r.status === 403);
     // 공개 읽기는 CORS — 다른 주소의 미니 앱이 브라우저에서 바로 읽는다(쓰기 · 인증 끝점은 그대로)
     for (const pth of ["/4ai/board", "/4ai/dash.json", "/4ai/glance", "/usage", "/4ai/brief", "/4ai/series", "/status"]) {
       r = await worker.fetch(new Request(base + pth), renv);
