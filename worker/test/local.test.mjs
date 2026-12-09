@@ -1228,6 +1228,36 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       body: JSON.stringify({ action: "status", doing: "x" }) }), fenv);
     check("RELAY 없음: 쓰기 503", r.status === 503);
 
+    // 24시간 추이(그래프용) — 기록이 실제로 쓰일 때만 DO 에 한 점, KV 쓰기 0
+    r = await worker.fetch(new Request(base + "/push", { method: "POST", headers: { authorization: "Bearer test-token-123" },
+      body: JSON.stringify({ id: "h7", cpu_pct: 97.5, mem_used_mb: 476, mem_total_mb: 952, disk_pct: 18.8, load1: 6.2 }) }), renv);
+    check("push h7 저장", r.status === 200 && (await r.json()).stored === true);
+    let sj = await (await worker.fetch(new Request(base + "/4ai/series"), renv)).json();
+    check("/4ai/series: 점 [초, CPU, 메모리%, 디스크, load]", sj.ok && sj.cols.join() === "t,cpu_pct,mem_pct,disk_pct,load1" &&
+      sj.nodes.h7.length === 1 && sj.nodes.h7[0][1] === 97.5 && sj.nodes.h7[0][2] === 50 && sj.nodes.h7[0][4] === 6.2, JSON.stringify(sj));
+    const t0 = Math.floor(Date.now() / 1000);
+    await relay.seriesAdd({ node: "h8", p: [t0 - 90000, 1, 1, 1, 1] });
+    await relay.seriesAdd({ node: "h8", p: [t0 - 600, 10, 20, 30, 1] });
+    await relay.seriesAdd({ node: "h8", p: [t0 - 500, 11, 21, 31, 1] });
+    await relay.seriesAdd({ node: "h8", p: [t0, 12, 22, 32, 1] });
+    const h8 = st._m.get("s:h8");
+    check("추이: 24시간 넘은 점 버림 · 5분 안은 바꿔 끼움", h8.length === 2 && h8[0][1] === 11 && h8[1][1] === 12, JSON.stringify(h8));
+    check("추이: 잘못된 점 거절", (await relay.seriesAdd({ node: "BAD!", p: [t0, 1] })).ok === false);
+    r = await worker.fetch(new Request(base + "/4ai/dash.json"), renv);
+    j = await r.json();
+    check("dash.json 에 series", j.series && j.series.nodes.h7.length === 1);
+    r = await worker.fetch(new Request(base + "/4ai/series"), fenv);
+    check("RELAY 없으면 /4ai/series 503", r.status === 503);
+    // 공개 읽기는 CORS — 다른 주소의 미니 앱이 브라우저에서 바로 읽는다(쓰기 · 인증 끝점은 그대로)
+    for (const pth of ["/4ai/board", "/4ai/dash.json", "/usage", "/4ai/brief", "/4ai/series", "/status"]) {
+      r = await worker.fetch(new Request(base + pth), renv);
+      check(`CORS 공개 읽기 ${pth}`, r.headers.get("access-control-allow-origin") === "*");
+    }
+    r = await worker.fetch(new Request(base + "/4ai/board", { method: "POST", body: "{}" }), renv);
+    check("CORS 는 쓰기에 안 붙음", r.headers.get("access-control-allow-origin") === null);
+    r = await worker.fetch(new Request(base + "/debug"), renv);
+    check("CORS 는 인증 끝점에 안 붙음", r.headers.get("access-control-allow-origin") === null);
+
     // 오라클 연결 끝점
     r = await worker.fetch(new Request(base + "/relay/connect?node=h1", { headers: { upgrade: "websocket" } }), renv);
     check("/relay/connect 토큰 없으면 401", r.status === 401);
@@ -1240,7 +1270,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     r = await worker.fetch(new Request(base + "/relay/status"), renv);
     j = await r.json();
     check("/relay/status 공개", j.ok && j.nodes.length === 1 && j.nodes[0].caps.includes("kaggle"), JSON.stringify(j));
-    check("중계는 KV 에 쓰지 않는다", ![...fenv.FLEET_KV._m.keys()].some((k) => k.startsWith("relay") || k.startsWith("n:") || k.startsWith("c:") || ["bs", "bt", "bn"].includes(k)));
+    check("중계는 KV 에 쓰지 않는다", ![...fenv.FLEET_KV._m.keys()].some((k) => k.startsWith("relay") || k.startsWith("n:") || k.startsWith("c:") || k.startsWith("s:") || ["bs", "bt", "bn", "sidx"].includes(k)));
   } finally {
     globalThis.fetch = realFetch;
   }
