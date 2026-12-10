@@ -103,7 +103,7 @@ header{display:flex;flex-direction:column;gap:5px;margin:0 2px 6px}
 .job{position:relative;margin-bottom:6px;padding:0}
 .jobb{display:flex;flex-direction:column;gap:5px;width:100%;padding:8px 14px 10px;cursor:pointer;border-radius:20px}
 .l1{display:flex;align-items:center;gap:6px;min-width:0;font-weight:600;font-size:14px}
-#res .l1{font-size:18.5px}
+#res .l1{font-size:18.5px;line-height:22px}
 .l1 span,.l2 span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .l2{display:flex;gap:6px;min-width:0;font-size:12px;color:var(--ink2);margin-top:-2px}
 .ck{flex:none;color:var(--green);font-weight:700}
@@ -119,8 +119,8 @@ header{display:flex;flex-direction:column;gap:5px;margin:0 2px 6px}
 .res{display:flex;flex-direction:column;gap:6px;margin-bottom:6px;padding-top:8px;padding-bottom:10px}
 .res .q{display:block;font-weight:600;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .rw{display:inline-flex;align-items:center;gap:6px;margin-left:auto;font-weight:600;font-size:14px}
-.seg{display:flex;gap:2px;height:26px}
-.seg i{display:flex;align-items:center;padding-left:7px;border-radius:4px;font:700 15px/1 system-ui,sans-serif;font-style:normal;color:#fff;min-width:6px;overflow:hidden}
+.seg{display:flex;gap:2px;height:22px}
+.seg i{display:flex;align-items:center;padding-left:8px;border-radius:4px;font:700 13.5px/1 system-ui,sans-serif;white-space:nowrap;font-style:normal;color:#fff;min-width:6px;overflow:hidden}
 .seg i.ok{background:var(--green);color:#1c1c1e}.seg i.uv{background:var(--yellow);color:#1c1c1e}.seg i.cf{background:var(--red)}.seg i.none{background:var(--fill2)}
 .lg{display:flex;gap:12px;font-size:14px;color:var(--ink2);flex-wrap:wrap}
 .lg span{display:inline-flex;align-items:center;gap:4px}
@@ -265,6 +265,43 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 .vc .row{display:flex;gap:14px;margin-top:10px}
 .vc .row button{min-width:120px;height:48px;padding:0 22px;border-radius:24px;font-size:16px;font-weight:600;text-align:center;background:var(--card);cursor:pointer}
 .vc .row button.pri{background:var(--blue);color:#fff}.vc .row button:disabled{opacity:.35}
+/* ── 그래픽 카드(초안 26) ── */
+/* 서버 — 미터 목록, 호기마다 세로 칸 */
+.sg{display:grid;grid-template-columns:36px minmax(0,1fr) minmax(0,1fr);column-gap:8px;row-gap:4px;align-items:end;flex:1;align-content:center}
+.sg .hn{display:flex;align-items:center;gap:3px;min-width:0;font-size:14px;line-height:18px;font-weight:600;white-space:nowrap}
+.sg .lb{font-size:12.5px;color:var(--ink2);line-height:1.1;align-self:center;white-space:nowrap}
+.sg .lb small{display:flex;align-items:center;gap:2px;font-size:9.5px;line-height:11px;margin-top:1px;letter-spacing:-.3px}
+.sg .lb small i{display:inline-block;width:9px;height:7px;border-radius:2px;background:repeating-linear-gradient(135deg,var(--gray) 0 2px,transparent 2px 4px)}
+.sg .cv{display:flex;flex-direction:column;gap:3px;min-width:0}
+.sg .cv b{font-size:15px;font-weight:600;line-height:1;font-variant-numeric:tabular-nums}.sg .cv b small{font-size:11px;font-weight:500;color:var(--ink2);margin-left:1px}
+.sg .mt{height:8px;border-radius:4px}.sg .mt i{border-radius:4px}
+.sg .off{font-size:12.5px;line-height:15px;color:var(--ink2);white-space:nowrap}
+/* 할 일 — 큰 수 + 얇은 나눔 막대 */
+#tcell .th .chev{margin-left:auto}
+#tcell .tv{display:flex;align-items:center;gap:10px;min-width:0}
+#tcell .tv b{font-size:26px;font-weight:600;line-height:1;letter-spacing:-.5px}#tcell .tv b small{font-size:14px;font-weight:500;color:var(--ink2);margin-left:2px;letter-spacing:0}
+.tbar{display:flex;gap:2px;flex:1;height:8px;min-width:0}
+.tbar i{border-radius:4px;background:var(--gray);min-width:6px}.tbar i.red{background:var(--red)}.tbar i.yellow{background:var(--yellow)}.tbar i.none{background:var(--track)}
+.tlg{display:flex;gap:8px;font-size:13px;line-height:15px;color:var(--ink2);white-space:nowrap;overflow:hidden}
+.tlg span{display:inline-flex;align-items:center;gap:4px}.tlg span::before{content:"";width:8px;height:8px;border-radius:2px;background:var(--gray)}
+.tlg .red::before{background:var(--red)}.tlg .yellow::before{background:var(--yellow)}.tlg span:not([class])::before{display:none}
+#tcell .tl1{display:flex;align-items:center;gap:4px;font-size:16px;line-height:19px;font-weight:600;min-width:0}#tcell .tl1>span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+/* 통합 작업 — 차례 흐름 */
+.flow{display:flex;align-items:center;gap:4px;min-width:0;height:28px}
+.flow .fs{display:flex;align-items:center;gap:4px;flex:none;font-size:13.5px;font-weight:600;white-space:nowrap}
+.flow .nd{display:grid;place-items:center;width:25px;height:25px;box-sizing:border-box;border-radius:50%;background:var(--fill2);color:var(--ink2);font:700 10.5px/1 -apple-system,system-ui,sans-serif;flex:none}
+.flow .done .nd{background:var(--green);color:#fff}
+.flow .current .nd{background:var(--blue);color:#fff;box-shadow:0 0 0 3px rgba(0,122,255,.22)}
+.flow .skipped .nd{background:none;border:1.5px dashed var(--ink3);color:var(--ink3)}
+.flow .skipped .fl{color:var(--ink3);font-weight:500}.flow .waiting .fl{color:var(--ink2);font-weight:500}
+.flow .ln{flex:1;min-width:8px;height:2px;border-radius:1px;background:var(--ink3)}
+.flow .ln.done{background:var(--green)}.flow .ln.wait{background:repeating-linear-gradient(90deg,var(--ink3) 0 4px,transparent 4px 7px)}
+.flow .fx{font-size:14px;color:var(--ink2)}
+/* 결론 — 통계 칸 + 추이 선 */
+.rv{display:flex;align-items:center;gap:8px;min-width:0;height:26px}
+.rv .rk{font-size:14px;font-weight:600;color:var(--ink2)}
+.rv .rbig{font-size:26px;font-weight:600;line-height:1;letter-spacing:-.5px}.rv .rbig small{font-size:15px;font-weight:500;color:var(--ink2);letter-spacing:0}
+.rv svg{margin-left:auto;flex:none}
 </style>
 </head>
 <body>
@@ -421,7 +458,8 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var tot = (ct.confirmed || 0) + (ct.unverified || 0) + (ct.conflicts || 0), b = el("div", "seg");
     [["ok", ct.confirmed], ["uv", ct.unverified], ["cf", ct.conflicts]].forEach(function (x) {
       if (!x[1]) return;
-      var i = el("i", x[0], x[1] / tot >= 0.12 ? x[1] : ""); i.style.flex = String(x[1]); b.appendChild(i);
+      var sh = x[1] / tot, nm = { ok: "확정", uv: "미검증", cf: "충돌" }[x[0]];
+      var i = el("i", x[0], sh >= 0.3 ? nm + " " + x[1] : sh >= 0.12 ? x[1] : ""); i.style.flex = String(x[1]); b.appendChild(i);
     });
     if (!tot) { var e = el("i", "none"); e.style.flex = "1"; b.appendChild(e); }
     b.setAttribute("role", "img");
@@ -851,17 +889,22 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var sc = el("span", "st srvst"); add(sc, icon(sst[0], true), document.createTextNode(sst[1]));
     var sh = el("span", "th"); add(sh, el("span", "", "서버"), sc);
     sh.appendChild(chev()); sb.appendChild(sh);
-    var bars = el("span", "sbar");
-    // 빗금 범례는 CPU · 메모리 머리 줄의 빈 왼쪽 칸에(제목 줄은 상태 칩만 — 비정상일 때도 한 줄에 들게)
-    var hk = el("span", "hk"); if (sv0.some(function (x) { return typeof x.steal === "number"; })) hk.appendChild(cloudKey("클라우드"));
-    var hd = el("span", "r hd"); add(hd, hk, el("span", "k", "CPU"), el("span", "k", "메모리")); bars.appendChild(hd);
-    sv0.slice(0, 2).forEach(function (x) {
-      var col = scol(x), r = el("span", "r");
-      add(r, icon(col, true), el("b", "", SNAME[x.id] || x.id));
-      if (x.ok) add(r, cpuMeter(x), el("span", "v", n(x.cpu)), meter(x.mem, vcol(x.mem)), el("span", "v", n(x.mem)));
-      else r.appendChild(el("span", "off", "소식 없음")); // ✕ 아이콘이 이미 비정상 — 글은 까닭만
-      bars.appendChild(r);
-    });
+    // 미터 목록 — 호기마다 세로 칸: 위 이름(상태 아이콘), 아래 CPU · 메모리(값 위, 막대 아래). 막대는 값 80% 노랑 · 95% 빨강, CPU 는 우리 몫 + 클라우드 몫(회색 빗금).
+    var bars = el("span", "sg"), hosts = sv0.slice(0, 2);
+    var hasCl = hosts.some(function (x) { return x.ok && typeof x.steal === "number"; });
+    var cellOf = function (x, k) {
+      var c = el("span", "cv");
+      if (!x.ok) { add(c, el("span", "off", k === "cpu" ? "소식 없음" : "—"), el("span", "mt")); return c; }
+      var v = el("b", "", n(x[k])); v.appendChild(el("small", "", "%"));
+      add(c, v, k === "cpu" ? cpuMeter(x) : meter(x.mem, vcol(x.mem))); return c;
+    };
+    bars.appendChild(el("span", "lb"));
+    hosts.forEach(function (x) { var h = el("span", "hn"); add(h, icon(scol(x), true), el("span", "", SNAME[x.id] || x.id)); bars.appendChild(h); });
+    var lcp = el("span", "lb", "CPU");
+    if (hasCl) { var ck = el("small"); add(ck, el("i"), document.createTextNode("클라우드")); lcp.appendChild(ck); }
+    bars.appendChild(lcp); hosts.forEach(function (x) { bars.appendChild(cellOf(x, "cpu")); });
+    bars.appendChild(el("span", "lb", "메모리")); hosts.forEach(function (x) { bars.appendChild(cellOf(x, "mem")); });
+    bars.setAttribute("aria-hidden", "true");
     sb.appendChild(bars);
     sb.setAttribute("aria-label", "서버 " + okn + "/" + sv0.length + " 정상 · " + sv0.map(function (x) { return (SNAME[x.id] || x.id) + " CPU " + n(x.cpu) + "%" + (typeof x.steal === "number" ? "(클라우드 몫 " + n(x.steal) + "%)" : "") + " 메모리 " + n(x.mem) + "%"; }).join(", "));
 
@@ -877,24 +920,23 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     if (nSkip) bits.push(nSkip + "명 건너뜀");
     if (J.ask && J.ask.n) bits.push("맡긴 일 " + J.ask.n + "건 대기");
     jb.setAttribute("aria-label", "통합 작업 · " + (ST[jst] || ST.idle)[0] + " · " + (J.q || "질문 없음") + " · " + (bits.join(" · ") || "맡긴 통합 일 없음"));
-    var j1 = el("span", "l1"), j2 = el("span", "pg");
+    var j1 = el("span", "l1");
     j1.appendChild(el("span", "", J.q || (J.ask && J.ask.top) || "다음 회차를 기다리는 중"));
-    j2.appendChild(stChip(jst));
-    add(jb, j1, j2);
+    jb.appendChild(j1);
     // 맡겨 둔 통합 일 수 — 맨 아래 명령 칸 안내 글에
     askN = J.ask && J.ask.n || 0; cmdSync();
-    if (!jd.length) j2.appendChild(el("span", "", "맡긴 통합 일 없음 · 맨 아래 칸에 쓴다"));
-    if (jd.length) {
-      // 네 칸 막대 — 칸 안에 이름: 초록 ✓ 냈다 · 파랑 ● 진행 중 · 회색 – 건너뜀 · 빈 칸 대기
-      var bar2 = el("span", "steps");
-      jd.forEach(function (d) {
-        var mk = d.s === "done" ? "✓ " : d.s === "skipped" ? "– " : d.s === "current" ? "● " : "";
-        var cell = el("i", d.s); if (mk) cell.appendChild(el("b", "mk", mk.trim())); // 표시는 작게 — 이름이 칸에 다 들게
-        cell.appendChild(document.createTextNode(d.id === "chatgpt" ? "GPT" : NAME[d.id] || d.id)); bar2.appendChild(cell);
-      });
-      bar2.setAttribute("aria-hidden", "true");
-      j2.appendChild(bar2);
-    }
+    // 차례 흐름 — 동그라미(누구) + 한 낱말(무엇을). 초록 = 냈다 · 파랑 = 지금 · 점선 테 = 건너뜀 · 회색 = 대기. 선: 지난 곳은 실선, 남은 곳은 점선.
+    var fl = el("span", "flow");
+    if (!jd.length) fl.appendChild(el("span", "fx", "맡긴 통합 일 없음 · 맨 아래 칸에 쓴다"));
+    jd.forEach(function (d, k) {
+      if (k) fl.appendChild(el("i", "ln " + (d.s === "waiting" ? "wait" : jd[k - 1].s === "done" ? "done" : "past")));
+      var rl = roleOf(d.id, d) === "최종 합의" ? "합의" : roleOf(d.id, d);
+      var st = el("span", "fs " + d.s);
+      add(st, el("span", "nd", MONO[d.id] || "?"), el("span", "fl", d.s === "skipped" ? "건너뜀" : rl + (d.s === "current" ? " 중" : "")));
+      fl.appendChild(st);
+    });
+    fl.setAttribute("aria-hidden", "true");
+    jb.appendChild(fl);
     jb.setAttribute("aria-label", "통합 작업 · " + (ST[jst] || ST.idle)[0] + " · " + (J.q || "") + " · " + bits.join(" · ") + " · " +
       jd.map(function (d) { return (NAME[d.id] || d.id) + " " + ({ done: "냈다", current: "진행 중", skipped: "건너뜀", waiting: "대기" }[d.s] || d.s); }).join(", "));
 
@@ -903,11 +945,15 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     if (R) {
       var gd = grade(R.reward, R.reward_max);
       var ct = R.counts || {};
-      // 제목 옆에 범례(색 네모 + 이름 + 수) — 막대 아래 따로 줄을 쓰지 않는다. 얼마 전인지는 시트에.
-      var hh = el("span", "th"); add(hh, el("span", "", "결론"), legend(ct));
-      if (gd) { var gc = el("span", "st"); add(gc, icon(gd[1], true), document.createTextNode(gd[0] + " " + R.reward + "/" + R.reward_max)); gc.style.marginLeft = "auto"; hh.appendChild(gc); }
-      add(hh, chev()); if (gd) hh.lastChild.style.marginLeft = "0";
-      res.appendChild(hh);
+      // 첫 줄 = 숫자 하나(iOS 통계 칸처럼): "결론" · 7/9 · 등급(아이콘 + 말) · 최근 회차 점수 추이(회색 선, 지금은 파랑 점)
+      var rv = el("span", "rv"), rbig = el("b", "rbig", String(R.reward));
+      rbig.appendChild(el("small", "", "/" + R.reward_max));
+      add(rv, el("span", "rk", "결론"), rbig);
+      if (gd) { var gc = el("span", "st"); add(gc, icon(gd[1], true), document.createTextNode(gd[0])); rv.appendChild(gc); }
+      var trd = Array.isArray(R.trend) ? R.trend : [];
+      if (trd.length > 1) rv.appendChild(spark(trd, 140, 26, R.reward_max || 9));
+      rv.appendChild(chev());
+      res.appendChild(rv);
       var cf0 = Array.isArray(R.confirmed) ? R.confirmed : [];
       if (cf0.length) {
         cf0.slice(0, 1).forEach(function (x) { var l = el("span", "l1"); add(l, el("b", "ck", "✓"), el("span", "", x)); l.style.fontWeight = "500"; res.appendChild(l); });
@@ -915,7 +961,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
         var l0 = el("span", "l1"); l0.appendChild(el("span", "", "확정된 결론 없음")); res.appendChild(l0);
       }
       res.appendChild(segbar(ct));
-      res.setAttribute("aria-label", "결론 " + agoText(R.ago_s) + (gd ? " · " + gd[0] + " " + R.reward + "/" + R.reward_max : "") + " · " + cf0.join(" · ") +
+      res.setAttribute("aria-label", "결론 " + agoText(R.ago_s) + (trd.length > 1 ? " · 최근 " + trd.length + "회 점수 " + trd.join(", ") : "") + (gd ? " · " + gd[0] + " " + R.reward + "/" + R.reward_max : "") + " · " + cf0.join(" · ") +
         " · 확정 " + (ct.confirmed || 0) + " 미검증 " + (ct.unverified || 0) + " 충돌 " + (ct.conflicts || 0));
     } else {
       add(res, el("span", "th", "결론"), el("span", "l1", "아직 끝난 회차가 없다"));
@@ -923,17 +969,22 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 
     // 할 일 — 숫자 셋(열림 · 막힘 · 내 몫), 0 이 아니면 아이콘
     var tk = g.tasks || {}, tc = $("tcell"); tc.replaceChildren();
-    // 제목 옆에 수(막힘 · 내 몫 · 전체 N개 — 막힘은 ✕, 내 몫은 ! 아이콘), 아래는 할 일 두 줄(누구 몫은 뺀 제목)
-    var th = el("span", "th"), cnt = el("span", "cnt"), parts = [];
-    if (tk.blocked) parts.push("막힘 " + tk.blocked);
-    else if (tk.user) parts.push("내 몫 " + tk.user); // 가장 급한 하나만 — 나머지는 aria · 시트
-    parts.push((tk.open || 0) + "개");
-    if (tk.blocked || tk.user) cnt.appendChild(icon(tk.blocked ? "red" : "yellow", true));
-    cnt.appendChild(el("span", "", parts.join(" · ")));
-    add(th, el("span", "", "할 일"), cnt, chev());
-    tc.appendChild(th);
-    var tops = (tk.top || []).slice(0, 3).map(function (x) { return String(x).replace(/ · [^·]+$/, ""); }); // 서버 칸 높이만큼 세 줄까지
-    (tops.length ? tops : ["할 일 없음"]).forEach(function (t) { tc.appendChild(el("span", "tl1", t)); });
+    // iOS 통계 칸처럼: 큰 수(열린 일) + 얇은 나눔 막대(막힘 빨강 · 내 몫 주황 · AI 몫 회색) + 범례(0 이 아닌 것만) + 가장 급한 한 줄
+    var tOpen = tk.open || 0, tBl = tk.blocked || 0, tUs = tk.user || 0, tAi = Math.max(0, tOpen - tBl - tUs);
+    var th = el("span", "th"); add(th, el("span", "", "할 일"), chev()); tc.appendChild(th);
+    var tv = el("span", "tv"), tbig = el("b", "", String(tOpen)), tbar = el("span", "tbar");
+    tbig.appendChild(el("small", "", "개"));
+    [["red", tBl], ["yellow", tUs], ["gray", tAi]].forEach(function (x) { if (x[1] > 0) { var q = el("i", x[0]); q.style.flexGrow = String(x[1]); tbar.appendChild(q); } });
+    if (!tOpen) { var q0 = el("i", "none"); q0.style.flexGrow = "1"; tbar.appendChild(q0); }
+    add(tv, tbig, tbar); tc.appendChild(tv);
+    var tlg = el("span", "tlg");
+    // 세 갈래가 다 있으면 칸이 좁다 → "AI 몫"을 "AI"로 줄인다(말은 그대로 남김)
+    var t3 = tBl > 0 && tUs > 0 && tAi > 0;
+    [["red", "막힘", tBl], ["yellow", "내 몫", tUs], ["gray", t3 ? "AI" : "AI 몫", tAi]].forEach(function (x) { if (x[2] > 0) tlg.appendChild(el("span", x[0], x[1] + " " + x[2])); });
+    if (!tOpen) tlg.appendChild(el("span", "", "열린 일 없음"));
+    tc.appendChild(tlg);
+    var tops = tk.top || [], mineT = tops.filter(function (x) { return / · 사용자$/.test(String(x)); })[0], top1 = (tUs && mineT) || tops[0];
+    if (top1) { var tt = el("span", "tl1"); if (tUs && mineT) tt.appendChild(icon("yellow", true)); tt.appendChild(el("span", "", String(top1).replace(/ · [^·]+$/, ""))); tc.appendChild(tt); }
     tc.setAttribute("aria-label", "할 일 열림 " + (tk.open || 0) + " · 막힘 " + (tk.blocked || 0) + " · 사용자 몫 " + (tk.user || 0));
 
     var tb = el("table"), hd = el("tr");
