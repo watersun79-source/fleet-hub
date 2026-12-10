@@ -1652,12 +1652,13 @@ button{font:inherit;color:inherit;background:none;border:0;-webkit-tap-highlight
 .num{font-variant-numeric:tabular-nums}
 header{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 2px 8px}
 h1{font:700 30px/1 -apple-system,"SF Pro Display",system-ui,sans-serif}
-.sub{color:var(--ink2);font-size:12px;margin-top:4px}
+.sub{color:var(--ink2);font-size:12px}
 .pill{display:inline-flex;align-items:center;gap:6px;background:var(--card);border-radius:999px;padding:6px 12px 6px 7px;font-weight:600;font-size:14px;white-space:nowrap}
 .ic{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--gray);color:#fff;font:700 12px/1 system-ui,sans-serif;flex:none}
 .ic.green{background:var(--green)}.ic.yellow{background:var(--yellow)}.ic.red{background:var(--red)}.ic.sm{width:15px;height:15px;font-size:9px}
 .card{display:block;width:100%;background:var(--card);border-radius:20px;padding:12px 14px}
-header>div:first-child{min-width:0}
+header>div:first-child{display:flex;align-items:baseline;gap:8px;min-width:0}
+h1{flex:none}
 .sub{display:flex;align-items:center;gap:5px;min-width:0;white-space:nowrap}
 #why{display:inline-flex;align-items:center;gap:5px;min-width:0;color:var(--ink);font-weight:600;overflow:hidden}
 #why .t{overflow:hidden;text-overflow:ellipsis}
@@ -1671,8 +1672,8 @@ header>div:first-child{min-width:0}
 .ai{display:flex;flex-direction:column;gap:6px;min-width:0;padding:10px 12px}
 .ai.now{box-shadow:inset 0 0 0 2px var(--blue)}
 .ai .top{display:flex;align-items:center;gap:9px;min-width:0}
-.ai .rb b{font-size:14px}
-.ai .meta{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1}
+.ai .rb b{font-size:13px}.ai .rb b small{font-size:8.5px;margin-top:1px}
+.ai .meta{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
 .ai .nm{display:flex;align-items:center;gap:5px;font-weight:600;font-size:15px;white-space:nowrap}
 .ai .nm .chev{margin-left:auto}
 .badge{background:var(--blue);color:#fff;border-radius:5px;padding:1px 5px;font-size:10px;font-weight:700}
@@ -1689,17 +1690,29 @@ header>div:first-child{min-width:0}
 .mt{display:block;height:6px;border-radius:3px;background:var(--track);overflow:hidden}
 .mt i{display:block;height:100%;border-radius:3px;background:var(--green)}
 .mt i.yellow{background:var(--yellow)}.mt i.red{background:var(--red)}.mt i.blue{background:var(--blue)}.mt i.gray{background:var(--gray)}
-.cols{display:flex;align-items:flex-end;justify-content:space-around;gap:4px;height:58px}
-.col{display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:3px;height:100%;min-width:0;flex:1}
-.col i{display:block;width:16px;border-radius:4px 4px 0 0;background:var(--dim);min-height:2px}
-.col.now i{background:var(--blue)}
-.col em{font-style:normal;font-size:11px;color:var(--ink);font-variant-numeric:tabular-nums}
-.col small{font-size:10px;color:var(--ink2);white-space:nowrap}
-.cap{height:.5px;background:var(--sep);margin-top:-3px}
-.res{display:flex;flex-direction:column;gap:7px;margin-bottom:8px}
+.st{display:inline-flex;align-items:center;gap:4px;width:max-content;font-size:11px;font-weight:600;line-height:1;border-radius:6px;padding:3px 7px 3px 4px;background:var(--fill2);white-space:nowrap}
+.st.doing,.st.idle,.st.wait,.st.skip{padding-left:7px}
+.st.doing{background:var(--blue);color:#fff}
+.st .ic{width:14px;height:14px;font-size:9px}
+.job{position:relative;margin-bottom:8px;padding:0}
+.jobb{display:flex;flex-direction:column;gap:6px;width:100%;padding:11px 14px 12px;cursor:pointer;border-radius:20px}
+.jobb .th{padding-right:40px}
+.addb{position:absolute;top:8px;right:10px;width:32px;height:32px;border-radius:50%;background:var(--blue);color:#fff;font:400 24px/1 system-ui,sans-serif;display:grid;place-items:center;cursor:pointer}
+.l1{display:flex;align-items:center;gap:6px;min-width:0;font-weight:600;font-size:14px}
+.l1 span,.l2 span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.l2{display:flex;gap:6px;min-width:0;font-size:12px;color:var(--ink2);margin-top:-2px}
+.ck{flex:none;color:var(--green);font-weight:700}
+.steps{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:2px;margin-top:2px}
+.steps i{display:flex;align-items:center;gap:3px;height:20px;padding:0 6px;background:var(--track);color:var(--ink2);font:600 11px/1 system-ui,sans-serif;font-style:normal;white-space:nowrap;overflow:hidden}
+.steps i:first-child{border-radius:4px 0 0 4px}.steps i:last-child{border-radius:0 4px 4px 0}
+.steps i.done{background:var(--green);color:#fff}.steps i.current{background:var(--blue);color:#fff}.steps i.skipped{background:var(--fill2);color:var(--ink2)}
+.grade{display:flex;align-items:center;gap:12px}
+.grade b{font-size:30px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums}
+.grade b small{font-size:15px;color:var(--ink2);font-weight:600}
+.res{display:flex;flex-direction:column;gap:6px;margin-bottom:8px}
 .res .q{display:block;font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .rw{display:inline-flex;align-items:center;gap:6px;margin-left:auto;font-weight:600;font-size:13px}
-.seg{display:flex;gap:2px;height:22px}
+.seg{display:flex;gap:2px;height:20px}
 .seg i{display:flex;align-items:center;padding-left:7px;border-radius:4px;font:700 12px/1 system-ui,sans-serif;font-style:normal;color:#fff;min-width:6px;overflow:hidden}
 .seg i.ok{background:var(--green)}.seg i.uv{background:var(--fill2);color:var(--ink)}.seg i.cf{background:var(--red)}
 .lg{display:flex;gap:12px;font-size:11px;color:var(--ink2);flex-wrap:wrap}
@@ -1710,10 +1723,6 @@ header>div:first-child{min-width:0}
 .kpi>span{display:flex;flex-direction:column;align-items:flex-start;gap:2px;min-width:0}
 .kpi b{display:flex;align-items:center;gap:4px;font-size:22px;font-weight:600;line-height:1}
 .kpi small{font-size:11px;color:var(--ink2);white-space:nowrap}
-.go{background:var(--blue);color:#fff;align-items:flex-start;justify-content:space-between}
-.go .plus{width:30px;height:30px;border-radius:50%;background:rgba(255,255,255,.22);display:grid;place-items:center;font:500 22px/1 system-ui,sans-serif}
-.go b{font-size:15px;font-weight:600}
-.go small{display:block;font-size:11px;opacity:.8;font-weight:400}
 .tog{display:flex;justify-content:center;gap:6px;color:var(--ink2);font-size:12px;padding:14px;width:100%;cursor:pointer}
 .tog[aria-expanded="true"] .chev{display:inline-block;transform:rotate(90deg)}
 #more{display:none}#more.open{display:block}
@@ -1747,7 +1756,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 .k3 .rb b{font-size:12px}
 .dots{display:flex;justify-content:space-around;align-items:flex-start;gap:4px;flex:1;padding-top:2px}
 .dot{display:flex;flex-direction:column;align-items:center;gap:6px;font-size:12px;color:var(--ink2);white-space:nowrap}
-.dot .ic{width:32px;height:32px;font-size:16px}
+.dot .ic{width:30px;height:30px;font-size:15px}
 .dot b{font-weight:600;color:var(--ink);font-size:12px;margin-top:-3px}
 .avs{display:flex;gap:2px;justify-content:center;min-height:40px;align-items:center}.avs .av{width:22px;height:22px;font-size:10px}.avs .av.s{font-size:7.5px}
 .now1{font-size:14px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:keep-all;overflow-wrap:anywhere}
@@ -1804,14 +1813,14 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
   <div class="pill" id="pill" role="status"><span class="ic" id="pic">…</span><span id="ptx">확인 중</span></div>
 </header>
 <div class="row2" id="ais"></div>
-<div class="row2">
-  <button type="button" class="card tile tap" id="srvs"></button>
-  <div class="card tile" id="day"></div>
+<div class="card job">
+  <button type="button" class="jobb tap" id="job"></button>
+  <button type="button" class="addb tap" id="ask" aria-label="피클에게 통합 일 맡기기"><span aria-hidden="true">+</span></button>
 </div>
 <button type="button" class="card res tap" id="res"></button>
 <div class="row2">
+  <button type="button" class="card tile tap" id="srvs"></button>
   <button type="button" class="card tile tap" id="tcell"></button>
-  <button type="button" class="card tile go tap" id="ask"><span class="plus" aria-hidden="true">+</span><b>통합 일<small>피클이 4-AI에게</small></b></button>
 </div>
 <button type="button" class="tog" id="tog" aria-expanded="false" aria-controls="more">표로 보기 <span class="chev" aria-hidden="true">›</span></button>
 <div id="more">
@@ -1906,7 +1915,23 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     b.setAttribute("aria-label", "확정 " + (ct.confirmed || 0) + ", 미검증 " + (ct.unverified || 0) + ", 충돌 " + (ct.conflicts || 0));
     return b;
   }
-  function legend() { var l = el("div", "lg"); add(l, el("span", "ok", "확정"), el("span", "uv", "미검증"), el("span", "cf", "충돌")); l.setAttribute("aria-hidden", "true"); return l; }
+  function legend(ct) {
+    var c = ct || {}, l = el("div", "lg"), k = function (v) { return ct ? " " + (v || 0) : ""; };
+    add(l, el("span", "ok", "확정" + k(c.confirmed)), el("span", "uv", "미검증" + k(c.unverified)), el("span", "cf", "충돌" + k(c.conflicts)));
+    l.setAttribute("aria-hidden", "true"); return l;
+  }
+  // 진행 상태 칩 — 파랑 진행 중 · ✓ 냈다 · ✕ 막힘 · 회색 대기 / 건너뜀 / 쉬는 중
+  var ST = { doing: ["진행 중", null], done: ["냈다", "green"], wait: ["대기", null], skip: ["건너뜀", null], blocked: ["막힘", "red"], idle: ["쉬는 중", null] };
+  function stChip(st, why) {
+    var d = ST[st] || ST.idle, c = el("span", "st " + (ST[st] ? st : "idle"));
+    if (d[1]) c.appendChild(icon(d[1], true));
+    c.appendChild(document.createTextNode(d[0] + (why ? "(" + why + ")" : ""))); return c;
+  }
+  var ROLE = { chatgpt: "초안", claude: "검증", gemini: "보완", pickle: "최종 합의" };
+  function grade(rw, rm) {
+    if (rw === null || rw === undefined || !rm) return null;
+    var r = rw / rm; return r >= 0.75 ? ["좋음", "green"] : r >= 0.5 ? ["보통", "yellow"] : ["낮음", "red"];
+  }
   function agoText(sec) { return sec === null || sec === undefined || !isFinite(sec) ? "?" : sec < 60 ? "방금" : sec < 3600 ? Math.round(sec / 60) + "분 전" : sec < 172800 ? Math.round(sec / 3600) + "시간 전" : Math.round(sec / 86400) + "일 전"; }
   function n(v) { return v === null || v === undefined ? "–" : Math.round(v); }
   function left(sec) {
@@ -2066,27 +2091,23 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
   }
   function openRes() {
     var R = (last && last.result) || {};
-    openSheet("최근 결론", function (p, my) {
+    openSheet("결론", function (p, my) {
       var hold = el("div"); hold.style.display = "contents"; p.appendChild(hold); loading(hold);
       getJSON("/4ai/state").then(function (s) {
         if (my !== seq) return;
         hold.replaceChildren();
         if (!s || !s.round_id) { hold.appendChild(el("div", "load", "아직 끝난 회차가 없다")); return; }
-        var q = box(); add(q, lab("질문", agoText(Math.round((Date.now() - Date.parse(s.at || "")) / 1000))), el("div", "now1", s.question || "–")); hold.appendChild(q);
-        var k = el("div", "k3"), rw = Number(s.rl_4ai_reward), rm = Number(s.reward_max) || 0, cs = Number(s.consensus_score);
-        var k1 = box(), k2 = box(), k3 = box();
-        add(k1, el("b", "", isFinite(rw) ? rw + (rm ? "/" + rm : "") : "–"), el("small", "", "보상"));
-        add(k2, el("b", "", isFinite(cs) ? Math.round(cs * 100) + "%" : "–"), el("small", "", "합의도"));
-        var ag = Array.isArray(s.agents) ? s.agents : [], four = el("div", "avs");
-        ["chatgpt", "claude", "gemini", "pickle"].forEach(function (x) { four.appendChild(av(x, ag.indexOf(x) < 0)); });
-        add(k3, four, el("small", "", "참여 " + (s.quorum || ag.length + "/4")));
-        add(k, k1, k2, k3); hold.appendChild(k);
+        var rw = Number(s.rl_4ai_reward), rm = Number(s.reward_max) || 0, cs = Number(s.consensus_score), gd = grade(isFinite(rw) ? rw : null, rm);
         var ct = { confirmed: (s.confirmed || []).length, unverified: (s.unverified || []).length, conflicts: (s.conflicts || []).length };
-        var sb = box(); add(sb, segbar(ct), legend()); sb.lastChild.style.marginTop = "7px"; hold.appendChild(sb);
-        if (R.trend && R.trend.length > 1) {
-          var tb = box(); add(tb, lab("보상 추이 · 최근 " + R.trend.length + "회", String(R.trend[R.trend.length - 1])), spark(R.trend, 320, 44, rm || undefined, true));
-          tb.lastChild.style.width = "100%"; hold.appendChild(tb);
-        }
+        // 한눈에: 점수 + 좋음/보통/낮음 · 참여 넷 → 나눈 막대(수 함께)
+        var hb = box(), gr = el("div", "grade"), sc = el("b", "", isFinite(rw) ? String(rw) : "–");
+        if (rm) sc.appendChild(el("small", "", "/" + rm));
+        var gch = el("span", "st"); if (gd) add(gch, icon(gd[1], true), document.createTextNode(gd[0])); else gch.textContent = "점수 없음";
+        var ag = Array.isArray(s.agents) ? s.agents : [], four = el("div", "avs"); four.style.marginLeft = "auto";
+        ["chatgpt", "claude", "gemini", "pickle"].forEach(function (x) { four.appendChild(av(x, ag.indexOf(x) < 0)); });
+        add(gr, sc, gch, four);
+        add(hb, gr, segbar(ct), legend(ct)); hb.children[1].style.marginTop = "10px"; hb.lastChild.style.marginTop = "6px";
+        hold.appendChild(hb);
         var cf = (s.confirmed || []).slice(0, 4);
         if (cf.length) {
           var cb = box("flat");
@@ -2094,12 +2115,18 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
             var r = el("button", "cl"); r.type = "button";
             var pc = typeof x.consensus === "number" ? Math.round(x.consensus * 100) : null, mw = el("span");
             mw.style.display = "grid"; mw.style.gap = "2px";
-            add(mw, meter(pc, "green"), el("small", "num", pc === null ? "" : pc + "%")); mw.lastChild.style.fontSize = "10px"; mw.lastChild.style.color = "var(--ink2)"; mw.lastChild.style.textAlign = "right";
+            add(mw, meter(pc, "green"), el("small", "num", pc === null ? "" : "합의 " + pc + "%")); mw.lastChild.style.fontSize = "10px"; mw.lastChild.style.color = "var(--ink2)"; mw.lastChild.style.textAlign = "right";
             add(r, el("b", "", "✓"), el("span", "", txt(x)), mw);
             r.setAttribute("aria-label", "확정 · " + txt(x) + (pc === null ? "" : " · 합의 " + pc + "%"));
             expander(r); cb.appendChild(r);
           });
           hold.appendChild(cb);
+        }
+        var q = box(); add(q, lab("질문", agoText(Math.round((Date.now() - Date.parse(s.at || "")) / 1000)) + (isFinite(cs) ? " · 합의도 " + Math.round(cs * 100) + "%" : "")),
+          el("div", "now1", s.question || "–")); hold.appendChild(q);
+        if (R.trend && R.trend.length > 1) {
+          var tb = box(); add(tb, lab("점수 추이 · 최근 " + R.trend.length + "회", String(R.trend[R.trend.length - 1])), spark(R.trend, 320, 36, rm || undefined, true));
+          tb.lastChild.style.width = "100%"; hold.appendChild(tb);
         }
         var na = Array.isArray(s.next_actions) ? s.next_actions : [];
         if (na.length) { var nb = box(); add(nb, lab("다음"), el("div", "now1", txt(na[0]))); hold.appendChild(nb); }
@@ -2128,7 +2155,30 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       }).catch(function () { if (my === seq) failed(lst); });
     });
   }
-  var ASK_NEXT = "다음 회차에 넷이 같이 푼다 · 결론은 '최근 결론'에";
+  var ASK_NEXT = "다음 회차에 넷이 같이 푼다 · 결론은 '결론'에";
+  function openJob() {
+    var J = (last && last.round) || {};
+    openSheet("통합 작업", function (p, my) {
+      var q = box(); add(q, lab("넷이 같이 푸는 질문"), el("div", "now1", J.q || "다음 회차를 기다리는 중")); p.appendChild(q);
+      var sg = box("flat");
+      (J.dots || []).forEach(function (d) {
+        var r = el("div", "tr"); r.style.cursor = "default";
+        var k = d.s === "done" ? "done" : d.s === "current" ? "doing" : d.s === "skipped" ? "skip" : "wait";
+        add(r, av(d.id), el("span", "ti", (NAME[d.id] || d.id) + " · " + (ROLE[d.id] || "")), stChip(k, d.why));
+        sg.appendChild(r);
+      });
+      if ((J.dots || []).length) p.appendChild(sg);
+      var asks = box("flat"); p.appendChild(asks); loading(asks);
+      inputBar(p, { ask: true, ph: "예: 무료 번역 API 세 개 비교", btn: "피클에게 맡기기", next: ASK_NEXT });
+      getBoard().then(function (B) {
+        if (my !== seq) return;
+        var mine = (B.tasks || []).filter(function (x) { return x.kind === "ask"; });
+        asks.replaceChildren();
+        if (!mine.length) { asks.appendChild(el("div", "load", "맡겨 둔 통합 일 없음")); return; }
+        taskRows(mine.slice(0, 2), asks);
+      }).catch(function () { if (my === seq) failed(asks); });
+    });
+  }
   function openAsk() {
     openSheet("통합 일", function (p) {
       var f = el("div", "g flow"), s1 = el("div", "st"), s2 = el("div", "st"), s3 = el("div", "st"), four = el("div", "four");
@@ -2149,7 +2199,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var col = g.color || "gray";
     $("pic").className = "ic " + col; $("pic").textContent = ICON[col] || ICON.gray;
     $("ptx").textContent = LV[col] || "확인 중";
-    $("pill").setAttribute("aria-label", "전체 상태 " + (LV[col] || "") + " · " + (g.why || ""));
+    $("pill").setAttribute("aria-label", "전체 상태 " + (LV[col] || "") + " · " + String(g.why || "").replace(/\\bh([12])(?![0-9a-z])/g, "$1호기"));
 
     // 알림은 제목 아래 한 줄(자리를 따로 쓰지 않는다). 반지(한도) · 할 일 칸에 이미 보이는 것은 빼고 — 전부는 할 일 시트에.
     var wy = $("why"); wy.replaceChildren();
@@ -2157,22 +2207,22 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var bad = g.why && g.why !== "모두 정상";
     if (al.length || bad) {
       var rest = bad ? al.filter(function (x) { return x !== g.why; }).length : al.length - 1;
-      add(wy, icon(col === "green" ? "yellow" : col, true), el("span", "t", (bad ? g.why : al[0]) + (rest > 0 ? " +" + rest : "")), el("span", "", "·"));
+      var wt = String(bad ? g.why : al[0]).replace(/\\bh([12])(?![0-9a-z])/g, "$1호기"); // 서버 이름은 화면 어디서나 1호기 · 2호기
+      add(wy, icon(col === "green" ? "yellow" : col, true), el("span", "t", wt + (rest > 0 ? " +" + rest : "")), el("span", "", "·"));
     }
 
     var box1 = $("ais"); box1.replaceChildren();
     (g.ais || []).forEach(function (a) {
       var c = el("button", "card ai tap" + (a.current ? " now" : "")); c.type = "button";
       var tl = twoLines(a);
-      c.setAttribute("aria-label", a.name + " 남은 한도 " + (leftOf(a) === null ? "모름" : leftOf(a) + "%") + (a.current ? " · 지금 차례" : "") + " · " + tl.join(" · "));
+      c.setAttribute("aria-label", a.name + " · " + (ST[a.st] || ST.idle)[0] + " · 남은 한도 " + (leftOf(a) === null ? "모름" : leftOf(a) + "%") + " · " + tl.join(" · "));
       var top = el("span", "top"), meta = el("span", "meta"), nm = el("span", "nm", a.name);
-      if (a.current) nm.appendChild(el("span", "badge", "지금"));
       nm.appendChild(chev());
-      meta.appendChild(nm);
+      add(meta, nm, stChip(a.st || (a.current ? "doing" : "idle")));
       if (a.reset_in_s !== null && a.reset_in_s !== undefined) {
         var rs = el("span", "rs"); rs.setAttribute("data-reset", String(a.reset_in_s)); meta.appendChild(rs);
       }
-      add(top, quotaRing(a, 52, 6), meta);
+      add(top, quotaRing(a, 48, 6), meta);
       add(c, top, el("span", "ln", tl[0]), tl[1] ? el("span", "ln", tl[1]) : null);
       c.addEventListener("click", function () { openAI(a); });
       box1.appendChild(c);
@@ -2183,46 +2233,62 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var sv0 = g.servers || [], okn = sv0.filter(function (x) { return x.ok; }).length, br = g.browser;
     var sh = el("span", "th"); add(sh, el("span", "", "서버"), chev()); sb.appendChild(sh);
     var dots = el("span", "dots");
-    function dot(col, label, word) { var d = el("span", "dot"); add(d, icon(col), el("b", "", label), word ? el("span", "", word) : null); dots.appendChild(d); }
-    sv0.slice(0, 2).forEach(function (x) { var col = x.color || (x.ok ? "green" : "red"); dot(col, SNAME[x.id] || x.id, col === "green" ? "" : (x.ok ? "주의" : "꺼짐")); });
-    if (br) dot(br.ok ? "green" : "red", "웹", br.ok ? "" : "안 됨");
+    // 무엇이 문제인지는 제목 아래 알림 줄에 — 여기는 ✓ ! ✕ 와 이름만(높이를 늘 같게)
+    function dot(col, label) { var d = el("span", "dot"); add(d, icon(col), el("b", "", label)); dots.appendChild(d); }
+    sv0.slice(0, 2).forEach(function (x) { dot(x.color || (x.ok ? "green" : "red"), SNAME[x.id] || x.id); });
+    if (br) dot(br.ok ? "green" : "red", "웹");
     sb.appendChild(dots);
     sb.setAttribute("aria-label", "서버 " + okn + "/" + sv0.length + " 정상 · " + sv0.map(function (x) { return x.id + " 메모리 " + n(x.mem) + "%"; }).join(", ") +
       (br ? " · 원격 브라우저 " + (br.ok ? "준비 · 오늘 " + (br.today || 0) + "회" : "안 됨") : ""));
 
-    // 하루 낸 차례 — 열 하나가 AI 하나, 지금 차례만 파랑(나머지는 회색)
-    var day = $("day"); day.replaceChildren();
-    var dh = el("span", "th"); add(dh, el("span", "", "하루 낸 차례")); day.appendChild(dh);
-    var ds = (g.ais || []).filter(function (a) { return a.done !== null && a.done !== undefined; });
-    if (ds.length) {
-      var mx = Math.max.apply(null, ds.map(function (a) { return a.done; }).concat([1])), cols = el("div", "cols");
-      (g.ais || []).forEach(function (a) {
-        var c = el("span", "col" + (a.current ? " now" : "")), bar = el("i");
-        bar.style.height = Math.round(34 * (a.done || 0) / mx) + "px";
-        add(c, el("em", "", a.done === null || a.done === undefined ? "–" : a.done), bar, el("small", "", a.id === "chatgpt" ? "GPT" : a.name));
-        cols.appendChild(c);
+    // 통합 작업 — 두 줄(넷이 같이 푸는 질문 / 지금 누가 무엇을 · 맡겨 둔 통합 일) + 네 칸 진행 막대
+    var J = g.round || {}, jb = $("job"); jb.replaceChildren();
+    var jd = Array.isArray(J.dots) ? J.dots : [], cur = jd.filter(function (d) { return d.s === "current"; })[0];
+    var nDone = jd.filter(function (d) { return d.s === "done"; }).length, nSkip = jd.filter(function (d) { return d.s === "skipped"; }).length;
+    var jst = J.running === false || !jd.length ? "idle" : cur ? "doing" : "wait";
+    var jh = el("span", "th"); add(jh, el("span", "", "통합 작업"), stChip(jst)); jb.appendChild(jh);
+    var bits = [];
+    if (cur) bits.push((NAME[cur.id] || cur.id) + " " + (ROLE[cur.id] || "") + " 중");
+    if (nDone) bits.push(nDone + "명 냄");
+    if (nSkip) bits.push(nSkip + "명 건너뜀");
+    if (J.ask && J.ask.n) bits.push("맡긴 일 " + J.ask.n + "건 대기");
+    var j1 = el("span", "l1"), j2 = el("span", "l2");
+    j1.appendChild(el("span", "", J.q || (J.ask && J.ask.top) || "다음 회차를 기다리는 중"));
+    j2.appendChild(el("span", "", bits.join(" · ") || "맡긴 통합 일 없음 · + 로 맡긴다"));
+    add(jb, j1, j2);
+    if (jd.length) {
+      // 네 칸 막대 — 칸 안에 이름: 초록 ✓ 냈다 · 파랑 ● 진행 중 · 회색 – 건너뜀 · 빈 칸 대기
+      var bar2 = el("span", "steps");
+      jd.forEach(function (d) {
+        var mk = d.s === "done" ? "✓ " : d.s === "skipped" ? "– " : d.s === "current" ? "● " : "";
+        bar2.appendChild(el("i", d.s, mk + (d.id === "chatgpt" ? "GPT" : NAME[d.id] || d.id)));
       });
-      add(day, cols, el("div", "cap"));
-      day.setAttribute("role", "img");
-      day.setAttribute("aria-label", "하루 낸 차례 · " + (g.ais || []).map(function (a) { return a.name + " " + (a.done === null || a.done === undefined ? "기록 없음" : a.done); }).join(", "));
-    } else {
-      day.appendChild(el("div", "load", "기록 없음"));
+      bar2.setAttribute("aria-hidden", "true");
+      jb.appendChild(bar2);
     }
+    jb.setAttribute("aria-label", "통합 작업 · " + (ST[jst] || ST.idle)[0] + " · " + (J.q || "") + " · " + bits.join(" · ") + " · " +
+      jd.map(function (d) { return (NAME[d.id] || d.id) + " " + ({ done: "냈다", current: "진행 중", skipped: "건너뜀", waiting: "대기" }[d.s] || d.s); }).join(", "));
 
-    // 최근 결론 — 나눈 막대(확정 · 미검증 · 충돌) + 보상 추이 선
+    // 결론 — 한눈에: 점수(좋음 · 보통 · 낮음) + 확정된 결론 두 줄 + 확정 · 미검증 · 충돌 막대(수 함께)
     var res = $("res"), R = g.result; res.replaceChildren();
     if (R) {
-      var hh = el("span", "th"); add(hh, el("span", "", "최근 결론"), el("small", "", agoText(R.ago_s)));
-      var rw = el("span", "rw num");
-      if (R.trend && R.trend.length > 1) rw.appendChild(spark(R.trend, 54, 18, R.reward_max || undefined));
-      if (R.reward !== null && R.reward_max) rw.appendChild(document.createTextNode(R.reward + "/" + R.reward_max));
-      add(hh, rw, chev());
+      var gd = grade(R.reward, R.reward_max);
+      var hh = el("span", "th"); add(hh, el("span", "", "결론"), el("small", "", agoText(R.ago_s)));
+      if (gd) { var gc = el("span", "st"); add(gc, icon(gd[1], true), document.createTextNode(gd[0] + " " + R.reward + "/" + R.reward_max)); gc.style.marginLeft = "auto"; hh.appendChild(gc); }
+      add(hh, chev()); if (gd) hh.lastChild.style.marginLeft = "0";
+      res.appendChild(hh);
+      var cf0 = Array.isArray(R.confirmed) ? R.confirmed : [];
+      if (cf0.length) {
+        cf0.slice(0, 2).forEach(function (x) { var l = el("span", "l1"); add(l, el("b", "ck", "✓"), el("span", "", x)); l.style.fontWeight = "500"; res.appendChild(l); });
+      } else {
+        var l0 = el("span", "l1"); l0.appendChild(el("span", "", "확정된 결론 없음")); res.appendChild(l0);
+      }
       var ct = R.counts || {};
-      add(res, hh, el("span", "q", R.question || "질문 없음"), segbar(ct), legend());
-      res.setAttribute("aria-label", "최근 결론 " + agoText(R.ago_s) + " · " + (R.question || "") + " · 확정 " + (ct.confirmed || 0) + " 미검증 " + (ct.unverified || 0) +
-        " 충돌 " + (ct.conflicts || 0) + (R.reward !== null && R.reward_max ? " · 보상 " + R.reward + "/" + R.reward_max : ""));
+      add(res, segbar(ct), legend(ct));
+      res.setAttribute("aria-label", "결론 " + agoText(R.ago_s) + (gd ? " · " + gd[0] + " " + R.reward + "/" + R.reward_max : "") + " · " + cf0.join(" · ") +
+        " · 확정 " + (ct.confirmed || 0) + " 미검증 " + (ct.unverified || 0) + " 충돌 " + (ct.conflicts || 0));
     } else {
-      add(res, el("span", "th", "최근 결론"), el("span", "q", "아직 끝난 회차가 없다"));
+      add(res, el("span", "th", "결론"), el("span", "l1", "아직 끝난 회차가 없다"));
     }
 
     // 할 일 — 숫자 셋(열림 · 막힘 · 내 몫), 0 이 아니면 아이콘
@@ -2278,6 +2344,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
   }
   $("srvs").addEventListener("click", openSrv);
   $("ask").addEventListener("click", openAsk);
+  $("job").addEventListener("click", openJob);
   $("res").addEventListener("click", openRes);
   $("tcell").addEventListener("click", openTasks);
   $("tog").addEventListener("click", function () {
@@ -3915,7 +3982,11 @@ async function buildGlance(env) {
     const rat = q && q.resets_at ? q.resets_at : a === "pickle" ? pickleItem(t * 1000).resets_at : null;
     const rms = rat ? Date.parse(rat) : NaN;
     const resetIn = Number.isFinite(rms) && rms > t * 1000 ? Math.round(rms / 1000 - t) : null;
-    return { id: a, name: BOARD_NAME[a], ring, color, quota: q ? q.id : null, current: c.turn === "current",
+    // 진행 상태 한 낱말(2026-12-10 사용자: "ai는 요약 2줄 진행상태") — doing · done · wait · skip · blocked · idle
+    const tst = typeof c.turn === "string" ? c.turn.split(":")[0] : "";
+    const st = says && says.state === "blocked" ? "blocked" : c.turn === "current" || (says && says.state === "doing") ? "doing"
+      : TURN_KO[tst] === "냄" ? "done" : tst === "skipped" ? "skip" : tst === "waiting" ? "wait" : "idle";
+    return { id: a, name: BOARD_NAME[a], ring, color, quota: q ? q.id : null, current: c.turn === "current", st,
       line: clip(line, 40), work: clip(work.join(" · "), 80), tasks: c.open_tasks || 0, done: c.today_done,
       reset: resetIn !== null ? kstMinute(rms).slice(11, 16) : null, reset_in_s: resetIn };
   });
@@ -3934,7 +4005,8 @@ async function buildGlance(env) {
     const tr = turns.find((x) => x && x.agent === a);
     const s = pl.current === a && pl.status === "running" ? "current"
       : tr && TURN_KO[tr.status] === "냄" ? "done" : tr && tr.status === "skipped" ? "skipped" : "waiting";
-    return { id: a, s };
+    const why = s === "skipped" && tr && typeof tr.skip_reason === "string" ? tr.skip_reason.split(/[;:]/)[0] : "";
+    return why ? { id: a, s, why: REASON_KO[why] || why } : { id: a, s };
   });
   const open = b.tasks;
   const user = open.filter((x) => x.owner === "user");
@@ -3946,7 +4018,10 @@ async function buildGlance(env) {
     ais, servers,
     round: { progress: b.pipeline.progress ?? null, current: b.pipeline.current ?? null,
       name: b.pipeline.current ? BOARD_NAME[b.pipeline.current] || b.pipeline.current : null,
-      done: dots.filter((d) => d.s === "done").length, total: dots.length, dots },
+      done: dots.filter((d) => d.s === "done").length, total: dots.length, dots,
+      // 통합 작업 두 줄(2026-12-10 사용자) — 넷이 같이 푸는 질문 · 맡겨 둔 통합 일(kind=ask) 수와 첫 줄
+      q: pl.question ? clip(scrubText(String(pl.question)), 60) : null, running: pl.status === "running",
+      ask: { n: open.filter((x) => x.kind === "ask").length, top: (open.find((x) => x.kind === "ask") || {}).title ? clip(open.find((x) => x.kind === "ask").title, 40) : null } },
     tasks: { open: open.length, blocked: open.filter((x) => x.state === "blocked").length, user: user.length,
       top: open.slice(0, 3).map((x) => clip(`${x.id} ${x.title} · ${BOARD_NAME[x.owner] || x.owner}${x.state === "blocked" ? " · 막힘" : ""}`, 60)) },
     alerts: alerts.slice(0, 5),

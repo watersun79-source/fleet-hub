@@ -475,7 +475,7 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
       (r.headers.get("content-security-policy") || "").includes("connect-src 'self'") &&
       mh.includes('name="apple-mobile-web-app-capable"') && mh.includes("viewport-fit=cover") && mh.includes("safe-area-inset-top") &&
       mh.includes('fetch("/4ai/glance"') && !mh.includes("/4ai/dash.json") && mh.includes("prefers-color-scheme: light") &&
-      mh.includes('id="res"') && mh.includes("data-reset") && mh.includes("최근 결론") && mh.includes("원격 브라우저") && mh.includes("a.work") &&
+      mh.includes('id="res"') && mh.includes("data-reset") && mh.includes('"결론"') && mh.includes("원격 브라우저") && mh.includes("a.work") &&
       /ICON = \{ green: "(✓|\\u2713)", yellow: "!", red: "(✕|\\u2715)"/.test(mh) && !mh.includes("innerHTML") && mh.includes('href="/4ai/dash"'), `${r.status} ${mh.length}`);
     // 2026-12-10 사용자: 라운드 칸은 빼고 · 피클에게 통합 일 · AI 하나에 단독 일 · 누르면 자세히
     check(`${pth} 맡기기 · 상세 시트`, !mh.includes('id="round"') && !mh.includes("라운드 ") && mh.includes('id="ask"') && mh.includes("피클에게 맡기기") &&
@@ -487,6 +487,8 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
     check(`${pth} 그림 대시보드`, ["function ring", "function meter", "function spark", "function segbar", "하루 낸 차례", "R.trend", "a.done", '"segc"', 'id="tog"', 'el("table")']
       .every((k) => mh.includes(k)) && !/<canvas|<script src/.test(mh));
     // 2026-12-10 사용자: 서버는 간단히 · AI 는 두 줄 요약 · 동그라미는 직관적으로(남은 한도 = 배터리처럼)
+    check(`${pth} 진행 상태 · 통합 작업 · 결론 한눈에`, ["function stChip", "function openJob", 'id="job"', '"steps"', "J.q", "function grade", "legend(ct)", "R.confirmed", '"$1호기"']
+      .every((k) => mh.includes(k)) && !mh.includes('id="day"'));
     check(`${pth} 간단 · 두 줄 · 남은 한도`, ["function twoLines", "function quotaRing", '"남음"', '"dots"', '"1호기"', 'id="why"'].every((k) => mh.includes(k)) &&
       !mh.includes('id="banner"'));
   }
@@ -1302,6 +1304,10 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       gai("gemini").current === true && gai("claude").current === false);
     check("glance 차례 점", g.round.progress === "2/4" && g.round.name === "Gemini" && g.round.done === 1 && g.round.total === 4 &&
       g.round.dots.map((d) => d.s).join() === "skipped,done,current,waiting", JSON.stringify(g.round));
+    // 2026-12-10 사용자: AI 는 두 줄 요약 + 진행 상태, 통합 작업도 두 줄 + 진행 상태
+    check("glance 진행 상태 · 통합 작업", gai("gemini").st === "doing" && gai("claude").st === "done" && gai("chatgpt").st === "skip" &&
+      g.round.dots[0].why === "몫 아낌" && typeof g.round.q === "string" && g.round.running === true && typeof g.round.ask.n === "number",
+      JSON.stringify([g.ais.map((x) => x.st), g.round]));
     const g7 = g.servers.find((x) => x.id === "h7");
     check("glance 서버: 색 · 24칸 그래프(마지막 칸 = 지금)", g7 && g7.color === "green" && g7.mem === 50 &&
       g7.spark.cpu.length === 24 && g7.spark.cpu[23] === 98 && g7.spark.cpu[0] === null && g7.spark.mem[23] === 50, JSON.stringify(g7));
