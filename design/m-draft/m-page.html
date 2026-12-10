@@ -1002,7 +1002,8 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     cin.style.height = "22px"; cin.style.height = Math.min(cin.scrollHeight, 66) + "px";
   }
   function cmdMenu() {
-    var it = [["4ai", "더 깊이 · 넷이 함께", "넷이 서로 검증 · 다음 회차"]].concat(["chatgpt", "gemini", "claude", "pickle"].map(function (x) { return [x, NAME[x] + "만", QUICK[x]]; }));
+    // 지휘자가 바뀌면 메뉴 설명도 따라간다: 넷이 함께 = 넷이 검증 → 지휘자 최종 합의, 지휘자 줄엔 "지휘 ·"
+    var it = [["4ai", "더 깊이 · 넷이 함께", "넷이 검증 → " + (NAME[COND] || COND) + " 최종 합의"]].concat(["chatgpt", "gemini", "claude", "pickle"].map(function (x) { return [x, NAME[x] + "만", (x === COND ? "지휘 · " : "") + QUICK[x]]; }));
     cpm.replaceChildren();
     it.forEach(function (m, k) {
       if (k === 1) { cpm.appendChild(el("hr")); cpm.appendChild(el("div", "lab2", "한 AI만 · 빠르게")); }
