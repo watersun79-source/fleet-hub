@@ -47,7 +47,7 @@ const { chromium } = require("playwright"); const fs = require("fs");
   const fit = `(function(){var W=360,C=${r.H},B=${r.B},d=document.documentElement,q=location.search;
 function p(n){var m=new RegExp("[?&]"+n+"=([0-9]+)").exec(q);return m?+m[1]:null}
 function ins(){var e=document.createElement("div");e.style.cssText="position:fixed;visibility:hidden;padding:env(safe-area-inset-top,0px) 0 env(safe-area-inset-bottom,0px)";d.appendChild(e);var s=getComputedStyle(e),r=[parseFloat(s.paddingTop)||0,parseFloat(s.paddingBottom)||0];e.remove();return r}
-function fit(){d.style.zoom="";var w=innerWidth,h=innerHeight;if(!w||!h)return;var i=ins(),T=p("top"),S=p("bottom");if(T===null)T=Math.max(i[0],47)+63;if(S===null)S=i[1];
+function fit(){d.style.zoom="";var w=innerWidth,h=innerHeight;if(!w||!h)return;var i=ins(),T=p("top"),S=p("bottom");if(T===null)T=Math.max(i[0],47)+63;if(S===null){S=i[1];if(!S&&/iPhone/.test(navigator.userAgent)&&screen.height>=812&&h>=screen.height-1)S=34}
 var k=Math.round(Math.max(.65,Math.min(1.3,w/W,(h-T-S-B)/C))*1000)/1000;d.style.zoom=String(k);d.style.setProperty("--top",(T/k).toFixed(1)+"px");d.style.setProperty("--rb",((S+B)/k).toFixed(1)+"px");d.style.setProperty("--sbp",S+"px");d.style.setProperty("--iz",String(1/k));d.style.setProperty("--pst",Math.max(i[0],47)+"px")}
 fit();addEventListener("resize",fit)})();`;
   const html = `<!DOCTYPE html>
