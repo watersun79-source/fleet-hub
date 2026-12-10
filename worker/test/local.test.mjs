@@ -44,7 +44,7 @@ r = await worker.fetch(new Request(base + "/push", {
   method: "POST",
   headers: { authorization: "Bearer test-token-123", "content-type": "application/json" },
   body: JSON.stringify({
-    id: "h1", role: "oracle-1", cpu_pct: 93.4, mem_used_mb: 402, mem_total_mb: 960,
+    id: "h1", role: "oracle-1", cpu_pct: 93.4, steal_pct: 71.2, mem_used_mb: 402, mem_total_mb: 960,
     workers_ok: true, tests_ok: true, head: "2b22c15", sync_age_s: 61,
     email: "should-be-dropped", phone: "010-0000-0000",
     "4ai_turn": "claude", "4ai_progress": "2/4", "4ai_reward": 8.1, "4ai_round": "r4-x",
@@ -54,7 +54,7 @@ j = await r.json();
 check("POST /push ok", r.status === 200 && j.ok === true, JSON.stringify(j));
 const stored = JSON.parse(env.FLEET_KV._m.get("node:h1"));
 check("화이트리스트 밖 필드 제거", stored.email === undefined && stored.phone === undefined, JSON.stringify(stored));
-check("허용 필드 보존", stored.cpu_pct === 93.4 && stored.head === "2b22c15");
+check("허용 필드 보존", stored.cpu_pct === 93.4 && stored.steal_pct === 71.2 && stored.head === "2b22c15");
 check("4ai 미러 필드 보존", stored["4ai_turn"] === "claude" && stored["4ai_reward"] === 8.1, JSON.stringify(stored));
 
 // 5) 두 번째 노드 + 잘못된 id 거절
@@ -1268,7 +1268,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
 
     // 24시간 추이(그래프용) — 기록이 실제로 쓰일 때만 DO 에 한 점, KV 쓰기 0
     r = await worker.fetch(new Request(base + "/push", { method: "POST", headers: { authorization: "Bearer test-token-123" },
-      body: JSON.stringify({ id: "h7", cpu_pct: 97.5, mem_used_mb: 476, mem_total_mb: 952, disk_pct: 18.8, load1: 6.2 }) }), renv);
+      body: JSON.stringify({ id: "h7", cpu_pct: 97.5, steal_pct: 72.4, mem_used_mb: 476, mem_total_mb: 952, disk_pct: 18.8, load1: 6.2 }) }), renv);
     check("push h7 저장", r.status === 200 && (await r.json()).stored === true);
     let sj = await (await worker.fetch(new Request(base + "/4ai/series"), renv)).json();
     check("/4ai/series: 점 [초, CPU, 메모리%, 디스크, load]", sj.ok && sj.cols.join() === "t,cpu_pct,mem_pct,disk_pct,load1" &&
@@ -1309,7 +1309,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       g.round.dots[0].why === "몫 아낌" && typeof g.round.q === "string" && g.round.running === true && typeof g.round.ask.n === "number",
       JSON.stringify([g.ais.map((x) => x.st), g.round]));
     const g7 = g.servers.find((x) => x.id === "h7");
-    check("glance 서버: 색 · 24칸 그래프(마지막 칸 = 지금)", g7 && g7.color === "green" && g7.mem === 50 &&
+    check("glance 서버: 색 · steal · 24칸 그래프(마지막 칸 = 지금)", g7 && g7.color === "green" && g7.mem === 50 && g7.steal === 72.4 &&
       g7.spark.cpu.length === 24 && g7.spark.cpu[23] === 98 && g7.spark.cpu[0] === null && g7.spark.mem[23] === 50, JSON.stringify(g7));
     check("glance 할 일 · 알림", g.tasks.user === 1 && g.tasks.top.length >= 1 && g.tasks.top.every((x) => x.length <= 61) &&
       g.alerts.includes("사용자 할 일 1") && g.alerts.includes("피클 한도 0% 남음") && g.alerts.length <= 5, JSON.stringify([g.tasks, g.alerts]));

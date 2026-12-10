@@ -28,7 +28,7 @@ const MAX_BODY = 4096;              // push 본문 상한
 const ALLOWED_FIELDS = [
   "id", "role", "cpu_pct", "mem_used_mb", "mem_total_mb", "load1",
   "disk_pct", "uptime_s", "workers_ok", "tests_ok", "head", "sync_age_s",
-  "a1_ready", "note",
+  "a1_ready", "note", "steal_pct",
   "4ai_round", "4ai_turn", "4ai_progress", "4ai_consensus", "4ai_reward", "4ai_agents",
 ];
 
@@ -1091,7 +1091,7 @@ async function buildUsage(env, opts = {}) {
     ...fromRelay.filter((i) => i.pct >= USAGE_HOT_PCT).map((i) => `${i.id} ${i.used}/${i.limit} (${i.pct}%)`)];
   for (const [id, n] of Object.entries(st.nodes)) {
     const mem = Number(n.mem_total_mb) > 0 ? Math.round((1000 * Number(n.mem_used_mb)) / Number(n.mem_total_mb)) / 10 : null;
-    const row = { ok: n.ok === true, age_s: n.age_s, cpu_pct: n.cpu_pct ?? null, mem_pct: Number.isFinite(mem) ? mem : null,
+    const row = { ok: n.ok === true, age_s: n.age_s, cpu_pct: n.cpu_pct ?? null, steal_pct: n.steal_pct ?? null, mem_pct: Number.isFinite(mem) ? mem : null,
       mem_total_mb: n.mem_total_mb ?? null, disk_pct: n.disk_pct ?? null, load1: n.load1 ?? null,
       uptime_d: Number(n.uptime_s) > 0 ? Math.round(Number(n.uptime_s) / 8640) / 10 : null };
     nodes[id] = row;
@@ -1278,7 +1278,7 @@ async function toolGetFleetStatus(args, env) {
     stale_after_s: st.stale_after_s,
     nodes,
     summary: Object.entries(nodes).map(([id, n]) => ({
-      id, ok: n.ok === true, age_s: n.age_s, cpu_pct: n.cpu_pct ?? null,
+      id, ok: n.ok === true, age_s: n.age_s, cpu_pct: n.cpu_pct ?? null, steal_pct: n.steal_pct ?? null,
       load1: n.load1 ?? null, mem_used_mb: n.mem_used_mb ?? null, mem_total_mb: n.mem_total_mb ?? null,
       tests_ok: n.tests_ok ?? null, workers_ok: n.workers_ok ?? null, head: n.head ?? null,
       turn_4ai: n["4ai_turn"] ?? null, progress_4ai: n["4ai_progress"] ?? null, reward_4ai: n["4ai_reward"] ?? null,
@@ -1575,7 +1575,8 @@ async function buildDash(env) {
   const nodeDetail = {};
   for (const [id, n] of Object.entries(st.nodes)) {
     const mem = Number(n.mem_total_mb) > 0 ? Math.round((1000 * Number(n.mem_used_mb)) / Number(n.mem_total_mb)) / 10 : null;
-    nodeDetail[id] = { mem_pct: Number.isFinite(mem) ? mem : null, load1: n.load1 ?? null, workers_ok: n.workers_ok ?? null };
+    nodeDetail[id] = { mem_pct: Number.isFinite(mem) ? mem : null, load1: n.load1 ?? null, workers_ok: n.workers_ok ?? null,
+      steal_pct: n.steal_pct ?? null };
   }
   const llm = await llmQuota(env);
   const history = (await fouraiHistory(env)).slice(0, DASH_HISTORY).map((h) => ({
@@ -3852,7 +3853,7 @@ async function buildBoard(env, opts = {}) {
   const servers = {};
   for (const [id, n] of Object.entries(st.nodes)) {
     const mem = Number(n.mem_total_mb) > 0 ? Math.round((1000 * Number(n.mem_used_mb)) / Number(n.mem_total_mb)) / 10 : null;
-    servers[id] = { ...brief.nodes[id], mem_pct: Number.isFinite(mem) ? mem : null };
+    servers[id] = { ...brief.nodes[id], mem_pct: Number.isFinite(mem) ? mem : null, steal_pct: n.steal_pct ?? null };
   }
   const tasks = board ? board.tasks : [];
   const next = state && Array.isArray(state.next_actions) ? state.next_actions.slice(0, 3)
@@ -3996,7 +3997,7 @@ async function buildGlance(env) {
     if (!n.ok) alerts.push(`${id} 소식 없음`);
     else if (n.tests_ok === false) alerts.push(`${id} 시험 실패`);
     const pts = series && series.nodes ? series.nodes[id] : null;
-    return { id, ok: !!n.ok, color, ago_s: n.age_s ?? null, cpu: n.cpu_pct ?? null, mem: n.mem_pct ?? null, disk: n.disk_pct ?? null,
+    return { id, ok: !!n.ok, color, ago_s: n.age_s ?? null, cpu: n.cpu_pct ?? null, steal: n.steal_pct ?? null, mem: n.mem_pct ?? null, disk: n.disk_pct ?? null,
       tests: n.tests_ok ?? null, spark: pts && pts.length ? { cpu: glanceSpark(pts, 1, t), mem: glanceSpark(pts, 2, t) } : null };
   });
   const turns = Array.isArray(pl.turns) ? pl.turns : [];
