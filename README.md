@@ -19,7 +19,8 @@ GitHub Actions  ──push(선택)──┘        │  KV: node:h1, node:h2, la
 
 * **방향은 단방향 outbound** 다. 오라클 호기에 인바운드 포트·방화벽 구멍을 열지 않는다.
   (기존 서버는 22/111/53 만 열려 있음을 확인했다.)
-* 저장하는 값은 화이트리스트로 제한: `id/role/cpu_pct/mem_*/load1/disk_pct/uptime_s/workers_ok/tests_ok/head/sync_age_s/a1_ready/note`.
+* 저장하는 값은 화이트리스트로 제한: `id/role/cpu_pct/steal_pct/mem_*/load1/disk_pct/uptime_s/workers_ok/tests_ok/head/sync_age_s/a1_ready/note`.
+* `cpu_pct` 는 호기 프로그램이 쓴 몫(하이퍼바이저 steal 을 뺌), `steal_pct` 는 하이퍼바이저가 가져간 몫이다(2026-12-10~, 그전 `cpu_pct` 는 steal 포함이라 무료 호기에서 늘 100% 근처). 푸셔 정본은 ai-token-optimization `tools/4ai-hub/fleet_push.py` — 4-AI 허브가 호기의 푸셔를 그것에 맞춰 끼운다. `deploy/fleet_push.py` 는 사본.
   이메일·전화번호·경로·기억 본문은 워커가 버린다(로컬 테스트로 검증).
 
 ## 부품

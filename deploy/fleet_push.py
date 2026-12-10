@@ -10,6 +10,13 @@
 사용
   fleet_push.py --id h1 --role oracle-1            # 평소(크론)
   fleet_push.py --id h2 --role oracle-2 --dry-run  # 보낼 내용만 확인
+
+CPU(2026-12-10~): cpu_pct 는 이 호기 프로그램이 쓴 몫이다 — 하이퍼바이저가 가져간 steal 은 뺀다.
+  무료 호기는 steal 이 70% 넘게 잡혀 예전 값(steal 포함)이 늘 100% 근처였다. steal 은 steal_pct 로 따로 보낸다.
+
+정본은 ai-token-optimization/tools/4ai-hub/fleet_push.py 다. 4-AI 허브가 selfupdate 크론마다 호기의
+~/pickle-memory/tools/fleet_push.py 와 견줘 다르면 --dry-run 을 거친 뒤 바꿔 끼운다(four_ai_hub/pusher.py).
+fleet-hub/deploy/fleet_push.py 는 같은 파일의 사본이다.
 """
 from __future__ import annotations
 
@@ -30,7 +37,7 @@ TOKEN_FILE = "/home/ubuntu/.fleet-hub-token"
 ALLOWED = {
     "id", "role", "cpu_pct", "mem_used_mb", "mem_total_mb", "load1",
     "disk_pct", "uptime_s", "workers_ok", "tests_ok", "head", "sync_age_s",
-    "a1_ready", "note",
+    "a1_ready", "note", "steal_pct",
     "4ai_round", "4ai_turn", "4ai_progress", "4ai_consensus", "4ai_reward", "4ai_agents",
 }
 
@@ -52,24 +59,35 @@ def read_mem():
     return used, total
 
 
-def read_cpu_pct(interval: float = 1.0):
-    """/proc/stat 두 스냅샷(1초 간격)으로 CPU 사용률(%)을 구한다."""
-    def snap():
-        with open("/proc/stat") as f:
-            vals = [int(x) for x in f.readline().split()[1:]]
-        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)  # idle + iowait
-        return idle, sum(vals)
+def cpu_split(before, after):
+    """/proc/stat 두 표본 → (우리 몫 %, steal %). 표본은 cpu_ticks() 의 (idle, steal, total)."""
+    if not before or not after:
+        return None, None
+    di, ds, dt = (after[i] - before[i] for i in range(3))
+    if dt <= 0 or di < 0 or ds < 0:
+        return None, None
+    own = max(0.0, 100.0 * (dt - di - ds) / dt)
+    return round(own, 1), round(100.0 * ds / dt, 1)
 
+
+def cpu_ticks(path: str = "/proc/stat"):
+    """(idle+iowait, steal, total) — guest · guest_nice 는 user · nice 에 이미 들어 있어 total 에서 뺀다."""
     try:
-        i1, t1 = snap()
-        time.sleep(interval)
-        i2, t2 = snap()
-        dt, di = t2 - t1, i2 - i1
-        if dt <= 0:
-            return None
-        return round((1 - di / dt) * 100, 1)
+        with open(path) as f:
+            vals = [int(x) for x in f.readline().split()[1:9]]
+        vals += [0] * (8 - len(vals))
+        return vals[3] + vals[4], vals[7], sum(vals)
     except Exception:
         return None
+
+
+def read_cpu(interval: float = 1.0):
+    """1초 간격 두 표본으로 (CPU 우리 몫 %, steal %)."""
+    t1 = cpu_ticks()
+    if t1 is None:
+        return None, None
+    time.sleep(interval)
+    return cpu_split(t1, cpu_ticks())
 
 
 def read_uptime():
@@ -144,10 +162,12 @@ def build_payload(node_id: str, role: str) -> dict:
     workers = fs.get("workers") or {}
     sync = fs.get("sync") or {}
 
+    cpu, steal = read_cpu()
     p = {
         "id": node_id,
         "role": role,
-        "cpu_pct": read_cpu_pct(),
+        "cpu_pct": cpu,
+        "steal_pct": steal,
         "load1": load1,
         "disk_pct": disk_pct,
         "uptime_s": read_uptime(),
