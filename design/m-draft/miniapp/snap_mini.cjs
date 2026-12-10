@@ -6,6 +6,8 @@ const { chromium } = require("playwright"); const fs = require("fs");
   const b = await chromium.launch();
   const c = await b.newContext({ viewport: { width: 360, height: 2000 }, isMobile: true, hasTouch: true });
   const p = await c.newPage(); await p.goto("file://" + src); await p.waitForSelector(".ai"); await p.waitForTimeout(400);
+  // 아래 입력 칸 키우기(2026-12-11 사용자: "아래 채팅창 좀더 키워") — 46 → 58px, 단추 40 → 50px, 글자 16 → 18px
+  await p.addStyleTag({ content: ".cbar{min-height:58px;gap:4px;padding:4px 5px 4px 4px;border-radius:29px}.cb{width:50px;height:50px}.cb svg{width:28px;height:28px}.cb.plus svg{width:30px;height:30px}" });
   const r = await p.evaluate(() => {
     const d = document;
     d.documentElement.style.zoom = ""; d.documentElement.removeAttribute("data-fit");
@@ -46,7 +48,7 @@ const { chromium } = require("playwright"); const fs = require("fs");
 function p(n){var m=new RegExp("[?&]"+n+"=([0-9]+)").exec(q);return m?+m[1]:null}
 function ins(){var e=document.createElement("div");e.style.cssText="position:fixed;visibility:hidden;padding:env(safe-area-inset-top,0px) 0 env(safe-area-inset-bottom,0px)";d.appendChild(e);var s=getComputedStyle(e),r=[parseFloat(s.paddingTop)||0,parseFloat(s.paddingBottom)||0];e.remove();return r}
 function fit(){d.style.zoom="";var w=innerWidth,h=innerHeight;if(!w||!h)return;var i=ins(),T=p("top"),S=p("bottom");if(T===null)T=Math.max(i[0],47)+63;if(S===null)S=i[1];
-var k=Math.round(Math.max(.7,Math.min(1.3,w/W,(h-T-S)/(C+B)))*1000)/1000;d.style.zoom=String(k);d.style.setProperty("--top",(T/k).toFixed(1)+"px");d.style.setProperty("--bot",(S/k).toFixed(1)+"px");d.style.setProperty("--iz",String(1/k));d.style.setProperty("--pst",Math.max(i[0],47)+"px")}
+var k=Math.round(Math.max(.65,Math.min(1.3,w/W,(h-T-S-B)/C))*1000)/1000;d.style.zoom=String(k);d.style.setProperty("--top",(T/k).toFixed(1)+"px");d.style.setProperty("--rb",((S+B)/k).toFixed(1)+"px");d.style.setProperty("--sbp",S+"px");d.style.setProperty("--iz",String(1/k));d.style.setProperty("--pst",Math.max(i[0],47)+"px")}
 fit();addEventListener("resize",fit)})();`;
   const html = `<!DOCTYPE html>
 <html lang="ko">
@@ -58,10 +60,10 @@ fit();addEventListener("resize",fit)})();`;
 <style>
 ${r.css}
 /* 피클 미니앱 전체 화면: 위 = 피클 메뉴 자리(--top), 아래 = 명령 칸 + 홈 막대 자리(--bot) — 값은 아래 스크립트가 확대 비율에 맞춰 넣는다 */
-body{padding:calc(var(--top,0px) + 8px) 12px calc(var(--bot,0px) + ${r.B + 2}px)} /* 결론 카드 아래 6 + 2 = 8px 띄움 */
-.cmp{padding-bottom:calc(var(--bot,0px) + 4px)}
+body{padding:calc(var(--top,0px) + 8px) 12px calc(var(--rb,${r.B}px) + 2px)} /* 결론 카드 아래 6 + 2 = 8px 띄움 */
+.cmp{zoom:var(--iz,1);padding-bottom:calc(var(--sbp,0px) + 4px)} /* 입력 칸은 늘 실제 크기 */
 ${preview ? PK_CSS : ""}
-.cbar .cph{flex:1;min-width:0;padding:0 4px;font:16px/1.3 -apple-system,system-ui,sans-serif;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cbar .cph{flex:1;min-width:0;padding:0 6px;font:18px/1.3 -apple-system,system-ui,sans-serif;font-size:clamp(13px,calc(6.5vw - 7.5px),18px);color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 </style>
 </head>
 <body>

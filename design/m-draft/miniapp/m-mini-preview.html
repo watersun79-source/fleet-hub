@@ -148,9 +148,13 @@ header{display: flex; align-items: center; gap: 8px; min-width: 0px; height: 56p
 .rv .rbig{font-size: 26px; font-weight: 600; line-height: 1; letter-spacing: -0.5px;}
 .rv .rbig small{font-size: 15px; font-weight: 500; color: var(--ink2); letter-spacing: 0px;}
 .rv svg{margin-left: auto; flex: 0 0 auto;}
+.cbar{min-height: 58px; gap: 4px; padding: 4px 5px 4px 4px; border-radius: 29px;}
+.cb{width: 50px; height: 50px;}
+.cb svg{width: 28px; height: 28px;}
+.cb.plus svg{width: 30px; height: 30px;}
 /* 피클 미니앱 전체 화면: 위 = 피클 메뉴 자리(--top), 아래 = 명령 칸 + 홈 막대 자리(--bot) — 값은 아래 스크립트가 확대 비율에 맞춰 넣는다 */
-body{padding:calc(var(--top,0px) + 8px) 12px calc(var(--bot,0px) + 58px)} /* 결론 카드 아래 6 + 2 = 8px 띄움 */
-.cmp{padding-bottom:calc(var(--bot,0px) + 4px)}
+body{padding:calc(var(--top,0px) + 8px) 12px calc(var(--rb,68px) + 2px)} /* 결론 카드 아래 6 + 2 = 8px 띄움 */
+.cmp{zoom:var(--iz,1);padding-bottom:calc(var(--sbp,0px) + 4px)} /* 입력 칸은 늘 실제 크기 */
 .pk{position:fixed;left:0;right:0;top:0;z-index:9;zoom:var(--iz,1);height:calc(var(--pst,47px) + 63px);pointer-events:none;background:linear-gradient(to bottom,var(--bg) 82%,transparent)}
 .pk .pb{position:absolute;top:calc(var(--pst,47px) + 6px);width:44px;height:44px;border-radius:50%;display:grid;place-items:center;background:rgba(120,120,128,.12);color:var(--ink)}
 .pk .pb svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round}
@@ -158,7 +162,7 @@ body{padding:calc(var(--top,0px) + 8px) 12px calc(var(--bot,0px) + 58px)} /* 결
 .pk .pc{left:50%;margin-left:-22px;background:var(--card);box-shadow:0 1px 6px rgba(0,0,0,.12)}
 .pk .mo{width:30px;height:25px;border-radius:9px;background:linear-gradient(180deg,#5cb8ff,#2f86f0);display:flex;align-items:center;justify-content:center;gap:5px;box-shadow:inset 0 -2px 3px rgba(0,0,0,.12)}
 .pk .mo i{display:block;width:5px;height:9px;border-radius:3px;background:#111;box-shadow:inset 1px 1px 0 rgba(255,255,255,.55)}
-.cbar .cph{flex:1;min-width:0;padding:0 4px;font:16px/1.3 -apple-system,system-ui,sans-serif;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cbar .cph{flex:1;min-width:0;padding:0 6px;font:18px/1.3 -apple-system,system-ui,sans-serif;font-size:clamp(13px,calc(6.5vw - 7.5px),18px);color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 </style>
 </head>
 <body>
@@ -184,11 +188,11 @@ body{padding:calc(var(--top,0px) + 8px) 12px calc(var(--bot,0px) + 58px)} /* 결
 <div class="cb go" id="cgo" aria-label="음성 대화"><svg viewBox="0 0 24 24" aria-hidden="true" class="wav"><path d="M5.5 10v4"></path><path d="M9.5 6.5v11"></path><path d="M14.5 8.5v7"></path><path d="M18.5 10.5v3"></path></svg><svg viewBox="0 0 24 24" aria-hidden="true" class="snd"><path d="M12 19V5.5"></path><path d="M6 11.5l6-6 6 6"></path></svg></div>
 </div>
 </div><div class="pk" aria-hidden="true"><span class="pb pl"><svg viewBox="0 0 20 20"><path d="M4 7h12M4 13h12"/></svg></span><span class="pb pc"><span class="mo"><i></i><i></i></span></span><span class="pb pr"><svg viewBox="0 0 20 20"><circle cx="4" cy="10" r="1.9"/><circle cx="10" cy="10" r="1.9"/><circle cx="16" cy="10" r="1.9"/></svg></span></div>
-<script>(function(){var W=360,C=716,B=56,d=document.documentElement,q=location.search;
+<script>(function(){var W=360,C=716,B=68,d=document.documentElement,q=location.search;
 function p(n){var m=new RegExp("[?&]"+n+"=([0-9]+)").exec(q);return m?+m[1]:null}
 function ins(){var e=document.createElement("div");e.style.cssText="position:fixed;visibility:hidden;padding:env(safe-area-inset-top,0px) 0 env(safe-area-inset-bottom,0px)";d.appendChild(e);var s=getComputedStyle(e),r=[parseFloat(s.paddingTop)||0,parseFloat(s.paddingBottom)||0];e.remove();return r}
 function fit(){d.style.zoom="";var w=innerWidth,h=innerHeight;if(!w||!h)return;var i=ins(),T=p("top"),S=p("bottom");if(T===null)T=Math.max(i[0],47)+63;if(S===null)S=i[1];
-var k=Math.round(Math.max(.7,Math.min(1.3,w/W,(h-T-S)/(C+B)))*1000)/1000;d.style.zoom=String(k);d.style.setProperty("--top",(T/k).toFixed(1)+"px");d.style.setProperty("--bot",(S/k).toFixed(1)+"px");d.style.setProperty("--iz",String(1/k));d.style.setProperty("--pst",Math.max(i[0],47)+"px")}
+var k=Math.round(Math.max(.65,Math.min(1.3,w/W,(h-T-S-B)/C))*1000)/1000;d.style.zoom=String(k);d.style.setProperty("--top",(T/k).toFixed(1)+"px");d.style.setProperty("--rb",((S+B)/k).toFixed(1)+"px");d.style.setProperty("--sbp",S+"px");d.style.setProperty("--iz",String(1/k));d.style.setProperty("--pst",Math.max(i[0],47)+"px")}
 fit();addEventListener("resize",fit)})();</script>
 </body>
 </html>
