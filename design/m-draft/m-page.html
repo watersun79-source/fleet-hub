@@ -89,7 +89,7 @@ h1{flex:none}
 .l1{display:flex;align-items:center;gap:6px;min-width:0;font-weight:600;font-size:14px}
 .l1 span,.l2 span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .l2{display:flex;gap:6px;min-width:0;font-size:12px;color:var(--ink2);margin-top:-2px}
-.ck{flex:none;color:var(--blue);font-weight:700}
+.ck{flex:none;color:var(--green);font-weight:700}
 .steps{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:2px;flex:1;min-width:0}
 .jobb .pg{display:flex;align-items:center;gap:8px;min-width:0;font-size:12px;color:var(--ink2);white-space:nowrap}
 .jobb .l1{font-size:15px}
@@ -105,12 +105,12 @@ h1{flex:none}
 .rw{display:inline-flex;align-items:center;gap:6px;margin-left:auto;font-weight:600;font-size:13px}
 .seg{display:flex;gap:2px;height:20px}
 .seg i{display:flex;align-items:center;padding-left:7px;border-radius:4px;font:700 12px/1 system-ui,sans-serif;font-style:normal;color:#fff;min-width:6px;overflow:hidden}
-.seg i.ok{background:var(--blue)}.seg i.uv{background:var(--yellow);color:#1c1c1e}.seg i.cf{background:var(--red)}.seg i.none{background:var(--fill2)}
+.seg i.ok{background:var(--green);color:#1c1c1e}.seg i.uv{background:var(--yellow);color:#1c1c1e}.seg i.cf{background:var(--red)}.seg i.none{background:var(--fill2)}
 .lg{display:flex;gap:12px;font-size:11px;color:var(--ink2);flex-wrap:wrap}
 .lg span{display:inline-flex;align-items:center;gap:4px}
 .th .lg{gap:9px;margin-left:4px;font-weight:400;flex-wrap:nowrap;min-width:0;overflow:hidden}
 .lg span::before{content:"";width:8px;height:8px;border-radius:2px;background:var(--fill2)}
-.lg .ok::before{background:var(--blue)}.lg .uv::before{background:var(--yellow)}.lg .cf::before{background:var(--red)}
+.lg .ok::before{background:var(--green)}.lg .uv::before{background:var(--yellow)}.lg .cf::before{background:var(--red)}
 .kpi{display:flex;justify-content:space-between;gap:4px}
 .kpi>span{display:flex;flex-direction:column;align-items:flex-start;gap:2px;min-width:0}
 .kpi b{display:flex;align-items:center;gap:4px;font-size:22px;font-weight:600;line-height:1}
@@ -203,7 +203,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 .ok1 p{color:var(--ink2);font-size:13px;text-align:center;word-break:keep-all}
 .cl{display:grid;grid-template-columns:16px 1fr 56px;gap:8px;align-items:center;padding:9px 14px;width:100%;cursor:pointer}
 .cl+.cl{border-top:.5px solid var(--sep)}
-.cl b{color:var(--blue);font-weight:700}
+.cl b{color:var(--green);font-weight:700}
 .cl span{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cl.open span{white-space:normal;word-break:keep-all;overflow-wrap:anywhere}
 .cl .mt{height:4px}
@@ -277,8 +277,8 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     return [parts[0], parts.length > 1 ? parts.slice(1).join(" · ") : (a.line && a.line !== parts[0] ? a.line : "")];
   }
   // 서버 색(2026-12-10 사용자): 정상 파랑 · 주의 노랑 · 비정상 빨강, 막대는 값 80% 노랑 · 95% 빨강
-  function scol(x) { var c = x.color || (x.ok ? "green" : "red"); return c === "green" ? "blue" : c; }
-  function vcol(v) { return v === null || v === undefined ? "gray" : v >= 95 ? "red" : v >= 80 ? "yellow" : "blue"; }
+  function scol(x) { var c = x.color || (x.ok ? "green" : "red"); return c; }
+  function vcol(v) { return v === null || v === undefined ? "gray" : v >= 95 ? "red" : v >= 80 ? "yellow" : "green"; }
   // CPU 막대 — 우리 몫(steal 뺀 값, 값대로 파랑 · 노랑 · 빨강) + 빗금 회색 클라우드 몫(steal). steal 이 없으면 막대 하나.
   function cpuMeter(x) {
     if (typeof x.steal !== "number") return meter(x.cpu, vcol(x.cpu));
@@ -348,7 +348,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
   var ROLE = { chatgpt: "초안", claude: "검증", gemini: "보완", pickle: "최종 합의" };
   function grade(rw, rm) {
     if (rw === null || rw === undefined || !rm) return null;
-    var r = rw / rm; return r >= 0.75 ? ["좋음", "blue"] : r >= 0.5 ? ["보통", "yellow"] : ["낮음", "red"];
+    var r = rw / rm; return r >= 0.75 ? ["좋음", "green"] : r >= 0.5 ? ["보통", "yellow"] : ["낮음", "red"];
   }
   function agoText(sec) { return sec === null || sec === undefined || !isFinite(sec) ? "?" : sec < 60 ? "방금" : sec < 3600 ? Math.round(sec / 60) + "분 전" : sec < 172800 ? Math.round(sec / 3600) + "시간 전" : Math.round(sec / 86400) + "일 전"; }
   function n(v) { return v === null || v === undefined ? "–" : Math.round(v); }
@@ -505,8 +505,8 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       var br = g.browser;
       if (br) {
         var bb = box("srv"), t = el("div", "th");
-        add(t, icon(br.ok ? "blue" : "red", true), el("span", "", "원격 브라우저"), el("small", "", br.ok ? (br.engine || "준비") : "안 됨"));
-        add(bb, t, mrow("오늘", br.cap ? 100 * (br.today || 0) / br.cap : 0, (br.today || 0) + (br.cap ? "/" + br.cap : ""), "blue"));
+        add(t, icon(br.ok ? "green" : "red", true), el("span", "", "원격 브라우저"), el("small", "", br.ok ? (br.engine || "준비") : "안 됨"));
+        add(bb, t, mrow("오늘", br.cap ? 100 * (br.today || 0) / br.cap : 0, (br.today || 0) + (br.cap ? "/" + br.cap : ""), br.cap ? vcol(100 * (br.today || 0) / br.cap) : "green"));
         p.appendChild(bb);
       }
     });
@@ -537,7 +537,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
             var r = el("button", "cl"); r.type = "button";
             var pc = typeof x.consensus === "number" ? Math.round(x.consensus * 100) : null, mw = el("span");
             mw.style.display = "grid"; mw.style.gap = "2px";
-            add(mw, meter(pc, "blue"), el("small", "num", pc === null ? "" : "합의 " + pc + "%")); mw.lastChild.style.fontSize = "10px"; mw.lastChild.style.color = "var(--ink2)"; mw.lastChild.style.textAlign = "right";
+            add(mw, meter(pc, "green"), el("small", "num", pc === null ? "" : "합의 " + pc + "%")); mw.lastChild.style.fontSize = "10px"; mw.lastChild.style.color = "var(--ink2)"; mw.lastChild.style.textAlign = "right";
             add(r, el("b", "", "✓"), el("span", "", txt(x)), mw);
             r.setAttribute("aria-label", "확정 · " + txt(x) + (pc === null ? "" : " · 합의 " + pc + "%"));
             expander(r); cb.appendChild(r);
@@ -619,7 +619,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
   // ── 첫 화면 ──
   function render(g) {
     var col = g.color || "gray";
-    var pc = col === "green" ? "blue" : col; // 정상 파랑 ✓ · 주의 노랑 ! · 위급 빨강 ✕ — 서버 · 결론과 같은 색
+    var pc = col; // 정상 초록 ✓ · 주의 노랑 ! · 위급 빨강 ✕ — AI 동그라미 · 서버 · 결론과 같은 색
     $("pic").className = "ic " + pc; $("pic").textContent = ICON[pc] || ICON.gray;
     $("ptx").textContent = LV[col] || "확인 중";
     $("pill").setAttribute("aria-label", "전체 상태 " + (LV[col] || "") + " · " + String(g.why || "").replace(/\bh([12])(?![0-9a-z])/g, "$1호기"));
@@ -664,7 +664,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var sv0 = g.servers || [], okn = sv0.filter(function (x) { return x.ok; }).length, br = g.browser;
     // 상태 색: 정상 파랑 ✓ · 주의 노랑 ! · 비정상 빨강 ✕ — 머리에 한 낱말, 줄마다 아이콘. 막대는 값으로 80% 노랑 · 95% 빨강.
     var nBad = sv0.filter(function (x) { return scol(x) === "red"; }).length, nWarn = sv0.filter(function (x) { return scol(x) === "yellow"; }).length;
-    var sst = nBad ? ["red", "비정상 " + nBad] : nWarn ? ["yellow", "주의 " + nWarn] : ["blue", "정상"];
+    var sst = nBad ? ["red", "비정상 " + nBad] : nWarn ? ["yellow", "주의 " + nWarn] : ["green", "정상"];
     var sc = el("span", "st srvst"); add(sc, icon(sst[0], true), document.createTextNode(sst[1]));
     var sh = el("span", "th"); add(sh, el("span", "", "서버"), sc);
     if (sv0.some(function (x) { return typeof x.steal === "number"; })) sh.appendChild(cloudKey("클라우드"));
