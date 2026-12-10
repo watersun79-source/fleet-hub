@@ -28,26 +28,24 @@ button{font:inherit;color:inherit;background:none;border:0;-webkit-tap-highlight
 .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 /* 맨 위 = 한 칸 두 줄(초안 31 — 사용자: "젤 위 칸이 4줄인데 2줄로 바꿔")
    왼쪽: ① 판정 크게 ② 통합 진행 캡슐 [3/4] + 지금 차례 AI(알림이면 까닭). 오른쪽 2×2: ① AI · 서버 ② 할 일 · 결론 — 색 네모 그림(무엇) + 상태 말 */
-/* 초안 33 — 한 줄: [판정] [3/4] [가장 신경 쓸 것 하나 + 외 N] (까닭이 있으면 3/4 대신 까닭) */
-header{display:flex;align-items:center;gap:7px;min-width:0;height:52px;margin:0 0 6px;padding:0 10px 0 10px;border-radius:18px;background:var(--card)}
-.ha{display:flex;align-items:center;gap:7px;flex:none;min-width:0}
-.ha .h1{display:flex;align-items:center;min-width:0}
-.ha #why{display:none}
-#why:not(:empty)~.hp{display:none} /* 알림 땐 3/4 를 빼고 까닭을 오른쪽에 */
+header{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:10px;align-items:center;margin:0 0 6px;padding:12px 12px 12px 13px;border-radius:20px;background:var(--card)}
+.ha{display:flex;flex-direction:column;align-items:flex-start;gap:8px;min-width:0;max-width:122px}
+.ha .h1{display:flex;align-items:center;gap:5px;min-width:0;width:100%;height:26px}
+.ha #why{display:block;min-width:0;max-width:100%;font-size:15px;line-height:20px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#why:not(:empty)~.hp{display:none} /* 알림 땐 까닭이 진행 자리에 */
 .ha #ago{font-size:13px;color:var(--ink2);white-space:nowrap} /* 5분 넘게 묵었을 때만 */
-.ov{display:flex;align-items:center;gap:5px;flex:none;font:700 24px/1 -apple-system,"SF Pro Display",system-ui,sans-serif;white-space:nowrap;letter-spacing:-.5px}
-.ov .ic{width:27px;height:27px;font-size:15px}
-.hp{display:flex;align-items:center;gap:5px;min-width:0;font-size:15px;line-height:20px;color:var(--ink2)}
-.hp>span:last-child{display:none} /* 이름은 오른쪽 한마디 · 아래 카드에 */.hp b{color:var(--ink);font-weight:600}
-.hp .stp{display:inline-flex;align-items:center;gap:3px;flex:none;height:26px;padding:0 7px 0 4px;border-radius:13px;background:rgba(0,122,255,.12);color:var(--blue);font:700 15px/1 -apple-system,system-ui,sans-serif;font-variant-numeric:tabular-nums}
+.ov{display:flex;align-items:center;gap:6px;flex:none;font:700 31px/1 -apple-system,"SF Pro Display",system-ui,sans-serif;white-space:nowrap;letter-spacing:-.5px}
+.ov .ic{width:33px;height:33px;font-size:19px}
+.hp{display:flex;align-items:center;gap:5px;min-width:0;width:100%;font-size:15px;line-height:20px;color:var(--ink2)}
+.hp>span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}.hp b{color:var(--ink);font-weight:600}
+.hp .stp{display:inline-flex;align-items:center;gap:4px;flex:none;height:26px;padding:0 8px 0 4px;border-radius:13px;background:rgba(0,122,255,.12);color:var(--blue);font:700 15px/1 -apple-system,system-ui,sans-serif;font-variant-numeric:tabular-nums}
 .hp .stp svg{width:18px;height:18px;transform:rotate(-90deg)}.hp .stp .rt{fill:none;stroke:rgba(0,122,255,.25);stroke-width:2.6}.hp .stp .rf{fill:none;stroke:currentColor;stroke-width:2.6;stroke-linecap:round}
 .hp .stp.idle{background:var(--fill);color:var(--ink2);padding:0 8px}
 @media (prefers-color-scheme: dark){.hp .stp{background:rgba(10,132,255,.24)}}
 .hp .to{color:var(--ink3)}
-.sum{display:flex;align-items:center;flex:1 1 auto;min-width:0;padding-left:8px;border-left:1px solid var(--sep);height:28px}
-.sum .sc{flex:1 1 auto;height:28px;gap:4px}.sum .sc .ic{width:17px;height:17px;font-size:10px}
-.sum .sc .v{font-size:15px;letter-spacing:-.5px}.sum .sc .v.nb{font-weight:500;color:var(--ink2)}
-.sc .pl{flex:none;margin-left:auto;padding:2px 5px;border-radius:10px;background:var(--fill2);color:var(--ink2);font:600 13px/16px -apple-system,system-ui,sans-serif}
+.sum{display:grid;grid-template-columns:minmax(0,1fr);gap:9px;align-content:center;min-width:0;padding-left:10px;border-left:1px solid var(--sep)}
+.sum .sc .sk{width:62px}
+.sc .pl{flex:none;margin-left:auto;padding:2px 7px;border-radius:10px;background:var(--fill2);color:var(--ink2);font:600 13px/16px -apple-system,system-ui,sans-serif}
 .sc{display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:4px;min-width:0;height:30px;padding:0;border-radius:6px;background:none;white-space:nowrap;color:var(--ink);cursor:pointer;text-align:left}
 .sc .sk{display:flex;align-items:center;gap:6px;flex:none;font-size:14.5px;line-height:18px;font-weight:600;color:var(--ink2)}
 .sc .sq{display:grid;place-items:center;width:22px;height:22px;flex:none;border-radius:6px;background:var(--gray);color:#fff;font:700 10px/1 system-ui,sans-serif}
@@ -63,17 +61,16 @@ header{display:flex;align-items:center;gap:7px;min-width:0;height:52px;margin:0 
 #why{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;min-width:0;color:var(--ink);font-weight:600;overflow:hidden;white-space:normal;word-break:keep-all}
 #why:empty{display:none}
 .row2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px;margin-bottom:6px}
-.row1{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;margin-bottom:6px} /* 초안 33: 서버 · 할 일은 한 줄에 하나씩 */
 .chev{color:var(--ink3);font-weight:600}
 .rb{position:relative;display:inline-grid;place-items:center;flex:none}
-.cdb{position:absolute;left:50%;bottom:-12px;transform:translateX(-50%);padding:1px 6px;border-radius:7px;background:var(--ink);color:var(--card);font:700 10.5px/1.35 -apple-system,system-ui,sans-serif;white-space:nowrap;box-shadow:0 0 0 2px var(--card)}
+.cdb{position:absolute;left:50%;bottom:-6px;transform:translateX(-50%);padding:1px 6px;border-radius:7px;background:var(--ink);color:var(--card);font:700 10.5px/1.35 -apple-system,system-ui,sans-serif;white-space:nowrap;box-shadow:0 0 0 2px var(--card)}
 .rb svg{display:block}
 .rb b{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1;font-weight:700;letter-spacing:-.3px;font-variant-numeric:tabular-nums}
 .rb b small{font-size:9px;font-weight:500;color:var(--ink2);margin-top:2px;letter-spacing:0}
-.ai{display:flex;flex-direction:column;gap:5px;min-width:0;padding:8px 8px 9px}
+.ai{display:flex;flex-direction:column;gap:5px;min-width:0;padding:8px 9px 9px}
 .ai.now{box-shadow:inset 0 0 0 2px var(--blue)}
 .ai .top{display:flex;align-items:center;gap:5px;min-width:0}
-.ai .rb b{font-size:14px}.ai .rb b small{font-size:10px;margin-top:0}
+.ai .rb b{font-size:15px}.ai .rb b small{font-size:10px;margin-top:0}
 .ai .meta{display:flex;flex-direction:column;justify-content:center;gap:4px;min-width:0;flex:1;height:50px}
 .ai .rs{font-size:14px;letter-spacing:-.3px;overflow:hidden;text-overflow:ellipsis}
 .ai .pg{display:flex;align-items:center;gap:5px;min-width:0;font-size:15px;color:var(--ink2);white-space:nowrap}
@@ -81,7 +78,7 @@ header{display:flex;align-items:center;gap:7px;min-width:0;height:52px;margin:0 
 .ai .ln.wk b{font-weight:600}.ai .ln.wk .more{font-weight:400;color:var(--ink2)}
 .ai .ln.wk{font-size:17px;line-height:21px;font-weight:400;white-space:normal;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;word-break:keep-all;overflow-wrap:anywhere}
 .ai .pg{margin-top:auto}
-.ai .nm{display:flex;align-items:center;gap:3px;font-weight:600;font-size:18px;letter-spacing:-.3px;white-space:nowrap}
+.ai .nm{display:flex;align-items:center;gap:4px;font-weight:600;font-size:19px;letter-spacing:-.3px;white-space:nowrap}
 .ai .nm .chev{margin-left:auto}
 .badge{background:var(--blue);color:#fff;border-radius:5px;padding:1px 5px;font-size:10px;font-weight:700}
 .rs{display:block;font-size:11px;color:var(--ink2);white-space:nowrap}
@@ -275,15 +272,15 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 .vc .row button.pri{background:var(--blue);color:#fff}.vc .row button:disabled{opacity:.35}
 /* ── 그래픽 카드(초안 26) ── */
 /* 서버 — 미터 목록, 호기마다 세로 칸 */
-.sg{display:grid;grid-template-columns:56px minmax(0,1fr) minmax(0,1fr);column-gap:14px;row-gap:4px;align-items:end;flex:1;align-content:center}
-.sg .hn{display:flex;align-items:center;gap:4px;min-width:0;font-size:16px;letter-spacing:-.3px;line-height:18px;font-weight:600;white-space:nowrap}
-.sg .lb{font-size:14.5px;color:var(--ink2);line-height:1.1;align-self:center;white-space:nowrap}
+.sg{display:grid;grid-template-columns:39px minmax(0,1fr) minmax(0,1fr);column-gap:5px;row-gap:4px;align-items:end;flex:1;align-content:center}
+.sg .hn{display:flex;align-items:center;gap:2px;min-width:0;font-size:13.5px;letter-spacing:-.3px;line-height:18px;font-weight:600;white-space:nowrap}
+.sg .lb{font-size:12.5px;color:var(--ink2);line-height:1.1;align-self:center;white-space:nowrap}
 .sg .lb small{display:flex;align-items:center;gap:2px;font-size:9.5px;line-height:11px;margin-top:1px;letter-spacing:-.3px}
 .sg .lb small i{display:inline-block;width:9px;height:7px;border-radius:2px;background:repeating-linear-gradient(135deg,var(--gray) 0 2px,transparent 2px 4px)}
 .sg .cv{display:flex;flex-direction:column;gap:3px;min-width:0}
-.sg .cv b{font-size:17px;font-weight:600;line-height:1;font-variant-numeric:tabular-nums}.sg .cv b small{font-size:11px;font-weight:500;color:var(--ink2);margin-left:1px}
+.sg .cv b{font-size:15px;font-weight:600;line-height:1;font-variant-numeric:tabular-nums}.sg .cv b small{font-size:11px;font-weight:500;color:var(--ink2);margin-left:1px}
 .sg .mt{height:8px;border-radius:4px}.sg .mt i{border-radius:4px}
-.sg .off{font-size:14.5px;line-height:17px;color:var(--ink2);white-space:nowrap}
+.sg .off{font-size:12px;line-height:15px;letter-spacing:-.4px;color:var(--ink2);white-space:nowrap}
 /* 할 일 — 큰 수 + 얇은 나눔 막대 */
 #tcell .th .chev{margin-left:auto}
 #tcell .tv{display:flex;align-items:center;gap:10px;min-width:0}
@@ -295,37 +292,37 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 .tlg .red::before{background:var(--red)}.tlg .yellow::before{background:var(--yellow)}.tlg span:not([class])::before{display:none}
 #tcell .tl1{display:flex;align-items:center;gap:4px;font-size:16px;line-height:19px;font-weight:600;min-width:0}#tcell .tl1>span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 /* 통합 작업 — 차례 흐름 */
-.flow{display:flex;align-items:center;gap:3px;min-width:0;height:26px}
-.flow .fs{display:flex;align-items:center;gap:3px;flex:none;font-size:13.5px;font-weight:600;white-space:nowrap}
-.flow .nd{display:grid;place-items:center;width:23px;height:23px;box-sizing:border-box;border-radius:50%;background:var(--fill2);color:var(--ink2);font:700 10.5px/1 -apple-system,system-ui,sans-serif;flex:none}
+.flow{display:flex;align-items:center;gap:4px;min-width:0;height:26px}
+.flow .fs{display:flex;align-items:center;gap:4px;flex:none;font-size:13.5px;font-weight:600;white-space:nowrap}
+.flow .nd{display:grid;place-items:center;width:25px;height:25px;box-sizing:border-box;border-radius:50%;background:var(--fill2);color:var(--ink2);font:700 10.5px/1 -apple-system,system-ui,sans-serif;flex:none}
 .flow .done .nd{background:var(--green);color:#fff}
 .flow .current .nd{background:var(--blue);color:#fff;box-shadow:0 0 0 3px rgba(0,122,255,.22)}
 .flow .skipped .nd{background:none;border:1.5px dashed var(--ink3);color:var(--ink3)}
 .flow .skipped .fl{color:var(--ink3);font-weight:500}.flow .waiting .fl{color:var(--ink2);font-weight:500}
-.flow .ln{flex:1;min-width:6px;height:2px;border-radius:1px;background:var(--ink3)}
+.flow .ln{flex:1;min-width:8px;height:2px;border-radius:1px;background:var(--ink3)}
 .flow .ln.done{background:var(--green)}.flow .ln.wait{background:repeating-linear-gradient(90deg,var(--ink3) 0 4px,transparent 4px 7px)}
 .flow .fx{font-size:14px;color:var(--ink2)}
 /* 초안 27 — 오른쪽 위 꺾쇠(제목 줄 없는 카드) · 서버 제목은 표 왼쪽 위 칸 · 할 일 세 수 한 줄 */
 #srvs,#tcell{position:relative}
 .chev.cc{position:absolute;top:8px;right:9px;font-size:15px;line-height:18px}
-.sg .lb.sgt{display:flex;align-items:center;gap:2px;align-self:center;font-size:15px;font-weight:600;line-height:18px;color:var(--ink2)}
-.sg .hn .ic{width:16px;height:16px;font-size:9.5px}
+.sg .lb.sgt{display:flex;align-items:center;gap:1px;align-self:center;font-size:14px;font-weight:600;line-height:18px;color:var(--ink2)}
+.sg .hn .ic{width:13px;height:13px;font-size:8px}
 #srvs.tile{padding-left:10px;padding-right:10px}
-.sgk{display:flex;align-items:center;gap:5px;margin-top:2px;font-size:13.5px;line-height:16px;color:var(--ink2);white-space:nowrap}
+.sgk{display:flex;align-items:center;gap:5px;margin-top:auto;font-size:12.5px;line-height:16px;color:var(--ink2);white-space:nowrap}
 .sgk i{display:inline-block;width:14px;height:8px;border-radius:2px;background:repeating-linear-gradient(135deg,var(--gray) 0 2px,transparent 2px 4px)}
 .tst{display:flex;min-width:0;padding-right:5px}
 .tst .ts{display:flex;flex-direction:column;gap:1px;flex:1 1 0;min-width:0;padding-left:7px;border-left:1px solid var(--sep)}
 .tst .ts:first-child{padding-left:0;border-left:0}
-.tst .tk{font-size:14px;line-height:17px;font-weight:600;color:var(--ink2);white-space:nowrap}
-.tst b{font-size:26px;line-height:28px;font-weight:600;letter-spacing:-.5px;font-variant-numeric:tabular-nums}
+.tst .tk{font-size:12.5px;line-height:16px;font-weight:600;color:var(--ink2);white-space:nowrap}
+.tst b{font-size:22px;line-height:23px;font-weight:600;letter-spacing:-.5px;font-variant-numeric:tabular-nums}
 .tst .tn{display:flex;align-items:center;gap:4px}.tst .tn .ic{width:16px;height:16px;font-size:9.5px}.tst .zero b{color:var(--ink3)}
 .tls{display:flex;flex-direction:column;gap:2px;min-width:0}
-#tcell .tls .tl1{font-size:16.5px;line-height:21px;font-weight:500;gap:5px}#tcell .tls .tl1.none{color:var(--ink2)}
-#tcell .tl1 .ic{width:19px;height:19px;font-size:11px}
-#tcell .tl1 .om{display:grid;place-items:center;flex:none;width:19px;height:19px;border-radius:50%;background:var(--fill2);color:var(--ink2);font:700 9px/1 -apple-system,system-ui,sans-serif;letter-spacing:-.2px}
+#tcell .tls .tl1{font-size:14.5px;line-height:18px;font-weight:500;gap:5px}#tcell .tls .tl1.none{color:var(--ink2)}
+#tcell .tl1 .ic{width:16px;height:16px;font-size:10px}
+#tcell .tl1 .om{display:grid;place-items:center;flex:none;width:17px;height:17px;border-radius:50%;background:var(--fill2);color:var(--ink2);font:700 8.5px/1 -apple-system,system-ui,sans-serif;letter-spacing:-.2px}
 /* 결론 — 통계 칸 + 추이 선 */
 .rv{display:flex;align-items:center;gap:8px;min-width:0;height:26px}
-.rv .rk{flex:none;font-size:14px;font-weight:600;color:var(--ink2);white-space:nowrap}
+.rv .rk{font-size:14px;font-weight:600;color:var(--ink2)}
 .rv .rbig{font-size:26px;font-weight:600;line-height:1;letter-spacing:-.5px}.rv .rbig small{font-size:15px;font-weight:500;color:var(--ink2);letter-spacing:0}
 .rv svg{margin-left:auto;flex:none}
 </style>
@@ -338,7 +335,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 </header>
 <!-- 순서: 상태 보고(AI 넷 · 서버) → 진행(할 일 · 통합 작업) → 결과 보고(결론) -->
 <div class="row2" id="ais"></div>
-<div class="row1">
+<div class="row2">
   <button type="button" class="card tile tap" id="srvs"></button>
   <button type="button" class="card tile tap" id="tcell"></button>
 </div>
@@ -383,7 +380,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
   // 그래서 확대 · 축소 뒤 폭은 늘 390 이상 — 12 Pro 와 같은 배치 그대로라 어느 폰에서도 글자가 더 잘리지 않는다.
   // 폭이 바뀔 때(처음 · 가로세로 전환)만 다시 잰다 — 스크롤로 사파리 툴바가 접혀 높이만 바뀔 때 화면이 출렁이지 않게.
   // 시트 높이도 같은 비율로(--vh: 확대 뒤 CSS px 로 본 화면 높이).
-  var FIT_W = 340, fitAt = 0; // 초안 30: 사용자 "전체 글자 크기를 키워" — 폭만 맞춘다(기준 360px → 390 폰에서 1.08배). 한 화면을 넘으면 아래로 넘겨 본다(맨 위 칸이 한눈 요약).
+  var FIT_W = 360, fitAt = 0; // 초안 30: 사용자 "전체 글자 크기를 키워" — 폭만 맞춘다(기준 360px → 390 폰에서 1.08배). 한 화면을 넘으면 아래로 넘겨 본다(맨 위 칸이 한눈 요약).
   function insetsY() {
     var d = document.createElement("div"); d.style.cssText = "position:fixed;visibility:hidden;padding:var(--sat) 0 var(--sab)";
     document.documentElement.appendChild(d); var cs = getComputedStyle(d), v = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0); d.remove(); return v;
@@ -814,7 +811,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     c.setAttribute("aria-label", k + " " + parts.join(", "));
     if (fn) c.addEventListener("click", fn); return c;
   }
-  function sumChips(g, why) {
+  function sumChips(g) {
     var S = $("sum"), ais = g.ais || [], sv = g.servers || [], R = g.result, T = g.tasks || {};
     function cnt(f) { return ais.filter(f).length; }
     var aBad = ais.filter(function (a) { return a.st === "blocked" || a.color === "red"; });
@@ -848,25 +845,13 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var att = items.filter(function (x) { return x.c === "red" || x.c === "yellow"; }).sort(function (x, y) { return RK[x.c] - RK[y.c]; });
     var show = att.slice(0, 2);
     [items[1], items[3], items[0], items[2]].forEach(function (x) { if (show.length < 2 && show.indexOf(x) < 0) show.push(x); }); // 빈 줄은 서버 → 결론 순으로 채움
-    // 맨 위 한 줄(초안 33 — 사용자: "위 칸 2줄을 1줄로"): [판정] [3/4] + 지금 가장 신경 쓸 것 하나(까닭 → 빨강 → 주황) + "외 N".
-    // 신경 쓸 것이 없으면 지금 누가 무엇을 하는지. 네 가지 모두는 화면 읽기 이름 · 아래 카드 · 음성에.
-    var TT = { ai: aBad.length ? "AI 막힘 " + aBad.length : aLow.length > 1 ? "AI 한도 낮음 " + aLow.length : "AI 한도 낮음",
-      srv: "서버 " + srv[1][0], task: T.blocked ? "막힌 일 " + T.blocked : "내 할 일 " + (T.user || 0), res: "결론 " + res[1][0] };
-    var hp = hpLine(g), top = att[0], btn = el("button", "sc tap"), txt, more = 0, tcol;
-    btn.type = "button";
-    if (why) { txt = why; tcol = g.color === "red" ? "red" : "yellow"; more = Math.max(0, att.length - 1); }
-    else if (top) { txt = TT[top.g]; tcol = top.c; more = att.length - 1; }
-    if (txt) {
-      btn.appendChild(icon(tcol, true)); btn.appendChild(el("span", "v", txt));
-      if (more > 0) { var pl = el("span", "pl", "외 " + more); pl.setAttribute("aria-hidden", "true"); btn.appendChild(pl); }
-      btn.setAttribute("aria-label", txt + (att.length > (why ? 1 : 1) ? " · 그 밖에 " + att.slice(why ? 0 : 1).filter(function (x) { return !why || TT[x.g] !== txt; }).map(function (x) { return TT[x.g]; }).join(", ") : ""));
-      if (top && top.fn) btn.addEventListener("click", top.fn);
-    } else {
-      var hd = hp.replace(/^통합 \d+단계, /, "").replace(/, 다음 .*$/, "");
-      btn.appendChild(el("span", "v nb", g.round && g.round.running ? hd : "할 일 없음 · 모두 정상"));
-      btn.setAttribute("aria-label", hp); btn.addEventListener("click", openJob);
+    var chips = show.map(function (x) { return sumChip(x.c, x.k, x.v, x.fn, x.g, "", x.vd); });
+    if (att.length > 2) {
+      var others = att.slice(2), pl = el("span", "pl", "외 " + others.length); pl.setAttribute("aria-hidden", "true"); chips[1].appendChild(pl);
+      chips[1].setAttribute("aria-label", chips[1].getAttribute("aria-label") + " · 그 밖에 " + others.map(function (x) { return x.k + " " + (x.vd || x.v[0]); }).join(", "));
     }
-    S.replaceChildren(btn);
+    S.replaceChildren.apply(S, chips); // 네 가지 모두는 화면 읽기 이름 · 아래 카드 · 음성에
+    var hp = hpLine(g);
     S.setAttribute("aria-label", "통합 상태 — AI " + ai[1].join(", ") + " / 서버 " + srv[1].join(", ") + " / 할 일 " + tk[1].join(", ") + " / 결론 " + res[1].join(", "));
     SAY = [hp, "AI " + ai[1][0], "서버 " + srv[1][0], "할 일 " + tk[1][0], "결론 " + res[1][0]];
   }
@@ -904,6 +889,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     COND = g.conductor || "pickle";
     $("pic").className = "ic " + col; $("pic").textContent = ICON[col] || ICON.gray; $("ptx").textContent = LV[col] || "확인 중";
     $("ovr").setAttribute("aria-label", "전체 " + (LV[col] || "확인 중") + (g.why ? " · " + String(g.why).replace(/\bh([12])(?![0-9a-z])/g, "$1호기") : ""));
+    sumChips(g);
 
     // 알림은 제목 아래 한 줄(자리를 따로 쓰지 않는다). 반지(한도) · 할 일 칸에 이미 보이는 것은 빼고 — 전부는 할 일 시트에.
     var wy = $("why"); wy.replaceChildren();
@@ -914,7 +900,6 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       var wt = String(bad ? g.why : al[0]).replace(/\bh([12])(?![0-9a-z])/g, "$1호기"); // 서버 이름은 화면 어디서나 1호기 · 2호기
       wy.textContent = wt + (rest > 0 ? " +" + rest : "");  // 알림이 있으면 "방금 갱신" 자리를 쓴다
     }
-    sumChips(g, (al.length || bad) ? wt : ""); // 맨 위 한 줄(까닭이 있으면 그것이 먼저)
 
     var box1 = $("ais"); box1.replaceChildren();
     (g.ais || []).forEach(function (a) {
@@ -929,7 +914,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
         var rs = el("span", "rs"); rs.setAttribute("data-reset", String(a.reset_in_s)); meta.appendChild(rs);
       }
       // 지휘자 표시 — 동그라미 아래에 작은 "지휘" 딱지(지휘자가 바뀌면 그 AI 카드로 옮겨 간다)
-      var rg = quotaRing(a, 44, 4.5);
+      var rg = quotaRing(a, 48, 5);
       if (a.id === COND) { var cdb = el("span", "cdb", "지휘"); cdb.setAttribute("aria-hidden", "true"); rg.appendChild(cdb); }
       add(top, rg, meta);
       // 아래 두 줄: 작업 내용 / [상태 칩] 진행 상태(허브 job · prog, 옛 응답이면 work 두 마디)
@@ -997,7 +982,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       if (k) fl.appendChild(el("i", "ln " + (d.s === "waiting" ? "wait" : jd[k - 1].s === "done" ? "done" : "past")));
       var rl = roleOf(d.id, d) === "최종 합의" ? "합의" : roleOf(d.id, d);
       var st = el("span", "fs " + d.s);
-      add(st, el("span", "nd", MONO[d.id] || "?"), el("span", "fl", d.s === "skipped" ? "건너뜀" : rl));
+      add(st, el("span", "nd", MONO[d.id] || "?"), el("span", "fl", d.s === "skipped" ? "건너뜀" : rl + (d.s === "current" ? " 중" : "")));
       fl.appendChild(st);
     });
     fl.setAttribute("aria-hidden", "true");
@@ -1016,7 +1001,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       add(rv, el("span", "rk", "결론"), rbig);
       if (gd) { var gc = el("span", "st"); add(gc, icon(gd[1], true), document.createTextNode(gd[0])); rv.appendChild(gc); }
       var trd = Array.isArray(R.trend) ? R.trend : [];
-      if (trd.length > 1) rv.appendChild(spark(trd, 96, 26, R.reward_max || 9));
+      if (trd.length > 1) rv.appendChild(spark(trd, 140, 26, R.reward_max || 9));
       rv.appendChild(chev());
       res.appendChild(rv);
       var cf0 = Array.isArray(R.confirmed) ? R.confirmed : [];
@@ -1085,7 +1070,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var rs = document.querySelectorAll(".rs[data-reset]");
     for (var i = 0; i < rs.length; i++) {
       var l = Number(rs[i].getAttribute("data-reset")) - gone();
-      rs[i].textContent = "↻ " + (l >= 36000 ? Math.round(l / 3600) + "시간" : left(l)); // 10시간 넘으면 시간만(카드 폭)
+      rs[i].textContent = "↻ " + left(l);
       rs[i].className = "rs" + (l < 3600 ? " soon" : "");
     }
   }
