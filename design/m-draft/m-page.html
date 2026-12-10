@@ -41,12 +41,13 @@ header{display:flex;flex-direction:column;gap:5px;margin:0 2px 6px}
 .hp .stp.idle{background:var(--fill);color:var(--ink2);padding:0 8px}
 @media (prefers-color-scheme: dark){.hp .stp{background:rgba(10,132,255,.24)}}
 .hp .to{color:var(--ink3)}
-.sum{display:flex;gap:4px;min-width:0}
-.sc{display:flex;align-items:center;gap:4px;flex:1 1 auto;min-width:0;height:32px;padding:0 6px 0 5px;border-radius:10px;background:var(--card);white-space:nowrap;color:var(--ink);cursor:pointer}
-.sc .sq{display:grid;place-items:center;width:21px;height:21px;flex:none;border-radius:5.5px;background:var(--gray);color:#fff;font:700 12px/1 system-ui,sans-serif}
+.sum{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;min-width:0}
+.sc{display:flex;flex-direction:column;align-items:stretch;justify-content:center;gap:3px;min-width:0;height:47px;padding:0 8px;border-radius:12px;background:var(--card);white-space:nowrap;color:var(--ink);cursor:pointer;text-align:left}
+.sc .sk{display:flex;align-items:center;gap:5px;min-width:0;font-size:12.5px;line-height:17px;font-weight:600;color:var(--ink2)}
+.sc .sq{display:grid;place-items:center;width:17px;height:17px;flex:none;border-radius:4.5px;background:var(--gray);color:#fff;font:700 10px/1 system-ui,sans-serif}
 .sc .sq.green{background:var(--green)}.sc .sq.yellow{background:var(--yellow)}.sc .sq.red{background:var(--red)}
-.sc .sq svg{width:14.5px;height:14.5px;fill:none;stroke:#fff;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round}.sc .sq svg.f{fill:#fff;stroke:none}
-.sc .v{font-size:13.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;letter-spacing:-.3px}
+.sc .sq svg{width:12.5px;height:12.5px;fill:none;stroke:#fff;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round}.sc .sq svg.f{fill:#fff;stroke:none}
+.sc .v{font-size:15px;line-height:18px;font-weight:600;overflow:hidden;text-overflow:ellipsis;letter-spacing:-.3px}
 
 .sub{color:var(--ink2);font-size:12px}
 .ic{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--gray);color:#fff;font:700 12px/1 system-ui,sans-serif;flex:none}
@@ -297,6 +298,17 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 .flow .ln{flex:1;min-width:8px;height:2px;border-radius:1px;background:var(--ink3)}
 .flow .ln.done{background:var(--green)}.flow .ln.wait{background:repeating-linear-gradient(90deg,var(--ink3) 0 4px,transparent 4px 7px)}
 .flow .fx{font-size:14px;color:var(--ink2)}
+/* 초안 27 — 오른쪽 위 꺾쇠(제목 줄 없는 카드) · 서버 제목은 표 왼쪽 위 칸 · 할 일 세 수 한 줄 */
+#srvs,#tcell{position:relative}
+.chev.cc{position:absolute;top:8px;right:9px;font-size:15px;line-height:18px}
+.sg .lb.sgt{align-self:center;font-size:14px;font-weight:600;line-height:18px;color:var(--ink2)}
+.tst{display:flex;min-width:0;padding-right:5px}
+.tst .ts{display:flex;flex-direction:column;gap:1px;flex:1 1 0;min-width:0;padding-left:7px;border-left:1px solid var(--sep)}
+.tst .ts:first-child{padding-left:0;border-left:0}
+.tst .tk{font-size:12.5px;line-height:16px;font-weight:600;color:var(--ink2);white-space:nowrap}
+.tst b{font-size:24px;line-height:26px;font-weight:600;letter-spacing:-.5px;font-variant-numeric:tabular-nums}
+.tst .tk{display:flex;align-items:center;gap:3px}.tst .tk .ic{width:14px;height:14px;font-size:8.5px}.tst .zero b{color:var(--ink3)}
+#tcell .tbar{flex:none;width:100%}
 /* 결론 — 통계 칸 + 추이 선 */
 .rv{display:flex;align-items:center;gap:8px;min-width:0;height:26px}
 .rv .rk{font-size:14px;font-weight:600;color:var(--ink2)}
@@ -769,11 +781,12 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
   };
   function glyph(g) { var d = GL[g], v = document.createElementNS(NS, "svg"); v.setAttribute("viewBox", "0 0 24 24"); v.setAttribute("aria-hidden", "true"); if (d[1]) v.setAttribute("class", d[1]);
     d[0].forEach(function (x) { var p = document.createElementNS(NS, "path"); p.setAttribute("d", x); v.appendChild(p); }); return v; }
-  function sumChip(col, k, v, fn, g) {
+  // 타일 = 위 이름(k, 또는 짧은 이름 kd) · 아래 상태 한마디(parts[0], 또는 짧은 말 vd). 화면 읽기에는 긴 말 그대로.
+  function sumChip(col, k, v, fn, g, kd, vd) {
     var parts = Array.isArray(v) ? v : [v];
     var c = el("button", "sc tap"), sq = el("span", "sq " + (col || "gray")); c.type = "button";
     if (g && GL[g]) sq.appendChild(glyph(g)); else sq.textContent = ICON[col] || ICON.gray;
-    sq.setAttribute("aria-hidden", "true"); add(c, sq, el("span", "v", parts[0]));
+    sq.setAttribute("aria-hidden", "true"); var sk = el("span", "sk"); add(sk, sq, el("span", "", kd || k)); add(c, sk, el("span", "v", vd || parts[0]));
     c.setAttribute("aria-label", k + " " + parts.join(", "));
     if (fn) c.addEventListener("click", fn); return c;
   }
@@ -802,7 +815,8 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     if (T.open && (T.blocked || T.user)) tp.push("열림 " + T.open);
     var tk = [T.blocked ? "red" : T.user ? "yellow" : "green", tp];
     S.replaceChildren(
-      sumChip(ai[0], "AI", ai[1], ai[2] ? function () { openAI(ai[2]); } : null, "ai"),
+      // AI 타일: 막힘이 없으면 이름을 "AI 한도"로, 말은 짧게(낮음 1 · 모두 여유) — 네 칸 같은 너비에 들게
+      sumChip(ai[0], "AI", ai[1], ai[2] ? function () { openAI(ai[2]); } : null, "ai", aBad.length ? "AI" : "AI 한도", aBad.length ? "" : aLow.length ? "낮음 " + aLow.length : "모두 여유"),
       sumChip(srv[0], "서버", srv[1], openSrv, "srv"), sumChip(tk[0], "할 일", tk[1], openTasks, "task"), sumChip(res[0], "결론", res[1], openRes, "res")); // 상태 → 진행 → 결과 순
     var hp = hpLine(g);
     S.setAttribute("aria-label", "통합 상태 — AI " + ai[1].join(", ") + " / 서버 " + srv[1].join(", ") + " / 할 일 " + tk[1].join(", ") + " / 결론 " + res[1].join(", "));
@@ -886,9 +900,8 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     // 상태 색: 정상 파랑 ✓ · 주의 노랑 ! · 비정상 빨강 ✕ — 머리에 한 낱말, 줄마다 아이콘. 막대는 값으로 80% 노랑 · 95% 빨강.
     var nBad = sv0.filter(function (x) { return scol(x) === "red"; }).length, nWarn = sv0.filter(function (x) { return scol(x) === "yellow"; }).length;
     var sst = nBad ? ["red", "이상 " + nBad] : nWarn ? ["yellow", "주의 " + nWarn] : ["green", "정상"];
-    var sc = el("span", "st srvst"); add(sc, icon(sst[0], true), document.createTextNode(sst[1]));
-    var sh = el("span", "th"); add(sh, el("span", "", "서버"), sc);
-    sh.appendChild(chev()); sb.appendChild(sh);
+    // 제목 "서버"는 표의 왼쪽 위 빈 칸에(한 줄 아낌) — 상태는 맨 위 서버 타일 · 호기 이름 옆 아이콘이 말한다
+    var sch = chev(); sch.classList.add("cc"); sb.appendChild(sch);
     // 미터 목록 — 호기마다 세로 칸: 위 이름(상태 아이콘), 아래 CPU · 메모리(값 위, 막대 아래). 막대는 값 80% 노랑 · 95% 빨강, CPU 는 우리 몫 + 클라우드 몫(회색 빗금).
     var bars = el("span", "sg"), hosts = sv0.slice(0, 2);
     var hasCl = hosts.some(function (x) { return x.ok && typeof x.steal === "number"; });
@@ -898,7 +911,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       var v = el("b", "", n(x[k])); v.appendChild(el("small", "", "%"));
       add(c, v, k === "cpu" ? cpuMeter(x) : meter(x.mem, vcol(x.mem))); return c;
     };
-    bars.appendChild(el("span", "lb"));
+    bars.appendChild(el("span", "lb sgt", "서버"));
     hosts.forEach(function (x) { var h = el("span", "hn"); add(h, icon(scol(x), true), el("span", "", SNAME[x.id] || x.id)); bars.appendChild(h); });
     var lcp = el("span", "lb", "CPU");
     if (hasCl) { var ck = el("small"); add(ck, el("i"), document.createTextNode("클라우드")); lcp.appendChild(ck); }
@@ -906,7 +919,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     bars.appendChild(el("span", "lb", "메모리")); hosts.forEach(function (x) { bars.appendChild(cellOf(x, "mem")); });
     bars.setAttribute("aria-hidden", "true");
     sb.appendChild(bars);
-    sb.setAttribute("aria-label", "서버 " + okn + "/" + sv0.length + " 정상 · " + sv0.map(function (x) { return (SNAME[x.id] || x.id) + " CPU " + n(x.cpu) + "%" + (typeof x.steal === "number" ? "(클라우드 몫 " + n(x.steal) + "%)" : "") + " 메모리 " + n(x.mem) + "%"; }).join(", "));
+    sb.setAttribute("aria-label", "서버 " + sst[1] + " · " + okn + "/" + sv0.length + " 정상 · " + sv0.map(function (x) { return (SNAME[x.id] || x.id) + " CPU " + n(x.cpu) + "%" + (typeof x.steal === "number" ? "(클라우드 몫 " + n(x.steal) + "%)" : "") + " 메모리 " + n(x.mem) + "%"; }).join(", "));
 
     // 통합 작업 — 두 줄(넷이 같이 푸는 질문 / 지금 누가 무엇을 · 맡겨 둔 통합 일) + 네 칸 진행 막대
     var J = g.round || {}, jb = $("job"); jb.replaceChildren();
@@ -971,21 +984,23 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var tk = g.tasks || {}, tc = $("tcell"); tc.replaceChildren();
     // iOS 통계 칸처럼: 큰 수(열린 일) + 얇은 나눔 막대(막힘 빨강 · 내 몫 주황 · AI 몫 회색) + 범례(0 이 아닌 것만) + 가장 급한 한 줄
     var tOpen = tk.open || 0, tBl = tk.blocked || 0, tUs = tk.user || 0, tAi = Math.max(0, tOpen - tBl - tUs);
-    var th = el("span", "th"); add(th, el("span", "", "할 일"), chev()); tc.appendChild(th);
-    var tv = el("span", "tv"), tbig = el("b", "", String(tOpen)), tbar = el("span", "tbar");
-    tbig.appendChild(el("small", "", "개"));
+    var tch = chev(); tch.classList.add("cc"); tc.appendChild(tch);
+    var tst = el("span", "tst");
+    [["", "할 일", tOpen], ["red", "막힘", tBl], ["yellow", "내 몫", tUs]].forEach(function (x) {
+      // 수는 글자색(검정), 상태는 이름 옆 아이콘(막힘 빨강 ✕ · 내 몫 주황 !)으로 — 0 이면 흐리게
+      var c = el("span", "ts" + (x[2] > 0 ? "" : " zero")), tk0 = el("span", "tk", x[1]);
+      if (x[0] && x[2] > 0) tk0.appendChild(icon(x[0], true));
+      add(c, tk0, el("b", "", String(x[2]))); tst.appendChild(c);
+    });
+    tc.appendChild(tst);
+    var tbar = el("span", "tbar");
     [["red", tBl], ["yellow", tUs], ["gray", tAi]].forEach(function (x) { if (x[1] > 0) { var q = el("i", x[0]); q.style.flexGrow = String(x[1]); tbar.appendChild(q); } });
     if (!tOpen) { var q0 = el("i", "none"); q0.style.flexGrow = "1"; tbar.appendChild(q0); }
-    add(tv, tbig, tbar); tc.appendChild(tv);
-    var tlg = el("span", "tlg");
-    // 세 갈래가 다 있으면 칸이 좁다 → "AI 몫"을 "AI"로 줄인다(말은 그대로 남김)
-    var t3 = tBl > 0 && tUs > 0 && tAi > 0;
-    [["red", "막힘", tBl], ["yellow", "내 몫", tUs], ["gray", t3 ? "AI" : "AI 몫", tAi]].forEach(function (x) { if (x[2] > 0) tlg.appendChild(el("span", x[0], x[1] + " " + x[2])); });
-    if (!tOpen) tlg.appendChild(el("span", "", "열린 일 없음"));
-    tc.appendChild(tlg);
+    tc.appendChild(tbar);
+    if (!tOpen) tc.appendChild(el("span", "tl1", "열린 일 없음"));
     var tops = tk.top || [], mineT = tops.filter(function (x) { return / · 사용자$/.test(String(x)); })[0], top1 = (tUs && mineT) || tops[0];
     if (top1) { var tt = el("span", "tl1"); if (tUs && mineT) tt.appendChild(icon("yellow", true)); tt.appendChild(el("span", "", String(top1).replace(/ · [^·]+$/, ""))); tc.appendChild(tt); }
-    tc.setAttribute("aria-label", "할 일 열림 " + (tk.open || 0) + " · 막힘 " + (tk.blocked || 0) + " · 사용자 몫 " + (tk.user || 0));
+    tc.setAttribute("aria-label", "할 일 " + tOpen + " · 막힘 " + tBl + " · 내 몫 " + tUs + " · AI 몫 " + tAi + (top1 ? " · 급한 일 " + String(top1).replace(/ · [^·]+$/, "") : ""));
 
     var tb = el("table"), hd = el("tr");
     ["AI", "남은 한도", "하루", "지금"].forEach(function (h) { hd.appendChild(el("th", "", h)); }); tb.appendChild(hd);
