@@ -619,7 +619,8 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
   // ── 첫 화면 ──
   function render(g) {
     var col = g.color || "gray";
-    $("pic").className = "ic " + col; $("pic").textContent = ICON[col] || ICON.gray;
+    var pc = col === "green" ? "blue" : col; // 정상 파랑 ✓ · 주의 노랑 ! · 위급 빨강 ✕ — 서버 · 결론과 같은 색
+    $("pic").className = "ic " + pc; $("pic").textContent = ICON[pc] || ICON.gray;
     $("ptx").textContent = LV[col] || "확인 중";
     $("pill").setAttribute("aria-label", "전체 상태 " + (LV[col] || "") + " · " + String(g.why || "").replace(/\bh([12])(?![0-9a-z])/g, "$1호기"));
 
