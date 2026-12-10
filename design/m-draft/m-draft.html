@@ -28,24 +28,26 @@ button{font:inherit;color:inherit;background:none;border:0;-webkit-tap-highlight
 .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 /* 맨 위 = 한 칸 두 줄(초안 31 — 사용자: "젤 위 칸이 4줄인데 2줄로 바꿔")
    왼쪽: ① 판정 크게 ② 통합 진행 캡슐 [3/4] + 지금 차례 AI(알림이면 까닭). 오른쪽 2×2: ① AI · 서버 ② 할 일 · 결론 — 색 네모 그림(무엇) + 상태 말 */
-header{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:10px;align-items:center;margin:0 0 6px;padding:12px 12px 12px 13px;border-radius:20px;background:var(--card)}
-.ha{display:flex;flex-direction:column;align-items:flex-start;gap:8px;min-width:0;max-width:122px}
-.ha .h1{display:flex;align-items:center;gap:5px;min-width:0;width:100%;height:26px}
-.ha #why{display:block;min-width:0;max-width:100%;font-size:15px;line-height:20px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#why:not(:empty)~.hp{display:none} /* 알림 땐 까닭이 진행 자리에 */
+/* 초안 34 — 한 줄: [판정] [3/4] [가장 신경 쓸 것 하나 + 외 N] (까닭이 있으면 3/4 대신 까닭) */
+header{display:flex;align-items:center;gap:8px;min-width:0;height:56px;margin:0 0 6px;padding:0 10px 0 10px;border-radius:18px;background:var(--card)}
+.ha{display:flex;align-items:center;gap:7px;flex:none;min-width:0}
+.ha .h1{display:flex;align-items:center;min-width:0}
+.ha #why{display:none}
+#why:not(:empty)~.hp{display:none} /* 알림 땐 3/4 를 빼고 까닭을 오른쪽에 */
 .ha #ago{font-size:13px;color:var(--ink2);white-space:nowrap} /* 5분 넘게 묵었을 때만 */
-.ov{display:flex;align-items:center;gap:6px;flex:none;font:700 31px/1 -apple-system,"SF Pro Display",system-ui,sans-serif;white-space:nowrap;letter-spacing:-.5px}
-.ov .ic{width:33px;height:33px;font-size:19px}
-.hp{display:flex;align-items:center;gap:5px;min-width:0;width:100%;font-size:15px;line-height:20px;color:var(--ink2)}
-.hp>span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}.hp b{color:var(--ink);font-weight:600}
-.hp .stp{display:inline-flex;align-items:center;gap:4px;flex:none;height:26px;padding:0 8px 0 4px;border-radius:13px;background:rgba(0,122,255,.12);color:var(--blue);font:700 15px/1 -apple-system,system-ui,sans-serif;font-variant-numeric:tabular-nums}
+.ov{display:flex;align-items:center;gap:5px;flex:none;font:700 26px/1 -apple-system,"SF Pro Display",system-ui,sans-serif;white-space:nowrap;letter-spacing:-.5px}
+.ov .ic{width:29px;height:29px;font-size:16px}
+.hp{display:flex;align-items:center;gap:5px;min-width:0;font-size:15px;line-height:20px;color:var(--ink2)}
+.hp>span:last-child{display:none} /* 이름은 오른쪽 한마디 · 아래 카드에 */.hp b{color:var(--ink);font-weight:600}
+.hp .stp{display:inline-flex;align-items:center;gap:3px;flex:none;height:26px;padding:0 7px 0 4px;border-radius:13px;background:rgba(0,122,255,.12);color:var(--blue);font:700 15px/1 -apple-system,system-ui,sans-serif;font-variant-numeric:tabular-nums}
 .hp .stp svg{width:18px;height:18px;transform:rotate(-90deg)}.hp .stp .rt{fill:none;stroke:rgba(0,122,255,.25);stroke-width:2.6}.hp .stp .rf{fill:none;stroke:currentColor;stroke-width:2.6;stroke-linecap:round}
 .hp .stp.idle{background:var(--fill);color:var(--ink2);padding:0 8px}
 @media (prefers-color-scheme: dark){.hp .stp{background:rgba(10,132,255,.24)}}
 .hp .to{color:var(--ink3)}
-.sum{display:grid;grid-template-columns:minmax(0,1fr);gap:9px;align-content:center;min-width:0;padding-left:10px;border-left:1px solid var(--sep)}
-.sum .sc .sk{width:62px}
-.sc .pl{flex:none;margin-left:auto;padding:2px 7px;border-radius:10px;background:var(--fill2);color:var(--ink2);font:600 13px/16px -apple-system,system-ui,sans-serif}
+.sum{display:flex;align-items:center;flex:1 1 auto;min-width:0;padding-left:8px;border-left:1px solid var(--sep);height:28px}
+.sum .sc{flex:1 1 auto;height:28px;gap:5px}.sum .sc .ic{width:18px;height:18px;font-size:10.5px}
+.sum .sc .v{font-size:16px;letter-spacing:-.4px}.sum .sc .v.nb{font-weight:500;color:var(--ink2)}
+.sc .pl{flex:none;margin-left:auto;padding:2px 5px;border-radius:10px;background:var(--fill2);color:var(--ink2);font:600 13px/16px -apple-system,system-ui,sans-serif}
 .sc{display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:4px;min-width:0;height:30px;padding:0;border-radius:6px;background:none;white-space:nowrap;color:var(--ink);cursor:pointer;text-align:left}
 .sc .sk{display:flex;align-items:center;gap:6px;flex:none;font-size:14.5px;line-height:18px;font-weight:600;color:var(--ink2)}
 .sc .sq{display:grid;place-items:center;width:22px;height:22px;flex:none;border-radius:6px;background:var(--gray);color:#fff;font:700 10px/1 system-ui,sans-serif}
@@ -826,7 +828,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     c.setAttribute("aria-label", k + " " + parts.join(", "));
     if (fn) c.addEventListener("click", fn); return c;
   }
-  function sumChips(g) {
+  function sumChips(g, why) {
     var S = $("sum"), ais = g.ais || [], sv = g.servers || [], R = g.result, T = g.tasks || {};
     function cnt(f) { return ais.filter(f).length; }
     var aBad = ais.filter(function (a) { return a.st === "blocked" || a.color === "red"; });
@@ -860,13 +862,25 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var att = items.filter(function (x) { return x.c === "red" || x.c === "yellow"; }).sort(function (x, y) { return RK[x.c] - RK[y.c]; });
     var show = att.slice(0, 2);
     [items[1], items[3], items[0], items[2]].forEach(function (x) { if (show.length < 2 && show.indexOf(x) < 0) show.push(x); }); // 빈 줄은 서버 → 결론 순으로 채움
-    var chips = show.map(function (x) { return sumChip(x.c, x.k, x.v, x.fn, x.g, "", x.vd); });
-    if (att.length > 2) {
-      var others = att.slice(2), pl = el("span", "pl", "외 " + others.length); pl.setAttribute("aria-hidden", "true"); chips[1].appendChild(pl);
-      chips[1].setAttribute("aria-label", chips[1].getAttribute("aria-label") + " · 그 밖에 " + others.map(function (x) { return x.k + " " + (x.vd || x.v[0]); }).join(", "));
+    // 맨 위 한 줄(초안 34 — 사용자: "위칸 2줄은 1줄로 변경", 글자 크기는 초안 32 그대로): [판정] [3/4] + 지금 가장 신경 쓸 것 하나(까닭 → 빨강 → 주황) + "외 N".
+    // 신경 쓸 것이 없으면 지금 누가 무엇을 하는지. 네 가지 모두는 화면 읽기 이름 · 아래 카드 · 음성에.
+    var TT = { ai: aBad.length ? "AI 막힘 " + aBad.length : aLow.length > 1 ? "AI 한도 낮음 " + aLow.length : "AI 한도 낮음",
+      srv: "서버 " + srv[1][0], task: T.blocked ? "막힌 일 " + T.blocked : "내 할 일 " + (T.user || 0), res: "결론 " + res[1][0] };
+    var hp = hpLine(g), top = att[0], btn = el("button", "sc tap"), txt, more = 0, tcol;
+    btn.type = "button";
+    if (why) { txt = why; tcol = g.color === "red" ? "red" : "yellow"; more = Math.max(0, att.length - 1); }
+    else if (top) { txt = TT[top.g]; tcol = top.c; more = att.length - 1; }
+    if (txt) {
+      btn.appendChild(icon(tcol, true)); btn.appendChild(el("span", "v", txt));
+      if (more > 0) { var pl = el("span", "pl", "외 " + more); pl.setAttribute("aria-hidden", "true"); btn.appendChild(pl); }
+      btn.setAttribute("aria-label", txt + (att.length > (why ? 1 : 1) ? " · 그 밖에 " + att.slice(why ? 0 : 1).filter(function (x) { return !why || TT[x.g] !== txt; }).map(function (x) { return TT[x.g]; }).join(", ") : ""));
+      if (top && top.fn) btn.addEventListener("click", top.fn);
+    } else {
+      var hd = hp.replace(/^통합 \d+단계, /, "").replace(/, 다음 .*$/, "");
+      btn.appendChild(el("span", "v nb", g.round && g.round.running ? hd : "할 일 없음 · 모두 정상"));
+      btn.setAttribute("aria-label", hp); btn.addEventListener("click", openJob);
     }
-    S.replaceChildren.apply(S, chips); // 네 가지 모두는 화면 읽기 이름 · 아래 카드 · 음성에
-    var hp = hpLine(g);
+    S.replaceChildren(btn);
     S.setAttribute("aria-label", "통합 상태 — AI " + ai[1].join(", ") + " / 서버 " + srv[1].join(", ") + " / 할 일 " + tk[1].join(", ") + " / 결론 " + res[1].join(", "));
     SAY = [hp, "AI " + ai[1][0], "서버 " + srv[1][0], "할 일 " + tk[1][0], "결론 " + res[1][0]];
   }
@@ -904,7 +918,6 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     COND = g.conductor || "pickle";
     $("pic").className = "ic " + col; $("pic").textContent = ICON[col] || ICON.gray; $("ptx").textContent = LV[col] || "확인 중";
     $("ovr").setAttribute("aria-label", "전체 " + (LV[col] || "확인 중") + (g.why ? " · " + String(g.why).replace(/\bh([12])(?![0-9a-z])/g, "$1호기") : ""));
-    sumChips(g);
 
     // 알림은 제목 아래 한 줄(자리를 따로 쓰지 않는다). 반지(한도) · 할 일 칸에 이미 보이는 것은 빼고 — 전부는 할 일 시트에.
     var wy = $("why"); wy.replaceChildren();
@@ -915,6 +928,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       var wt = String(bad ? g.why : al[0]).replace(/\bh([12])(?![0-9a-z])/g, "$1호기"); // 서버 이름은 화면 어디서나 1호기 · 2호기
       wy.textContent = wt + (rest > 0 ? " +" + rest : "");  // 알림이 있으면 "방금 갱신" 자리를 쓴다
     }
+    sumChips(g, (al.length || bad) ? wt : ""); // 맨 위 한 줄(까닭이 있으면 그것이 먼저)
 
     var box1 = $("ais"); box1.replaceChildren();
     (g.ais || []).forEach(function (a) {
