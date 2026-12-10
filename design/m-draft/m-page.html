@@ -43,7 +43,7 @@ h1{flex:none}
 .rb svg{display:block}
 .rb b{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1;font-weight:700;letter-spacing:-.3px;font-variant-numeric:tabular-nums}
 .rb b small{font-size:9px;font-weight:500;color:var(--ink2);margin-top:2px;letter-spacing:0}
-.ai{display:flex;flex-direction:column;gap:6px;min-width:0;padding:10px 12px}
+.ai{display:flex;flex-direction:column;gap:4px;min-width:0;padding:10px 12px}
 .ai.now{box-shadow:inset 0 0 0 2px var(--blue)}
 .ai .top{display:flex;align-items:center;gap:9px;min-width:0}
 .ai .rb b{font-size:12px}.ai .rb b small{font-size:8px;margin-top:0}
@@ -51,7 +51,7 @@ h1{flex:none}
 .ai .rs{font-size:12px}
 .ai .pg{display:flex;align-items:center;gap:6px;min-width:0;font-size:12px;color:var(--ink2);white-space:nowrap}
 .ai .pg>span:last-child{overflow:hidden;text-overflow:ellipsis;min-width:0}
-.ai .ln.wk{font-weight:600}
+.ai .ln.wk{font-weight:600;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;height:2.6em;word-break:keep-all;overflow-wrap:anywhere}
 .ai .ln.l3{font-size:12px;color:var(--ink2)}
 .ai .nm{display:flex;align-items:center;gap:5px;font-weight:600;font-size:15px;white-space:nowrap}
 .ai .nm .chev{margin-left:auto}
@@ -99,6 +99,7 @@ h1{flex:none}
 .seg i.ok{background:var(--green)}.seg i.uv{background:var(--fill2);color:var(--ink)}.seg i.cf{background:var(--red)}
 .lg{display:flex;gap:12px;font-size:11px;color:var(--ink2);flex-wrap:wrap}
 .lg span{display:inline-flex;align-items:center;gap:4px}
+.th .lg{gap:9px;margin-left:4px;font-weight:400;flex-wrap:nowrap;min-width:0;overflow:hidden}
 .lg span::before{content:"";width:8px;height:8px;border-radius:2px;background:var(--fill2)}
 .lg .ok::before{background:var(--green)}.lg .cf::before{background:var(--red)}
 .kpi{display:flex;justify-content:space-between;gap:4px}
@@ -310,7 +311,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     return b;
   }
   function legend(ct) {
-    var c = ct || {}, l = el("div", "lg"), k = function (v) { return ct ? " " + (v || 0) : ""; };
+    var c = ct || {}, l = el("span", "lg"), k = function (v) { return ct ? " " + (v || 0) : ""; };
     add(l, el("span", "ok", "확정" + k(c.confirmed)), el("span", "uv", "미검증" + k(c.unverified)), el("span", "cf", "충돌" + k(c.conflicts)));
     l.setAttribute("aria-hidden", "true"); return l;
   }
@@ -682,7 +683,9 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var res = $("res"), R = g.result; res.replaceChildren();
     if (R) {
       var gd = grade(R.reward, R.reward_max);
-      var hh = el("span", "th"); add(hh, el("span", "", "결론"), el("small", "", agoText(R.ago_s)));
+      var ct = R.counts || {};
+      // 제목 옆에 범례(색 네모 + 이름 + 수) — 막대 아래 따로 줄을 쓰지 않는다. 얼마 전인지는 시트에.
+      var hh = el("span", "th"); add(hh, el("span", "", "결론"), legend(ct));
       if (gd) { var gc = el("span", "st"); add(gc, icon(gd[1], true), document.createTextNode(gd[0] + " " + R.reward + "/" + R.reward_max)); gc.style.marginLeft = "auto"; hh.appendChild(gc); }
       add(hh, chev()); if (gd) hh.lastChild.style.marginLeft = "0";
       res.appendChild(hh);
@@ -692,8 +695,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       } else {
         var l0 = el("span", "l1"); l0.appendChild(el("span", "", "확정된 결론 없음")); res.appendChild(l0);
       }
-      var ct = R.counts || {};
-      add(res, segbar(ct), legend(ct));
+      res.appendChild(segbar(ct));
       res.setAttribute("aria-label", "결론 " + agoText(R.ago_s) + (gd ? " · " + gd[0] + " " + R.reward + "/" + R.reward_max : "") + " · " + cf0.join(" · ") +
         " · 확정 " + (ct.confirmed || 0) + " 미검증 " + (ct.unverified || 0) + " 충돌 " + (ct.conflicts || 0));
     } else {
