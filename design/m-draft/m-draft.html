@@ -65,7 +65,8 @@ header{display:flex;align-items:center;gap:8px;min-width:0;height:56px;margin:0 
 .row2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px;margin-bottom:6px}
 .chev{color:var(--ink3);font-weight:600}
 .rb{position:relative;display:inline-grid;place-items:center;flex:none}
-.cdb{position:absolute;left:50%;bottom:-6px;transform:translateX(-50%);padding:1px 6px;border-radius:7px;background:var(--ink);color:var(--card);font:700 10.5px/1.35 -apple-system,system-ui,sans-serif;white-space:nowrap;box-shadow:0 0 0 2px var(--card)}
+.rb.hc>b{transform:translateY(-4px)} /* 지휘 딱지 자리만큼 동그라미 안 글을 위로 */
+.cdb{position:absolute;left:50%;bottom:-4px;transform:translateX(-50%);padding:1px 6px;border-radius:7px;background:var(--ink);color:var(--card);font:700 10.5px/1.25 -apple-system,system-ui,sans-serif;white-space:nowrap;box-shadow:0 0 0 2px var(--card)}
 .rb svg{display:block}
 .rb b{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1;font-weight:700;letter-spacing:-.3px;font-variant-numeric:tabular-nums}
 .rb b small{font-size:9px;font-weight:500;color:var(--ink2);margin-top:2px;letter-spacing:0}
@@ -944,7 +945,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       }
       // 지휘자 표시 — 동그라미 아래에 작은 "지휘" 딱지(지휘자가 바뀌면 그 AI 카드로 옮겨 간다)
       var rg = quotaRing(a, 48, 5);
-      if (a.id === COND) { var cdb = el("span", "cdb", "지휘"); cdb.setAttribute("aria-hidden", "true"); rg.appendChild(cdb); }
+      if (a.id === COND) { var cdb = el("span", "cdb", "지휘"); cdb.setAttribute("aria-hidden", "true"); rg.appendChild(cdb); rg.classList.add("hc"); }
       add(top, rg, meta);
       // 아래 두 줄: 작업 내용 / [상태 칩] 진행 상태(허브 job · prog, 옛 응답이면 work 두 마디)
       // 한 줄: [상태 칩] 까닭 · 차례(맡은 일은 위 요약에)
