@@ -24,21 +24,22 @@ button{font:inherit;color:inherit;background:none;border:0;-webkit-tap-highlight
 .tap{cursor:pointer}.tap:active{opacity:.6}
 :focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 .num{font-variant-numeric:tabular-nums}
-header{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px 8px;margin:0 2px 8px}
-h1{font:700 30px/1 -apple-system,"SF Pro Display",system-ui,sans-serif}
-.ttl{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;min-width:0}.ttl .sub{flex-basis:100%}#ago{flex:none}#why:not(:empty)+#ago{display:none}
+header{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px 8px;margin:0 2px 7px}
+.vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.ttl{display:flex;flex-direction:column;gap:3px;min-width:0}
+.ov{display:flex;align-items:center;gap:6px;font:700 22px/1 -apple-system,"SF Pro Display",system-ui,sans-serif;white-space:nowrap}
+.ov .ic{width:22px;height:22px;font-size:13px}
+.ttl .sub{flex-wrap:wrap;font-size:14.4px;line-height:1.15;gap:2px 5px}#ago{flex:none}#why:not(:empty)+#ago{display:none}
 .sum{display:grid;grid-template-columns:repeat(2,max-content);gap:4px;justify-content:end}
-.sc{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 9px 0 4px;border-radius:12px;background:var(--card);font-size:12px;white-space:nowrap;color:var(--ink);cursor:pointer}
-.sc b{font-weight:600}.sc span{color:var(--ink2)}
+.sc{display:inline-flex;align-items:center;gap:5px;height:27px;padding:0 10px 0 5px;border-radius:14px;background:var(--card);font-size:14.4px;white-space:nowrap;color:var(--ink);cursor:pointer}
+.sc b{font-weight:600}.sc span{color:var(--ink2)}.sc .ic.sm{width:18px;height:18px;font-size:11px}
 
 .sub{color:var(--ink2);font-size:12px}
 .ic{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--gray);color:#fff;font:700 12px/1 system-ui,sans-serif;flex:none}
 .ic.green{background:var(--green)}.ic.blue{background:var(--blue)}.ic.yellow{background:var(--yellow)}.ic.red{background:var(--red)}.ic.sm{width:15px;height:15px;font-size:9px}
 .card{display:block;width:100%;background:var(--card);border-radius:20px;padding:12px 14px}
-h1{flex:none}
 .sub{display:flex;align-items:center;gap:5px;min-width:0;white-space:nowrap}
-#why{display:inline-flex;align-items:center;gap:5px;min-width:0;color:var(--ink);font-weight:600;overflow:hidden}
-#why .t{overflow:hidden;text-overflow:ellipsis}
+#why{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;min-width:0;color:var(--ink);font-weight:600;overflow:hidden;white-space:normal;word-break:keep-all}
 #why:empty{display:none}
 .row2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:7px;margin-bottom:7px}
 .chev{color:var(--ink3);font-weight:600}
@@ -218,7 +219,8 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 </head>
 <body>
 <header>
-  <div class="ttl"><h1>4-AI</h1><div class="sub"><span id="why" role="status"></span><span id="ago">불러오는 중…</span></div></div>
+  <div class="ttl"><h1 class="vh">4-AI</h1><div class="ov" id="ovr" role="status"><span class="ic" id="pic">…</span><span id="ptx">확인 중</span></div>
+    <div class="sub"><span id="why" role="status"></span><span id="ago">불러오는 중…</span></div></div>
   <div class="sum" id="sum" role="status" aria-label="통합 상태 확인 중"></div>
 </header>
 <div class="row2" id="ais"></div>
@@ -247,7 +249,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
   "use strict";
   var NS = "http://www.w3.org/2000/svg";
   var ICON = { green: "✓", blue: "✓", yellow: "!", red: "✕", gray: "–" };
-  var LV = { green: "모두 정상", yellow: "주의", red: "위급" };
+  var LV = { green: "정상", yellow: "주의", red: "위급" };
   var NAME = { chatgpt: "ChatGPT", claude: "Claude", gemini: "Gemini", pickle: "피클", "4ai": "4-AI", user: "사용자", oracle: "허브", any: "누구나" };
   var MONO = { chatgpt: "GPT", claude: "C", gemini: "G", pickle: "피", "4ai": "4", user: "나", oracle: "허", any: "·" };
   var STATE_KO = { todo: "할 일", doing: "진행", blocked: "막힘", done: "끝", dropped: "취소" };
@@ -645,6 +647,8 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
   // ── 첫 화면 ──
   function render(g) {
     var col = g.color || "gray";
+    $("pic").className = "ic " + col; $("pic").textContent = ICON[col] || ICON.gray; $("ptx").textContent = LV[col] || "확인 중";
+    $("ovr").setAttribute("aria-label", "전체 " + (LV[col] || "확인 중") + (g.why ? " · " + String(g.why).replace(/\bh([12])(?![0-9a-z])/g, "$1호기") : ""));
     sumChips(g);
 
     // 알림은 제목 아래 한 줄(자리를 따로 쓰지 않는다). 반지(한도) · 할 일 칸에 이미 보이는 것은 빼고 — 전부는 할 일 시트에.
@@ -654,7 +658,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     if (al.length || bad) {
       var rest = bad ? al.filter(function (x) { return x !== g.why; }).length : al.length - 1;
       var wt = String(bad ? g.why : al[0]).replace(/\bh([12])(?![0-9a-z])/g, "$1호기"); // 서버 이름은 화면 어디서나 1호기 · 2호기
-      add(wy, icon(col === "green" ? "yellow" : col, true), el("span", "t", wt + (rest > 0 ? " +" + rest : "")));  // 알림이 있으면 "방금 갱신" 자리를 쓴다
+      wy.textContent = wt + (rest > 0 ? " +" + rest : "");  // 알림이 있으면 "방금 갱신" 자리를 쓴다(두 줄까지)
     }
 
     var box1 = $("ais"); box1.replaceChildren();
@@ -811,7 +815,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       render(g); tick();
     }).catch(function () {
       $("err").hidden = false; $("err").textContent = last ? "연결이 끊겨 마지막 값을 보여 주는 중" : "허브에 닿지 못했다 · 잠시 뒤 다시";
-      if (!last) $("sum").replaceChildren(sumChip("gray", "연결", "안 됨"));
+      if (!last) { $("pic").className = "ic gray"; $("pic").textContent = ICON.gray; $("ptx").textContent = "끊김"; $("sum").replaceChildren(sumChip("gray", "연결", "안 됨")); }
     });
   }
   $("srvs").addEventListener("click", openSrv);
