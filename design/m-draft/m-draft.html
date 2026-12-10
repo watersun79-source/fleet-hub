@@ -57,6 +57,7 @@ header{display:flex;flex-direction:column;gap:4px;margin:0 2px 6px}
 .row2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px;margin-bottom:6px}
 .chev{color:var(--ink3);font-weight:600}
 .rb{position:relative;display:inline-grid;place-items:center;flex:none}
+.cdb{position:absolute;left:50%;bottom:-6px;transform:translateX(-50%);padding:1px 6px;border-radius:7px;background:var(--ink);color:var(--card);font:700 10.5px/1.35 -apple-system,system-ui,sans-serif;white-space:nowrap;box-shadow:0 0 0 2px var(--card)}
 .rb svg{display:block}
 .rb b{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1;font-weight:700;letter-spacing:-.3px;font-variant-numeric:tabular-nums}
 .rb b small{font-size:9px;font-weight:500;color:var(--ink2);margin-top:2px;letter-spacing:0}
@@ -362,7 +363,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     chatgpt: "무료 gpt-oss · 맡기면 허브가 한도 안에서 바로 한다",
     gemini: "오라클 상주 · 맡기면 쉬는 틈에 바로 한다",
     claude: "예약 루틴 · 깨어날 때 한다(루틴 지침 한 줄 필요)",
-    pickle: "지휘자 · 10분 점검 때 한다 · 피클 한도를 쓴다"
+    pickle: "10분 점검 때 한다 · 피클 한도를 쓴다"
   };
   var ERR = { title_required: "두 글자 이상", bad_owner: "맡길 곳이 잘못됐다", user_daily_cap: "오늘 30개를 다 썼다", board_full: "판이 꽉 찼다(40)",
     too_large: "너무 길다", relay_not_deployed: "판이 아직 안 켜졌다", no_code: "코드가 없거나 10분 지남 · 새로 받아줘",
@@ -454,6 +455,11 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     c.appendChild(document.createTextNode(d[0] + (why ? "(" + why + ")" : ""))); return c;
   }
   var ROLE = { chatgpt: "초안", claude: "검증", gemini: "보완", pickle: "최종 합의" };
+  // 총지휘자는 바뀔 수 있다 — 허브가 알려 주는 지휘자(g.conductor, 없으면 피클)를 따른다. 화면에 "피클"을 박아 두지 않는다.
+  // 차례 이름은 허브가 dots[].role 로 주면 그것을, 아니면 지휘자 = 최종 합의, 나머지는 기본(초안 · 검증 · 보완, 지휘자 아닌 피클은 검토).
+  var COND = "pickle";
+  function roleOf(id, d) { if (d && d.role) return d.role; if (id === COND) return "최종 합의"; return ROLE[id] === "최종 합의" ? "검토" : (ROLE[id] || ""); }
+  function aboutOf(id) { return (id === COND ? "지휘자 · " : "") + (ABOUT[id] || ""); }
   function grade(rw, rm) {
     if (rw === null || rw === undefined || !rm) return null;
     var r = rw / rm; return r >= 0.75 ? ["좋음", "green"] : r >= 0.5 ? ["보통", "yellow"] : ["낮음", "red"];
@@ -576,7 +582,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       if (a.current) st.appendChild(el("span", "badge", "지금 차례")); else st.appendChild(el("span", "chip", a.line));
       add(hv, st);
       if (a.reset) hv.appendChild(el("span", "rs", "↻ " + left(a.reset_in_s - gone()) + " 뒤 다시 참 · " + a.reset));
-      hv.appendChild(el("span", "rs", ABOUT[a.id] || ""));
+      hv.appendChild(el("span", "rs", aboutOf(a.id)));
       add(hero, hv); p.appendChild(hero);
       var k = el("div", "k3"), kt = box(), kd = box(), ko = box();
       function kpi(b, v, label) { b.replaceChildren(v, el("small", "", label)); }
@@ -584,7 +590,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       add(k, kt, kd, ko); p.appendChild(k);
       var tl = twoLines(a), nw = box(); add(nw, lab("지금"), el("div", "now1", tl[0]), tl[1] ? el("div", "rs", tl[1]) : null); p.appendChild(nw);
       var tg = box("flat"); p.appendChild(tg); loading(tg);
-      inputBar(p, { owner: a.id, ph: a.name + "에게 맡길 일", btn: a.name + "에게 맡기기", next: ABOUT[a.id] });
+      inputBar(p, { owner: a.id, ph: a.name + "에게 맡길 일", btn: a.name + "에게 맡기기", next: aboutOf(a.id) });
       getBoard().then(function (B) {
         if (my !== seq) return;
         var c = (B.ais || {})[a.id] || {};
@@ -697,7 +703,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       (J.dots || []).forEach(function (d) {
         var r = el("div", "tr"); r.style.cursor = "default";
         var k = d.s === "done" ? "done" : d.s === "current" ? "doing" : d.s === "skipped" ? "skip" : "wait";
-        add(r, av(d.id), el("span", "ti", (NAME[d.id] || d.id) + " · " + (ROLE[d.id] || "")), stChip(k, d.why));
+        add(r, av(d.id), el("span", "ti", (NAME[d.id] || d.id) + " · " + roleOf(d.id, d)), stChip(k, d.why));
         sg.appendChild(r);
       });
       if ((J.dots || []).length) p.appendChild(sg);
@@ -787,13 +793,13 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var nx = null; for (var k = ci + 1; k < dots.length; k++) if (dots[k].s === "waiting") { nx = dots[k]; break; }
     var say;
     if (r.running && ci >= 0) {
-      var cur = dots[ci], who = (NAME[cur.id] || cur.id) + " " + (ROLE[cur.id] || "") + " 중";
+      var cur = dots[ci], who = (NAME[cur.id] || cur.id) + " " + roleOf(cur.id, cur) + " 중";
       var tot = r.total || dots.length, fr = (ci + 1) / tot, rg = document.createElementNS(NS, "svg"); rg.setAttribute("viewBox", "0 0 16 16");
       [["rt", 1], ["rf", fr]].forEach(function (x) { var c0 = document.createElementNS(NS, "circle"); c0.setAttribute("cx", "8"); c0.setAttribute("cy", "8"); c0.setAttribute("r", "6"); c0.setAttribute("class", x[0]);
         if (x[0] === "rf") { var L = 2 * Math.PI * 6; c0.setAttribute("stroke-dasharray", (L * x[1]).toFixed(2) + " " + L.toFixed(2)); } rg.appendChild(c0); });
       b = el("span", "stp"); add(b, rg, document.createTextNode((ci + 1) + "/" + tot));
-      add(t, el("b", "", who), el("span", "to", " → "), document.createTextNode(nx ? (NAME[nx.id] || nx.id) + " " + (ROLE[nx.id] || "") : "끝"));
-      say = "통합 " + (ci + 1) + "단계, " + who + (nx ? ", 다음 " + (NAME[nx.id] || nx.id) + " " + (ROLE[nx.id] || "") : ", 마지막 단계");
+      add(t, el("b", "", who), el("span", "to", " → "), document.createTextNode(nx ? (NAME[nx.id] || nx.id) + " " + roleOf(nx.id, nx) : "끝"));
+      say = "통합 " + (ci + 1) + "단계, " + who + (nx ? ", 다음 " + (NAME[nx.id] || nx.id) + " " + roleOf(nx.id, nx) : ", 마지막 단계");
     } else {
       b = el("span", "stp idle", "쉼");
       t.textContent = (r.ask && r.ask.n ? "맡긴 일 " + r.ask.n + " · " : "") + (g.result && g.result.ago_s !== undefined ? "지난 결론 " + agoText(g.result.ago_s) : "다음 회차 기다림");
@@ -807,6 +813,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
   // ── 첫 화면 ──
   function render(g) {
     var col = g.color || "gray";
+    COND = g.conductor || "pickle";
     $("pic").className = "ic " + col; $("pic").textContent = ICON[col] || ICON.gray; $("ptx").textContent = LV[col] || "확인 중";
     $("ovr").setAttribute("aria-label", "전체 " + (LV[col] || "확인 중") + (g.why ? " · " + String(g.why).replace(/\bh([12])(?![0-9a-z])/g, "$1호기") : ""));
     sumChips(g);
@@ -825,7 +832,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     (g.ais || []).forEach(function (a) {
       var c = el("button", "card ai tap" + (a.current ? " now" : "")); c.type = "button";
       var tl = twoLines(a);
-      c.setAttribute("aria-label", a.name + " · " + (ST[a.st] || ST.idle)[0] + " · 남은 한도 " + (leftOf(a) === null ? "모름" : leftOf(a) + "%") + " · " + tl.join(" · "));
+      c.setAttribute("aria-label", a.name + (a.id === COND ? " · 지휘자" : "") + " · " + (ST[a.st] || ST.idle)[0] + " · 남은 한도 " + (leftOf(a) === null ? "모름" : leftOf(a) + "%") + " · " + tl.join(" · "));
       var top = el("span", "top"), meta = el("span", "meta"), nm = el("span", "nm", a.name);
       nm.appendChild(chev());
       // 동그라미 옆 두 줄: 이름 / ↻ 한도가 다시 차는 때
@@ -833,7 +840,10 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       if (a.reset_in_s !== null && a.reset_in_s !== undefined) {
         var rs = el("span", "rs"); rs.setAttribute("data-reset", String(a.reset_in_s)); meta.appendChild(rs);
       }
-      add(top, quotaRing(a, 52, 5), meta);
+      // 지휘자 표시 — 동그라미 아래에 작은 "지휘" 딱지(지휘자가 바뀌면 그 AI 카드로 옮겨 간다)
+      var rg = quotaRing(a, 52, 5);
+      if (a.id === COND) { var cdb = el("span", "cdb", "지휘"); cdb.setAttribute("aria-hidden", "true"); rg.appendChild(cdb); }
+      add(top, rg, meta);
       // 아래 두 줄: 작업 내용 / [상태 칩] 진행 상태(허브 job · prog, 옛 응답이면 work 두 마디)
       // 한 줄: [상태 칩] 까닭 · 차례(맡은 일은 위 요약에)
       var pbits = [a.prog !== undefined ? a.prog : tl[1] || ""];
@@ -876,7 +886,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var jst = J.running === false || !jd.length ? "idle" : cur ? "doing" : "wait";
     // 머리말 "통합 작업"은 뺐다(맨 위 1.5배 글자로 한 화면을 지키려고) — 질문 / 진행 두 줄만. 화면 읽기 이름에는 남는다.
     var bits = [];
-    if (cur) bits.push((NAME[cur.id] || cur.id) + " " + (ROLE[cur.id] || "") + " 중");
+    if (cur) bits.push((NAME[cur.id] || cur.id) + " " + roleOf(cur.id, cur) + " 중");
     if (nDone) bits.push(nDone + "명 냄");
     if (nSkip) bits.push(nSkip + "명 건너뜀");
     if (J.ask && J.ask.n) bits.push("맡긴 일 " + J.ask.n + "건 대기");
@@ -1030,7 +1040,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var t = String(text || "").trim(); if (t.length < 2) return;
     var pay = { action: "add", title: t }, o;
     if (CMD.to === "4ai") { pay.kind = "ask"; o = { ask: true, btn: "넷에게 맡기기", next: ASK_NEXT }; }
-    else { pay.owner = CMD.to; o = { owner: CMD.to, btn: NAME[CMD.to] + "에게 맡기기", next: ABOUT[CMD.to] }; }
+    else { pay.owner = CMD.to; o = { owner: CMD.to, btn: NAME[CMD.to] + "에게 맡기기", next: aboutOf(CMD.to) }; }
     send(pay, cgo, cmsg, o);
   }
   $("cplus").addEventListener("click", function (e) { e.stopPropagation(); cmdMenuOpen(cpm.hidden); });
