@@ -43,8 +43,9 @@ header{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:10px;ali
 .hp .stp.idle{background:var(--fill);color:var(--ink2);padding:0 8px}
 @media (prefers-color-scheme: dark){.hp .stp{background:rgba(10,132,255,.24)}}
 .hp .to{color:var(--ink3)}
-.sum{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px 4px;align-content:center;min-width:0;padding-left:9px;border-left:1px solid var(--sep)}
-.sum .sc .sk>span:last-child{display:none} /* 이름 글자는 숨김(칸이 좁다) — 그림이 무엇인지 말하고, 화면 읽기에는 이름이 남는다 */
+.sum{display:grid;grid-template-columns:minmax(0,1fr);gap:9px;align-content:center;min-width:0;padding-left:10px;border-left:1px solid var(--sep)}
+.sum .sc .sk{width:62px}
+.sc .pl{flex:none;margin-left:auto;padding:2px 7px;border-radius:10px;background:var(--fill2);color:var(--ink2);font:600 13px/16px -apple-system,system-ui,sans-serif}
 .sc{display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:4px;min-width:0;height:30px;padding:0;border-radius:6px;background:none;white-space:nowrap;color:var(--ink);cursor:pointer;text-align:left}
 .sc .sk{display:flex;align-items:center;gap:6px;flex:none;font-size:14.5px;line-height:18px;font-weight:600;color:var(--ink2)}
 .sc .sq{display:grid;place-items:center;width:22px;height:22px;flex:none;border-radius:6px;background:var(--gray);color:#fff;font:700 10px/1 system-ui,sans-serif}
@@ -424,7 +425,17 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
   function chev() { var c = el("span", "chev", "›"); c.setAttribute("aria-hidden", "true"); return c; }
   function av(id, off) { var a = el("span", "av" + (String(MONO[id] || "").length > 2 ? " s" : "") + (off ? " off" : ""), MONO[id] || "?"); a.setAttribute("aria-hidden", "true"); return a; }
   function leftOf(a) { return a.ring === null || a.ring === undefined ? null : Math.max(0, Math.round(100 - a.ring)); }
-  function quotaRing(a, size, w) { var l = leftOf(a); return ring(l === null ? 0 : l, a.color, size, w, l === null ? "–" : l + "%", l === null ? "모름" : "남음"); }
+  // 한도를 못 읽은 AI 는 "?" + "미확인"(예전 "– 모름"은 고장처럼 보였다)
+  function quotaRing(a, size, w) { var l = leftOf(a); return ring(l === null ? 0 : l, a.color, size, w, l === null ? "?" : l + "%", l === null ? "미확인" : "남음"); }
+  // 허브가 주는 짧은 말 중 뜻이 애매한 것 → 쉬운 말(적용 때 Worker REASON_KO 도 같이 바꾼다)
+  var PLAIN = { "몫 아낌": "한도 아낌", "중계 쉬기": "잠깐 쉬는 중", "Fire 없음": "실행 칸 없음" };
+  function plain(x) { return PLAIN[x] || x; }
+  // ① AI 카드에는 각자 맡은 몫만 — 회차 질문(아래 통합 작업 카드에 한 번)은 "회차 초안 · 회차 검증"처럼 역할만 남긴다
+  function ownWork(x, q) {
+    var s = String(x || "").replace(/^T\d+\s+/, ""), m = s.match(/^([^:]{1,14}):\s*(.+)$/);
+    if (m && q) { var rest = m[2].replace(/…$/, ""); if (q.indexOf(rest) === 0 || rest.indexOf(q) === 0) { var r = m[1].trim(); return /^회차/.test(r) ? r : "회차 " + r; } }
+    return s;
+  }
   // AI 두 줄 요약 — 첫 줄 하는 일, 둘째 줄 맡은 일 · 오늘 낸 수(허브 work 의 " · " 마디)
   function twoLines(a) {
     var parts = String(a.work || a.line || "소식 없음").split(" · ");
@@ -827,9 +838,19 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     // 맨 위 카드 안 2×2 — AI · 서버 / 할 일 · 결론(상태 → 진행 → 결과 순). 누르면 그 시트(AI 는 가장 급한 AI).
     var aW = aBad[0] || aLow[0];
     if (aW) ai[1].push((NAME[aW.id] || aW.id) + (leftOf(aW) === null ? "" : " " + leftOf(aW) + "% 남음"));
-    S.replaceChildren(
-      sumChip(ai[0], "AI", ai[1], ai[2] ? function () { openAI(ai[2]); } : null, "ai", "", aBad.length ? "" : aLow.length ? "낮음 " + aLow.length : "여유"),
-      sumChip(srv[0], "서버", srv[1], openSrv, "srv"), sumChip(tk[0], "할 일", tk[1], openTasks, "task"), sumChip(res[0], "결론", res[1], openRes, "res")); // 상태 → 진행 → 결과 순
+    var items = [
+      { c: ai[0], k: "AI", v: ai[1], fn: ai[2] ? function () { openAI(ai[2]); } : null, g: "ai", vd: aBad.length ? "" : aLow.length ? "한도 낮음 " + aLow.length : "모두 여유" },
+      { c: srv[0], k: "서버", v: srv[1], fn: openSrv, g: "srv" }, { c: tk[0], k: "할 일", v: tk[1], fn: openTasks, g: "task" }, { c: res[0], k: "결론", v: res[1], fn: openRes, g: "res" }];
+    var RK = { red: 0, yellow: 1, gray: 2, green: 3 };
+    var att = items.filter(function (x) { return x.c === "red" || x.c === "yellow"; }).sort(function (x, y) { return RK[x.c] - RK[y.c]; });
+    var show = att.slice(0, 2);
+    [items[1], items[3], items[0], items[2]].forEach(function (x) { if (show.length < 2 && show.indexOf(x) < 0) show.push(x); }); // 빈 줄은 서버 → 결론 순으로 채움
+    var chips = show.map(function (x) { return sumChip(x.c, x.k, x.v, x.fn, x.g, "", x.vd); });
+    if (att.length > 2) {
+      var others = att.slice(2), pl = el("span", "pl", "외 " + others.length); pl.setAttribute("aria-hidden", "true"); chips[1].appendChild(pl);
+      chips[1].setAttribute("aria-label", chips[1].getAttribute("aria-label") + " · 그 밖에 " + others.map(function (x) { return x.k + " " + (x.vd || x.v[0]); }).join(", "));
+    }
+    S.replaceChildren.apply(S, chips); // 네 가지 모두는 화면 읽기 이름 · 아래 카드 · 음성에
     var hp = hpLine(g);
     S.setAttribute("aria-label", "통합 상태 — AI " + ai[1].join(", ") + " / 서버 " + srv[1].join(", ") + " / 할 일 " + tk[1].join(", ") + " / 결론 " + res[1].join(", "));
     SAY = [hp, "AI " + ai[1][0], "서버 " + srv[1][0], "할 일 " + tk[1][0], "결론 " + res[1][0]];
@@ -884,7 +905,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     (g.ais || []).forEach(function (a) {
       var c = el("button", "card ai tap" + (a.current ? " now" : "")); c.type = "button";
       var tl = twoLines(a);
-      c.setAttribute("aria-label", a.name + (a.id === COND ? " · 지휘자" : "") + " · " + (ST[a.st] || ST.idle)[0] + " · 남은 한도 " + (leftOf(a) === null ? "모름" : leftOf(a) + "%") + " · " + tl.join(" · "));
+      c.setAttribute("aria-label", a.name + (a.id === COND ? " · 지휘자" : "") + " · " + (ST[a.st] || ST.idle)[0] + " · 남은 한도 " + (leftOf(a) === null ? "확인 안 됨" : leftOf(a) + "%") + " · " + tl.join(" · "));
       var top = el("span", "top"), meta = el("span", "meta"), nm = el("span", "nm", a.name);
       nm.appendChild(chev());
       // 동그라미 옆 두 줄: 이름 / ↻ 한도가 다시 차는 때
@@ -898,11 +919,13 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       add(top, rg, meta);
       // 아래 두 줄: 작업 내용 / [상태 칩] 진행 상태(허브 job · prog, 옛 응답이면 work 두 마디)
       // 한 줄: [상태 칩] 까닭 · 차례(맡은 일은 위 요약에)
-      var pbits = [a.prog !== undefined ? a.prog : tl[1] || ""];
+      var pbits = [plain(a.prog !== undefined ? a.prog : tl[1] || "")];
       // 오늘 낸 수는 AI 시트에(글자를 키워 한 줄에 다 안 든다)
       var pg = el("span", "pg"); add(pg, stChip(a.st || (a.current ? "doing" : "idle")), el("span", "", pbits.filter(Boolean).join(" · ")));
-      var wk = el("span", "ln wk"); wk.appendChild(el("b", "", a.job || tl[0]));
-      if (a.more) wk.appendChild(el("span", "more", " · " + a.more));
+      var q0 = (g.round && g.round.q) || "", jt = ownWork(a.job || tl[0], q0);
+      var mt = a.more ? String(a.more).split(" · ").map(function (x) { return ownWork(x, q0); }).filter(function (x) { return x && x !== jt; }) : [];
+      var wk = el("span", "ln wk"); wk.appendChild(el("b", "", jt));
+      if (mt.length) wk.appendChild(el("span", "more", " · " + mt.join(" · ")));
       add(c, top, wk, pg);
       c.addEventListener("click", function () { openAI(a); });
       box1.appendChild(c);
