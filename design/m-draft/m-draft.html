@@ -26,16 +26,11 @@ button{font:inherit;color:inherit;background:none;border:0;-webkit-tap-highlight
 :focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 .num{font-variant-numeric:tabular-nums}
 .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
-/* 맨 위 두 줄(iOS 식) — ① 판정 + 통합 진행 캡슐(알림이 있으면 판정 옆에 까닭) ② 아이콘 칩 네 개 */
-header{display:flex;flex-direction:column;gap:5px;margin:0 2px 6px}
-.ha{display:flex;align-items:center;gap:10px;min-width:0;height:44px}
-.ha .hr{display:flex;flex-direction:column;justify-content:center;gap:3px;flex:1 1 auto;min-width:0}
-.ha .h1{display:flex;align-items:center;gap:8px;min-width:0;height:21px}
-.hai{display:flex;align-items:center;gap:5px;min-width:0;height:20px;padding:0;border:0;background:none;font:600 14.5px/20px -apple-system,system-ui,sans-serif;color:var(--ink);text-align:left;white-space:nowrap;cursor:pointer}
-.hai .sq{display:grid;place-items:center;width:17px;height:17px;flex:none;border-radius:4.5px;background:var(--gray)}
-.hai .sq.green{background:var(--green)}.hai .sq.yellow{background:var(--yellow)}.hai .sq.red{background:var(--red)}
-.hai .sq svg{width:12.5px;height:12.5px;fill:#fff;stroke:none}
-.hai .k{color:var(--ink2)}.hai .x{font-weight:400;color:var(--ink2);overflow:hidden;text-overflow:ellipsis;min-width:0}
+/* 맨 위 = 카드 하나(초안 29 — 사용자: "서버 2대 정상 · 할 일 내 몫 1 · 결론 그 칸을 젤 위 칸 정상에 통합해")
+   ① 판정 크게 + 통합 진행(알림이면 까닭) ② AI · 서버 / 할 일 · 결론 2×2(색 네모 아이콘 + 이름 + 상태) */
+header{display:flex;flex-direction:column;gap:4px;margin:0 0 6px;padding:7px 12px 8px;border-radius:20px;background:var(--card)}
+.ha{display:flex;align-items:center;gap:10px;min-width:0;height:32px}
+.ha .h1{display:flex;align-items:center;gap:8px;flex:1 1 auto;min-width:0;height:24px}
 .ha #why{flex:0 1 auto;min-width:0;font-size:14.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #why:not(:empty)~.hp{flex:none;margin-left:auto}#why:not(:empty)~.hp>span:last-child{display:none} /* 알림 땐 까닭이 먼저 — 진행은 캡슐만 */
 .ha #ago{flex:none;margin-left:auto;font-size:12px;color:var(--ink2);white-space:nowrap} /* 5분 넘게 묵었을 때만 */
@@ -48,13 +43,13 @@ header{display:flex;flex-direction:column;gap:5px;margin:0 2px 6px}
 .hp .stp.idle{background:var(--fill);color:var(--ink2);padding:0 8px}
 @media (prefers-color-scheme: dark){.hp .stp{background:rgba(10,132,255,.24)}}
 .hp .to{color:var(--ink3)}
-.sum{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;min-width:0}
-.sc{display:flex;flex-direction:column;align-items:stretch;justify-content:center;gap:2px;min-width:0;height:45px;padding:0 10px;border-radius:12px;background:var(--card);white-space:nowrap;color:var(--ink);cursor:pointer;text-align:left}
-.sc .sk{display:flex;align-items:center;gap:5px;min-width:0;font-size:13px;line-height:17px;font-weight:600;color:var(--ink2)}
-.sc .sq{display:grid;place-items:center;width:17px;height:17px;flex:none;border-radius:4.5px;background:var(--gray);color:#fff;font:700 10px/1 system-ui,sans-serif}
+.sum{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 10px;min-width:0}
+.sc{display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:6px;min-width:0;height:22px;padding:0;border-radius:6px;background:none;white-space:nowrap;color:var(--ink);cursor:pointer;text-align:left}
+.sc .sk{display:flex;align-items:center;gap:6px;flex:none;width:63px;font-size:14px;line-height:17px;font-weight:600;color:var(--ink2)}
+.sc .sq{display:grid;place-items:center;width:20px;height:20px;flex:none;border-radius:5px;background:var(--gray);color:#fff;font:700 10px/1 system-ui,sans-serif}
 .sc .sq.green{background:var(--green)}.sc .sq.yellow{background:var(--yellow)}.sc .sq.red{background:var(--red)}
-.sc .sq svg{width:12.5px;height:12.5px;fill:none;stroke:#fff;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round}.sc .sq svg.f{fill:#fff;stroke:none}
-.sc .v{min-width:0;font-size:15.5px;line-height:19px;font-weight:600;overflow:hidden;text-overflow:ellipsis;letter-spacing:-.3px}
+.sc .sq svg{width:14px;height:14px;fill:none;stroke:#fff;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round}.sc .sq svg.f{fill:#fff;stroke:none}
+.sc .v{min-width:0;font-size:16px;line-height:20px;font-weight:600;overflow:hidden;text-overflow:ellipsis;letter-spacing:-.3px}
 
 .sub{color:var(--ink2);font-size:12px}
 .ic{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--gray);color:#fff;font:700 12px/1 system-ui,sans-serif;flex:none}
@@ -330,7 +325,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 <body>
 <header>
   <h1 class="vh">4-AI</h1>
-  <div class="ha"><div class="ov" id="ovr" role="status"><span class="ic" id="pic">…</span><span id="ptx">확인 중</span></div><div class="hr"><div class="h1"><span id="why" role="status"></span><div class="hp" id="hp" role="status"></div><span id="ago" hidden></span></div><button type="button" class="hai tap" id="hai"></button></div></div>
+  <div class="ha"><div class="ov" id="ovr" role="status"><span class="ic" id="pic">…</span><span id="ptx">확인 중</span></div><div class="h1"><span id="why" role="status"></span><div class="hp" id="hp" role="status"></div><span id="ago" hidden></span></div></div>
   <div class="sum" id="sum" role="status" aria-label="통합 상태 확인 중"></div>
 </header>
 <!-- 순서: 상태 보고(AI 넷 · 서버) → 진행(할 일 · 통합 작업) → 결과 보고(결론) -->
@@ -394,7 +389,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
   // 그래서 확대 · 축소 뒤 폭은 늘 390 이상 — 12 Pro 와 같은 배치 그대로라 어느 폰에서도 글자가 더 잘리지 않는다.
   // 폭이 바뀔 때(처음 · 가로세로 전환)만 다시 잰다 — 스크롤로 사파리 툴바가 접혀 높이만 바뀔 때 화면이 출렁이지 않게.
   // 시트 높이도 같은 비율로(--vh: 확대 뒤 CSS px 로 본 화면 높이).
-  var FIT_W = 390, FIT_H = 812, fitAt = 0; // 초안 28: AI · 할 일 세 줄 + 맨 위 1.5배 → 기준 높이 763 → 812(홈 화면 앱 0.94배)
+  var FIT_W = 390, FIT_H = 816, fitAt = 0; // 초안 28~29: AI · 할 일 세 줄 + 맨 위 카드(판정 · 진행 · 2×2) → 기준 높이 763 → 816(홈 화면 앱 0.94배)
   function insetsY() {
     var d = document.createElement("div"); d.style.cssText = "position:fixed;visibility:hidden;padding:var(--sat) 0 var(--sab)";
     document.documentElement.appendChild(d); var cs = getComputedStyle(d), v = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0); d.remove(); return v;
@@ -839,16 +834,11 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     if (T.blocked && T.user) tp.push("내 몫 " + T.user);
     if (T.open && (T.blocked || T.user)) tp.push("열림 " + T.open);
     var tk = [T.blocked ? "red" : T.user ? "yellow" : "green", tp];
-    // AI 한도는 맨 위 칸 둘째 줄로(사용자: "AI 한도 낮음 1 을 삭제하고 젤 위 칸에 통합") — 아래 칩 줄은 서버 · 할 일 · 결론 세 칸
-    var HA = $("hai"), aq = el("span", "sq " + ai[0]); HA.replaceChildren(); aq.appendChild(glyph("ai")); aq.setAttribute("aria-hidden", "true");
-    var aW = aBad[0] || aLow[0], lefts = ais.map(leftOf).filter(function (v) { return v !== null; }), aX = "";
-    if (aW) aX = (NAME[aW.id] || aW.id) + (leftOf(aW) === null ? "" : " " + leftOf(aW) + "% 남음") + (aBad.length + aLow.length > 1 ? " 외" : "");
-    else if (lefts.length) aX = "가장 적게 남은 곳 " + Math.min.apply(null, lefts) + "%";
-    add(HA, aq, el("span", "k", "AI"), el("span", "", ap[0]));
-    if (aX) HA.appendChild(el("span", "x", "· " + aX));
-    HA.setAttribute("aria-label", "AI " + ap.join(", ") + (aX ? " · " + aX : ""));
-    HA.onclick = ai[2] ? function () { openAI(ai[2]); } : null;
+    // 맨 위 카드 안 2×2 — AI · 서버 / 할 일 · 결론(상태 → 진행 → 결과 순). 누르면 그 시트(AI 는 가장 급한 AI).
+    var aW = aBad[0] || aLow[0];
+    if (aW) ai[1].push((NAME[aW.id] || aW.id) + (leftOf(aW) === null ? "" : " " + leftOf(aW) + "% 남음"));
     S.replaceChildren(
+      sumChip(ai[0], "AI", ai[1], ai[2] ? function () { openAI(ai[2]); } : null, "ai"),
       sumChip(srv[0], "서버", srv[1], openSrv, "srv"), sumChip(tk[0], "할 일", tk[1], openTasks, "task"), sumChip(res[0], "결론", res[1], openRes, "res")); // 상태 → 진행 → 결과 순
     var hp = hpLine(g);
     S.setAttribute("aria-label", "통합 상태 — AI " + ai[1].join(", ") + " / 서버 " + srv[1].join(", ") + " / 할 일 " + tk[1].join(", ") + " / 결론 " + res[1].join(", "));
@@ -1079,7 +1069,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       render(g); tick();
     }).catch(function () {
       $("err").hidden = false; $("err").textContent = last ? "연결이 끊겨 마지막 값을 보여 주는 중" : "허브에 닿지 못했다 · 잠시 뒤 다시";
-      if (!last) { $("pic").className = "ic gray"; $("pic").textContent = ICON.gray; $("ptx").textContent = "끊김"; $("sum").replaceChildren(sumChip("gray", "연결", "안 됨")); $("hp").replaceChildren(); $("hai").replaceChildren(); }
+      if (!last) { $("pic").className = "ic gray"; $("pic").textContent = ICON.gray; $("ptx").textContent = "끊김"; $("sum").replaceChildren(sumChip("gray", "연결", "안 됨")); $("hp").replaceChildren(); }
     });
   }
   // ── 맨 아래 통합 명령 칸 — 아이폰 ChatGPT 입력창처럼 왼쪽부터: + 메뉴(받는 AI · 더 깊이) · 글 · 마이크(받아쓰기) · 파랑(음성 대화).
