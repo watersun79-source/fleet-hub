@@ -24,14 +24,17 @@ button{font:inherit;color:inherit;background:none;border:0;-webkit-tap-highlight
 .tap{cursor:pointer}.tap:active{opacity:.6}
 :focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 .num{font-variant-numeric:tabular-nums}
-header{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 2px 8px}
+header{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px 8px;margin:0 2px 8px}
 h1{font:700 30px/1 -apple-system,"SF Pro Display",system-ui,sans-serif}
+.ttl{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;min-width:0}.ttl .sub{flex-basis:100%}#ago{flex:none}#why:not(:empty)+#ago{display:none}
+.sum{display:grid;grid-template-columns:repeat(2,max-content);gap:4px;justify-content:end}
+.sc{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 9px 0 4px;border-radius:12px;background:var(--card);font-size:12px;white-space:nowrap;color:var(--ink);cursor:pointer}
+.sc b{font-weight:600}.sc span{color:var(--ink2)}
+
 .sub{color:var(--ink2);font-size:12px}
-.pill{display:inline-flex;align-items:center;gap:6px;background:var(--card);border-radius:999px;padding:6px 12px 6px 7px;font-weight:600;font-size:14px;white-space:nowrap}
 .ic{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--gray);color:#fff;font:700 12px/1 system-ui,sans-serif;flex:none}
 .ic.green{background:var(--green)}.ic.blue{background:var(--blue)}.ic.yellow{background:var(--yellow)}.ic.red{background:var(--red)}.ic.sm{width:15px;height:15px;font-size:9px}
 .card{display:block;width:100%;background:var(--card);border-radius:20px;padding:12px 14px}
-header>div:first-child{display:flex;align-items:baseline;gap:8px;min-width:0}
 h1{flex:none}
 .sub{display:flex;align-items:center;gap:5px;min-width:0;white-space:nowrap}
 #why{display:inline-flex;align-items:center;gap:5px;min-width:0;color:var(--ink);font-weight:600;overflow:hidden}
@@ -216,8 +219,8 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 </head>
 <body>
 <header>
-  <div><h1>4-AI</h1><span class="draftnote">초안 · 예시</span><div class="sub"><span id="why" role="status"></span><span id="ago">불러오는 중…</span></div></div>
-  <div class="pill" id="pill" role="status"><span class="ic" id="pic">…</span><span id="ptx">확인 중</span></div>
+  <div class="ttl"><h1>4-AI</h1><div class="sub"><span class="draftnote">초안 · 예시</span><span id="why" role="status"></span><span id="ago">불러오는 중…</span></div></div>
+  <div class="sum" id="sum" role="status" aria-label="통합 상태 확인 중"></div>
 </header>
 <div class="row2" id="ais"></div>
 <div class="card job">
@@ -631,13 +634,33 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     });
   }
 
+  // ── 맨 위 통합 상태 — AI · 서버 · 결론 · 할 일 네 칸(정상 초록 ✓ · 주의 노랑 ! · 위급 빨강 ✕), 누르면 그 시트 ──
+  function sumChip(col, k, v, fn) {
+    var c = el("button", "sc tap"); c.type = "button"; add(c, icon(col, true), el("b", "", k), el("span", "", v));
+    if (fn) c.addEventListener("click", fn); return c;
+  }
+  function sumChips(g) {
+    var S = $("sum"), ais = g.ais || [], sv = g.servers || [], R = g.result, T = g.tasks || {};
+    var aBad = ais.filter(function (a) { return a.st === "blocked" || a.color === "red"; });
+    var aLow = ais.filter(function (a) { return a.color === "yellow"; });
+    var aDo = ais.filter(function (a) { return a.st === "doing"; });
+    var ai = aBad.length ? ["red", "막힘 " + aBad.length, aBad[0]] : aLow.length ? ["yellow", "한도 낮음 " + aLow.length, aLow[0]]
+      : ["green", aDo.length ? "진행 " + aDo.length : "정상", aDo[0] || ais[0]];
+    var sBad = sv.filter(function (x) { return scol(x) === "red"; }).length, sWarn = sv.filter(function (x) { return scol(x) === "yellow"; }).length;
+    var srv = sBad ? ["red", "비정상 " + sBad] : sWarn ? ["yellow", "주의 " + sWarn] : ["green", (sv.length - sBad) + "/" + sv.length + " 정상"];
+    var gr = R ? grade(R.reward, R.reward_max) : null, cf = R && R.counts ? R.counts.conflicts || 0 : 0;
+    var res = !R ? ["gray", "없음"] : cf ? ["red", "충돌 " + cf] : gr ? [gr[1], gr[0]] : ["gray", "—"];
+    var tk = T.blocked ? ["red", "막힘 " + T.blocked] : T.user ? ["yellow", "내 몫 " + T.user] : ["green", T.open ? "열림 " + T.open : "없음"];
+    S.replaceChildren(
+      sumChip(ai[0], "AI", ai[1], ai[2] ? function () { openAI(ai[2]); } : null),
+      sumChip(srv[0], "서버", srv[1], openSrv), sumChip(res[0], "결론", res[1], openRes), sumChip(tk[0], "할 일", tk[1], openTasks));
+    S.setAttribute("aria-label", "통합 상태 — AI " + ai[1] + ", 서버 " + srv[1] + ", 결론 " + res[1] + ", 할 일 " + tk[1]);
+  }
+
   // ── 첫 화면 ──
   function render(g) {
     var col = g.color || "gray";
-    var pc = col; // 정상 초록 ✓ · 주의 노랑 ! · 위급 빨강 ✕ — AI 동그라미 · 서버 · 결론과 같은 색
-    $("pic").className = "ic " + pc; $("pic").textContent = ICON[pc] || ICON.gray;
-    $("ptx").textContent = LV[col] || "확인 중";
-    $("pill").setAttribute("aria-label", "전체 상태 " + (LV[col] || "") + " · " + String(g.why || "").replace(/\bh([12])(?![0-9a-z])/g, "$1호기"));
+    sumChips(g);
 
     // 알림은 제목 아래 한 줄(자리를 따로 쓰지 않는다). 반지(한도) · 할 일 칸에 이미 보이는 것은 빼고 — 전부는 할 일 시트에.
     var wy = $("why"); wy.replaceChildren();
@@ -646,7 +669,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     if (al.length || bad) {
       var rest = bad ? al.filter(function (x) { return x !== g.why; }).length : al.length - 1;
       var wt = String(bad ? g.why : al[0]).replace(/\bh([12])(?![0-9a-z])/g, "$1호기"); // 서버 이름은 화면 어디서나 1호기 · 2호기
-      add(wy, icon(col === "green" ? "yellow" : col, true), el("span", "t", wt + (rest > 0 ? " +" + rest : "")), el("span", "", "·"));
+      add(wy, icon(col === "green" ? "yellow" : col, true), el("span", "t", wt + (rest > 0 ? " +" + rest : "")));  // 알림이 있으면 "방금 갱신" 자리를 쓴다
     }
 
     var box1 = $("ais"); box1.replaceChildren();
@@ -803,7 +826,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       render(g); tick();
     }).catch(function () {
       $("err").hidden = false; $("err").textContent = last ? "연결이 끊겨 마지막 값을 보여 주는 중" : "허브에 닿지 못했다 · 잠시 뒤 다시";
-      if (!last) { $("pic").className = "ic gray"; $("pic").textContent = ICON.gray; $("ptx").textContent = "연결 안 됨"; }
+      if (!last) $("sum").replaceChildren(sumChip("gray", "연결", "안 됨"));
     });
   }
   $("srvs").addEventListener("click", openSrv);
