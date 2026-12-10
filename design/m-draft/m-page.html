@@ -81,7 +81,7 @@ header{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;
 .mt i.cloud,.lgc i{background:repeating-linear-gradient(135deg,var(--gray) 0 2px,transparent 2px 4px)}
 .lgc{display:inline-flex;align-items:center;gap:3px;margin-left:auto;font-size:11.5px;font-weight:400;color:var(--ink2)}
 .lgc i{display:inline-block;width:12px;height:8px;border-radius:2px}.lgc+.chev{margin-left:2px}
-.srv .note{display:flex;align-items:center;gap:5px;margin:-3px 0 0 54px;font-size:12px;color:var(--ink2)}.srv .note .lgc{margin:0;font-size:12px}
+.srv .note{display:flex;align-items:center;gap:5px;margin:-3px 0 0 58px;font-size:13px;color:var(--ink2)}.srv .note .lgc{margin:0;font-size:13px}
 .st{display:inline-flex;align-items:center;gap:4px;width:max-content;font-size:13px;font-weight:600;line-height:1;border-radius:6px;padding:3px 7px 3px 4px;background:var(--fill2);white-space:nowrap}
 .st.doing,.st.idle,.st.wait,.st.skip{padding-left:7px}.ai .pg .st{padding-left:6px;padding-right:6px}
 .st.doing{background:var(--blue);color:#fff}
@@ -138,19 +138,19 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 .shh{display:grid;grid-template-columns:60px 1fr 60px;align-items:center;padding:2px 8px 4px;flex:none}
 .shh h2{grid-column:2;text-align:center;font-size:17px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #sdone{grid-column:3;justify-self:end;color:var(--blue);font-weight:600;font-size:17px;padding:8px;cursor:pointer}
-.shb{overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;padding:4px 16px calc(env(safe-area-inset-bottom) + 18px);display:flex;flex-direction:column;gap:10px}
+.shb{overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;padding:4px 16px calc(var(--sab) + 18px);display:flex;flex-direction:column;gap:10px}
 .g{background:var(--gcard);border-radius:12px;padding:12px 14px}
 .g.flat{padding:0;overflow:hidden}
-.lab{font-size:11px;color:var(--ink2);margin-bottom:6px;display:flex;justify-content:space-between}
+.lab{font-size:12.5px;color:var(--ink2);margin-bottom:6px;display:flex;justify-content:space-between}
 .foot{font-size:12px;color:var(--ink2);text-align:center;line-height:1.4;word-break:keep-all}
 .hero{display:flex;align-items:center;gap:14px}
 .hero .rb b{font-size:22px}.hero .rb b small{font-size:11px}
 .hero .hv{display:flex;flex-direction:column;gap:6px;min-width:0}
-.hero .hv .rs{font-size:13px}
+.hero .hv .rs{font-size:14.5px}
 .k3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
 .k3 .g{display:flex;flex-direction:column;align-items:center;gap:4px;padding:10px 6px}
-.k3 b{display:flex;align-items:center;gap:4px;font-size:21px;font-weight:600;line-height:1.1;font-variant-numeric:tabular-nums}
-.k3 small{font-size:11px;color:var(--ink2);white-space:nowrap}
+.k3 b{display:flex;align-items:center;gap:4px;font-size:23px;font-weight:600;line-height:1.1;font-variant-numeric:tabular-nums}
+.k3 small{font-size:12.5px;color:var(--ink2);white-space:nowrap}
 .k3 .rb b{font-size:12px}
 .dots{display:flex;justify-content:space-around;align-items:flex-start;gap:4px;flex:1;padding-top:2px}
 .sbar{display:flex;flex-direction:column;justify-content:center;gap:10px;flex:1}
@@ -174,18 +174,18 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 .now1{font-size:14px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:keep-all;overflow-wrap:anywhere}
 .tr{display:flex;align-items:center;gap:9px;padding:10px 14px;width:100%;cursor:pointer}
 .tr+.tr,.tx+.tr{border-top:.5px solid var(--sep)}
-.tr .ti{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:14px}
-.tr.open .ti{white-space:normal;word-break:keep-all;overflow-wrap:anywhere}
-.tx{display:none;white-space:pre-line;padding:0 14px 10px 49px;font-size:13px;color:var(--ink2);line-height:1.4;word-break:keep-all;overflow-wrap:anywhere}
+.tr .ti{flex:1;min-width:0;overflow:hidden;font-size:16px;line-height:1.3;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;word-break:keep-all;overflow-wrap:anywhere} /* 시트는 두 줄까지 */
+.tr.open .ti{-webkit-line-clamp:unset}
+.tx{display:none;white-space:pre-line;padding:0 14px 10px 51px;font-size:14.5px;color:var(--ink2);line-height:1.4;word-break:keep-all;overflow-wrap:anywhere}
 .tr.open+.tx{display:block}
-.av{width:26px;height:26px;border-radius:50%;background:var(--fill2);display:inline-grid;place-items:center;font:600 11px/1 system-ui,sans-serif;color:var(--ink);flex:none}
+.av{width:28px;height:28px;border-radius:50%;background:var(--fill2);display:inline-grid;place-items:center;font:600 12px/1 system-ui,sans-serif;color:var(--ink);flex:none}
 .av.s{font-size:8.5px;letter-spacing:-.2px}
 .av.off{background:none;box-shadow:inset 0 0 0 1.5px var(--ink3);color:var(--ink3)}
-.chip{flex:none;display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:600;border-radius:6px;padding:2px 6px;background:var(--fill2);white-space:nowrap}
+.chip{flex:none;display:inline-flex;align-items:center;gap:4px;font-size:12.5px;font-weight:600;border-radius:6px;padding:2px 6px;background:var(--fill2);white-space:nowrap}
 .chip::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--gray)}
 .chip.done::before{background:var(--green)}.chip.doing::before{background:var(--blue)}.chip.blocked::before{background:var(--red)}
 .segc{display:flex;background:var(--fill);border-radius:9px;padding:2px}
-.segc button{flex:1;text-align:center;padding:6px;border-radius:7px;font-size:13px;font-weight:600;cursor:pointer}
+.segc button{flex:1;text-align:center;padding:7px;border-radius:7px;font-size:15px;font-weight:600;cursor:pointer}
 .segc button[aria-pressed="true"]{background:var(--seg);box-shadow:0 1px 3px rgba(0,0,0,.12)}
 .ib{display:flex;align-items:flex-end;gap:8px;background:var(--gcard);border-radius:22px;padding:6px 6px 6px 14px}
 .ib textarea{flex:1;min-width:0;border:0;background:none;color:var(--ink);font-family:inherit;font-size:16px;line-height:1.35;resize:none;padding:6px 0;outline:none;height:34px}
@@ -210,11 +210,11 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 .cl{display:grid;grid-template-columns:16px 1fr 56px;gap:8px;align-items:center;padding:9px 14px;width:100%;cursor:pointer}
 .cl+.cl{border-top:.5px solid var(--sep)}
 .cl b{color:var(--green);font-weight:700}
-.cl span{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.cl.open span{white-space:normal;word-break:keep-all;overflow-wrap:anywhere}
+.cl span{font-size:15px;line-height:1.3;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;word-break:keep-all;overflow-wrap:anywhere}
+.cl.open span{-webkit-line-clamp:unset}
 .cl .mt{height:4px}
 .srv{display:flex;flex-direction:column;gap:8px}
-.srv .lab{margin:0}.srv .ml{grid-template-columns:48px 1fr 56px;font-size:13px}
+.srv .lab{margin:0}.srv .ml{grid-template-columns:52px 1fr 56px;font-size:14.5px}
 .load{color:var(--ink2);font-size:13px;text-align:center;padding:16px}
 @media (prefers-reduced-motion: reduce){dialog.sheet[open]{animation:none}}
 </style>
@@ -587,8 +587,11 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
   }
   function openTasks() {
     openSheet("할 일", function (p, my) {
-      var al = last && Array.isArray(last.alerts) ? last.alerts : [];
-      al.slice(0, 2).forEach(function (x) { var b = el("div", "g th"); add(b, icon("yellow", true), el("span", "", x)); b.style.fontWeight = "500"; p.appendChild(b); });
+      // 맨 위는 할 일에 딸린 것만(막힘 · 사용자 몫) — AI 한도 같은 다른 알림은 그 칸 · 시트에
+      var T0 = last && last.tasks || {}, al = [];
+      if (T0.blocked) al.push(["red", "막힌 일 " + T0.blocked]);
+      if (T0.user) al.push(["yellow", "사용자 할 일 " + T0.user]);
+      al.forEach(function (x) { var b = el("div", "g th"); add(b, icon(x[0], true), el("span", "", x[1])); b.style.fontWeight = "500"; p.appendChild(b); });
       var sc = el("div", "segc"), b1 = el("button", "", "열림"), b2 = el("button", "", "끝남"), lst = box("flat");
       b1.type = b2.type = "button"; add(sc, b1, b2); add(p, sc, lst); loading(lst);
       getBoard().then(function (B) {
