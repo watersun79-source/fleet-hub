@@ -1,0 +1,36 @@
+diff --git a/worker/src/index.js b/worker/src/index.js
+index 49abab1..d4a83ee 100644
+--- a/worker/src/index.js
++++ b/worker/src/index.js
+@@ -3728,6 +3728,7 @@ const BOARD_NAME = { chatgpt: "ChatGPT", claude: "Claude", gemini: "Gemini", pic
+ const BOARD_STATE_KO = { todo: "할 일", doing: "진행", blocked: "막힘", done: "끝", dropped: "취소" };
+ const BOARD_SAYS_KO = { working: "작업 중", idle: "쉬는 중", blocked: "막힘", away: "자리 비움" };
+ const TURN_KO = { waiting: "기다림", skipped: "건너뜀", done: "냄", handed_off: "냄", submitted: "냄", live: "냄", running: "진행" };
++const GLANCE_ROLE = { chatgpt: "초안", claude: "검증", gemini: "보완", pickle: "최종 합의" };
+ const REASON_KO = { quota_paced: "몫 아낌", no_fire: "Fire 없음", backoff: "중계 쉬기", quota_exhausted: "한도 소진",
+   bridge_error: "중계 오류", daily_cap: "하루 상한", overdue: "시한 초과", test: "시험", done: "냄" };
+ 
+@@ -3986,7 +3987,23 @@ async function buildGlance(env) {
+     const tst = typeof c.turn === "string" ? c.turn.split(":")[0] : "";
+     const st = says && says.state === "blocked" ? "blocked" : c.turn === "current" || (says && says.state === "doing") ? "doing"
+       : TURN_KO[tst] === "냄" ? "done" : tst === "skipped" ? "skip" : tst === "waiting" ? "wait" : "idle";
++    // 두 줄(2026-12-10 사용자: "Ai 작업내용 및 진행 상태 요약 2") — job 작업 내용 · prog 진행 상태(앱은 상태 칩 + prog).
++    // 작업 내용: 지금 차례면 역할: 질문 > 스스로 알린 일 > 맡은 판 일 > 이번 회차 내 역할: 질문 > "맡은 일 없음".
++    const qx = pl.question ? scrubText(String(pl.question)) : "";
++    const mine = own.find((x) => x.state === "doing") || own[0];
++    const seq = Array.isArray(pl.order) && pl.order.length ? pl.order : Array.isArray(pl.turns) ? pl.turns.map((x) => x && x.agent) : [];
++    const pos = seq.indexOf(a), cpos = seq.indexOf(pl.current);
++    const myRole = (c.turn === "current" && typeof pl.current_role === "string" ? pl.current_role.split(" — ")[0].trim() : "") || GLANCE_ROLE[a] || "";
++    const job = c.turn === "current" ? `${myRole}: ${qx || "질문 받는 중"}` : says && says.doing ? says.doing
++      : mine ? `${mine.id} ${mine.title}` : qx && pos >= 0 && pl.status === "running" ? `${myRole}: ${qx}` : "맡은 일 없음";
++    const why = tst === "skipped" ? String(c.turn).split(/[;:]/)[1] || "" : "";
++    const det = st === "doing" ? (c.turn === "current" && pos >= 0 ? `차례 ${pos + 1}/${seq.length}` : mine && mine.state === "doing" ? `${mine.id} 하는 중` : "")
++      : st === "skip" ? REASON_KO[why] || why
++      : st === "wait" && cpos >= 0 && pos > cpos ? (pos - cpos === 1 ? "다음 차례" : `${pos - cpos}번 뒤 차례`) : "";
++    // 칩 옆 한 마디만(카드 폭) — 까닭 · 몇째 차례, 없으면 오늘 낸 수
++    const prog = det || (c.today_done ? `오늘 ${c.today_done}번` : "");
+     return { id: a, name: BOARD_NAME[a], ring, color, quota: q ? q.id : null, current: c.turn === "current", st,
++      job: clip(job, 40), prog: clip(prog, 30),
+       line: clip(line, 40), work: clip(work.join(" · "), 80), tasks: c.open_tasks || 0, done: c.today_done,
+       reset: resetIn !== null ? kstMinute(rms).slice(11, 16) : null, reset_in_s: resetIn };
+   });
