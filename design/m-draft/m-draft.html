@@ -25,16 +25,18 @@ button{font:inherit;color:inherit;background:none;border:0;-webkit-tap-highlight
 .tap{cursor:pointer}.tap:active{opacity:.6}
 :focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 .num{font-variant-numeric:tabular-nums}
-header{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:center;gap:4px 7px;margin:0 0 8px}
-.nb{display:grid;place-items:center;width:30px;height:30px;border-radius:50%;background:var(--card);color:var(--ink);cursor:pointer;position:relative}
-.nb::after{content:"";position:absolute;inset:-7px}.nb svg{width:17px;height:17px;display:block}
-.toast{position:fixed;left:50%;bottom:calc(var(--sab) + 18px);transform:translateX(-50%);max-width:calc(100% - 40px);background:rgba(28,28,30,.92);color:#fff;font-size:13px;line-height:1.35;padding:9px 13px;border-radius:12px;text-align:center;word-break:keep-all;z-index:9}
+header{display:flex;flex-direction:column;gap:3px;margin:0 2px 6px}
+.ha{display:flex;align-items:center;gap:8px;min-width:0;height:21px}
+.ha #why{flex:1;min-width:0;font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ha #ago{margin-left:auto;font-size:11.5px;color:var(--ink2);white-space:nowrap}#why:not(:empty)+#ago{display:none}
+.hp{display:flex;align-items:center;gap:6px;min-width:0;height:16px;font-size:12.5px;color:var(--ink2);white-space:nowrap}
+.hp>span:last-child{overflow:hidden;text-overflow:ellipsis;min-width:0}.hp b{color:var(--ink);font-weight:600}
+.pq{display:flex;gap:2px;flex:none}.pq i{width:9px;height:9px;border-radius:2px;background:var(--track)}
+.pq i.done{background:var(--green)}.pq i.current{background:var(--blue)}.pq i.skipped{background:var(--fill2);box-shadow:inset 0 0 0 1px var(--ink3)}
 .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
-.ttl{display:flex;flex-direction:column;gap:3px;min-width:0}
 .ov{display:flex;align-items:center;gap:5px;font:700 17px/1 -apple-system,"SF Pro Display",system-ui,sans-serif;white-space:nowrap}
 .ov .ic{width:19px;height:19px;font-size:11px}
-.ttl .sub{flex-wrap:wrap;font-size:11.5px;line-height:1.15;gap:2px 5px;min-width:0}#ago{flex:none}#why:not(:empty)+#ago{display:none}
-.sum{display:grid;grid-template-columns:repeat(2,max-content);gap:3px;justify-content:end}
+.sum{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px}
 .sc{display:flex;align-items:center;gap:3px;height:21px;min-width:0;padding:0 8px 0 3px;border-radius:11px;background:var(--card);font-size:11.5px;white-space:nowrap;color:var(--ink);cursor:pointer}
 .sc b{font-weight:600;flex:none}.sc span{color:var(--ink2);overflow:hidden;text-overflow:ellipsis}.sc .ic.sm{width:15px;height:15px;font-size:9px}
 
@@ -45,17 +47,17 @@ header{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-ite
 .sub{display:flex;align-items:center;gap:5px;min-width:0;white-space:nowrap}
 #why{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;min-width:0;color:var(--ink);font-weight:600;overflow:hidden;white-space:normal;word-break:keep-all}
 #why:empty{display:none}
-.row2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;margin-bottom:8px}
+.row2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px;margin-bottom:6px}
 .chev{color:var(--ink3);font-weight:600}
 .rb{position:relative;display:inline-grid;place-items:center;flex:none}
 .rb svg{display:block}
 .rb b{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1;font-weight:700;letter-spacing:-.3px;font-variant-numeric:tabular-nums}
 .rb b small{font-size:9px;font-weight:500;color:var(--ink2);margin-top:2px;letter-spacing:0}
-.ai{display:flex;flex-direction:column;gap:5px;min-width:0;padding:10px 9px 11px}
+.ai{display:flex;flex-direction:column;gap:5px;min-width:0;padding:8px 9px 9px}
 .ai.now{box-shadow:inset 0 0 0 2px var(--blue)}
 .ai .top{display:flex;align-items:center;gap:6px;min-width:0}
 .ai .rb b{font-size:15px}.ai .rb b small{font-size:10px;margin-top:0}
-.ai .meta{display:flex;flex-direction:column;justify-content:center;gap:5px;min-width:0;flex:1;height:58px}
+.ai .meta{display:flex;flex-direction:column;justify-content:center;gap:4px;min-width:0;flex:1;height:54px}
 .ai .rs{font-size:14.5px;overflow:hidden;text-overflow:ellipsis}
 .ai .pg{display:flex;align-items:center;gap:5px;min-width:0;font-size:14px;color:var(--ink2);white-space:nowrap}
 .ai .pg>span:last-child{overflow:hidden;text-overflow:ellipsis;min-width:0}
@@ -67,7 +69,7 @@ header{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-ite
 .badge{background:var(--blue);color:#fff;border-radius:5px;padding:1px 5px;font-size:10px;font-weight:700}
 .rs{display:block;font-size:11px;color:var(--ink2);white-space:nowrap}
 .rs.soon{color:var(--ink);font-weight:600}
-.ai .ln{display:block;font-size:17px;line-height:1.32;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ai .ln{display:block;font-size:17px;line-height:1.28;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ai .ln+.ln{color:var(--ink2);font-size:14.5px;margin-top:-4px}
 .tile{display:flex;flex-direction:column;gap:5px;min-width:0;padding:8px 12px 9px}
 .th{display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;white-space:nowrap}
@@ -89,7 +91,7 @@ header{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-ite
 .st.doing,.st.idle,.st.wait,.st.skip{padding-left:7px}.ai .pg .st{padding-left:6px;padding-right:6px}
 .st.doing{background:var(--blue);color:#fff}
 .st .ic{width:15px;height:15px;font-size:9.5px}
-.job{position:relative;margin-bottom:8px;padding:0}
+.job{position:relative;margin-bottom:6px;padding:0}
 .jobb{display:flex;flex-direction:column;gap:5px;width:100%;padding:8px 14px 10px;cursor:pointer;border-radius:20px}
 .jobb .l1{padding-right:36px}
 .jobb .th{padding-right:40px}
@@ -109,7 +111,7 @@ header{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-ite
 .grade{display:flex;align-items:center;gap:12px}
 .grade b{font-size:30px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums}
 .grade b small{font-size:15px;color:var(--ink2);font-weight:600}
-.res{display:flex;flex-direction:column;gap:6px;margin-bottom:8px;padding-top:8px;padding-bottom:10px}
+.res{display:flex;flex-direction:column;gap:6px;margin-bottom:6px;padding-top:8px;padding-bottom:10px}
 .res .q{display:block;font-weight:600;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .rw{display:inline-flex;align-items:center;gap:6px;margin-left:auto;font-weight:600;font-size:14px}
 .seg{display:flex;gap:2px;height:30px}
@@ -156,7 +158,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 .k3 small{font-size:12.5px;color:var(--ink2);white-space:nowrap}
 .k3 .rb b{font-size:12px}
 .dots{display:flex;justify-content:space-around;align-items:flex-start;gap:4px;flex:1;padding-top:2px}
-.sbar{display:flex;flex-direction:column;justify-content:center;gap:10px;flex:1}
+.sbar{display:flex;flex-direction:column;justify-content:center;gap:8px;flex:1}
 #tcell .tl1{display:block;font-size:18px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #tcell .cnt{display:inline-flex;align-items:center;gap:3px;margin-left:auto;min-width:0;font-size:14px;font-weight:400;color:var(--ink2);overflow:hidden}
 #tcell .cnt span{overflow:hidden;text-overflow:ellipsis}#tcell .cnt+.chev{margin-left:2px}
@@ -226,11 +228,10 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 </head>
 <body>
 <header>
-  <button type="button" class="nb tap" id="home" aria-label="홈 — 처음 화면으로, 새로 받기"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 11 12 4l8.5 7"/><path d="M6 9.5V20h4.5v-5.5h3V20H18V9.5"/></svg></button>
-  <div class="ttl"><h1 class="vh">4-AI</h1><div class="ov" id="ovr" role="status"><span class="ic" id="pic">…</span><span id="ptx">확인 중</span></div>
-    <div class="sub"><span id="why" role="status"></span><span id="ago">불러오는 중…</span></div></div>
+  <h1 class="vh">4-AI</h1>
+  <div class="ha"><div class="ov" id="ovr" role="status"><span class="ic" id="pic">…</span><span id="ptx">확인 중</span></div><span id="why" role="status"></span><span id="ago">불러오는 중…</span></div>
+  <div class="hp" id="hp" role="status"></div>
   <div class="sum" id="sum" role="status" aria-label="통합 상태 확인 중"></div>
-  <button type="button" class="nb tap" id="close" aria-label="닫기"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
 </header>
 <div class="row2" id="ais"></div>
 <div class="card job">
@@ -292,7 +293,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     r.setAttribute("data-fit", String(k));
   }
   fitScreen(true);
-  window.addEventListener("resize", function () { fitScreen(false); });
+  window.addEventListener("resize", function () { fitScreen(false); if (typeof fitChips === "function") fitChips(); });
   var NS = "http://www.w3.org/2000/svg";
   var ICON = { green: "✓", blue: "✓", yellow: "!", red: "✕", gray: "–" };
   var LV = { green: "정상", yellow: "주의", red: "위급" };
@@ -672,25 +673,73 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 
   // ── 맨 위 통합 상태 — AI · 서버 · 결론 · 할 일 네 칸(정상 초록 ✓ · 주의 노랑 ! · 위급 빨강 ✕), 누르면 그 시트 ──
   function sumChip(col, k, v, fn) {
-    var c = el("button", "sc tap"); c.type = "button"; add(c, icon(col, true), el("b", "", k), el("span", "", v));
+    var parts = Array.isArray(v) ? v : [v], sp = el("span", "", parts.join(" · "));
+    sp._parts = parts; // 급한 것부터 — 칸에 드는 만큼만 보인다(fitChips)
+    var c = el("button", "sc tap"); c.type = "button"; add(c, icon(col, true), el("b", "", k), sp);
+    c.setAttribute("aria-label", k + " " + parts.join(", "));
     if (fn) c.addEventListener("click", fn); return c;
+  }
+  // 칸 너비에 맞춰 뒤쪽 자세한 것부터 뺀다(넓은 폰은 더 많이 보인다). 다 빼도 안 들면 … 로 자른다.
+  function fitChips() {
+    [].forEach.call(document.querySelectorAll(".sc span"), function (sp) {
+      if (!sp._parts) return;
+      var n = sp._parts.length; sp.textContent = sp._parts.join(" · ");
+      while (n > 1 && sp.scrollWidth > sp.clientWidth + 1) { n -= 1; sp.textContent = sp._parts.slice(0, n).join(" · "); }
+    });
   }
   function sumChips(g) {
     var S = $("sum"), ais = g.ais || [], sv = g.servers || [], R = g.result, T = g.tasks || {};
+    // 칸마다 가장 급한 것 먼저, 이어서 자세히(좁으면 뒤가 … 로 잘린다 — 전부는 시트에)
+    function cnt(f) { return ais.filter(f).length; }
     var aBad = ais.filter(function (a) { return a.st === "blocked" || a.color === "red"; });
     var aLow = ais.filter(function (a) { return a.color === "yellow"; });
     var aDo = ais.filter(function (a) { return a.st === "doing"; });
-    var ai = aBad.length ? ["red", "막힘 " + aBad.length, aBad[0]] : aLow.length ? ["yellow", "한도 낮음 " + aLow.length, aLow[0]]
-      : ["green", aDo.length ? "진행 " + aDo.length : "정상", aDo[0] || ais[0]];
+    var ap = [];
+    if (aBad.length) ap.push("막힘 " + aBad.length);
+    if (aLow.length) ap.push("한도 낮음 " + aLow.length);
+    [["doing", "진행"], ["wait", "대기"], ["skip", "쉼"]].forEach(function (x) { var k = cnt(function (a) { return a.st === x[0]; }); if (k) ap.push(x[1] + " " + k); });
+    var ai = [aBad.length ? "red" : aLow.length ? "yellow" : "green", ap.length ? ap : ["정상"], aBad[0] || aLow[0] || aDo[0] || ais[0]];
     var sBad = sv.filter(function (x) { return scol(x) === "red"; }).length, sWarn = sv.filter(function (x) { return scol(x) === "yellow"; }).length;
-    var srv = sBad ? ["red", "비정상 " + sBad] : sWarn ? ["yellow", "주의 " + sWarn] : ["green", (sv.length - sBad) + "/" + sv.length + " 정상"];
-    var gr = R ? grade(R.reward, R.reward_max) : null, cf = R && R.counts ? R.counts.conflicts || 0 : 0;
-    var res = !R ? ["gray", "없음"] : cf ? ["red", "충돌 " + cf] : gr ? [gr[1], gr[0]] : ["gray", "—"];
-    var tk = T.blocked ? ["red", "막힘 " + T.blocked] : T.user ? ["yellow", "내 몫 " + T.user] : ["green", T.open ? "열림 " + T.open : "없음"];
+    var cpus = sv.filter(function (x) { return x.ok && typeof x.cpu === "number"; }).map(function (x) { return Math.round(x.cpu); });
+    var sp = [sBad ? "비정상 " + sBad : sWarn ? "주의 " + sWarn : (sv.length - sBad) + "/" + sv.length + " 정상"];
+    if (cpus.length) sp.push("CPU " + cpus.join("·") + "%");
+    var srv = [sBad ? "red" : sWarn ? "yellow" : "green", sp];
+    var gr = R ? grade(R.reward, R.reward_max) : null, C = R && R.counts || {}, cf = C.conflicts || 0;
+    var rp = [];
+    if (cf) rp.push("충돌 " + cf);
+    if (gr) rp.push(gr[0] + " " + R.reward + "/" + R.reward_max);
+    if (C.confirmed) rp.push("확정 " + C.confirmed);
+    if (C.unverified) rp.push("미검증 " + C.unverified);
+    var res = !R ? ["gray", ["없음"]] : [cf ? "red" : gr ? gr[1] : "gray", rp.length ? rp : ["—"]];
+    var tp = [];
+    if (T.blocked) tp.push("막힘 " + T.blocked);
+    if (T.user) tp.push("내 몫 " + T.user);
+    tp.push("열림 " + (T.open || 0));
+    var tk = [T.blocked ? "red" : T.user ? "yellow" : "green", tp];
     S.replaceChildren(
       sumChip(ai[0], "AI", ai[1], ai[2] ? function () { openAI(ai[2]); } : null),
       sumChip(srv[0], "서버", srv[1], openSrv), sumChip(res[0], "결론", res[1], openRes), sumChip(tk[0], "할 일", tk[1], openTasks));
-    S.setAttribute("aria-label", "통합 상태 — AI " + ai[1] + ", 서버 " + srv[1] + ", 결론 " + res[1] + ", 할 일 " + tk[1]);
+    hpLine(g);
+    S.setAttribute("aria-label", "통합 상태 — AI " + ai[1].join(", ") + " / 서버 " + srv[1].join(", ") + " / 결론 " + res[1].join(", ") + " / 할 일 " + tk[1].join(", "));
+    fitChips();
+  }
+
+  // 통합 진행 한 줄 — 네 칸 표시(초록 냈다 · 파랑 지금 · 회색 테 건너뜀 · 빈 칸 대기) + 지금 누가 무엇을 · 몇째 · 다음
+  function hpLine(g) {
+    var H = $("hp"), r = g.round || {}, dots = r.dots || [], q = el("span", "pq"), t = el("span");
+    H.replaceChildren();
+    dots.forEach(function (d) { q.appendChild(el("i", d.s)); }); q.setAttribute("aria-hidden", "true");
+    var ci = -1; dots.forEach(function (d, k) { if (d.s === "current") ci = k; });
+    var nx = null; for (var k = ci + 1; k < dots.length; k++) if (dots[k].s === "waiting") { nx = dots[k]; break; }
+    if (r.running && ci >= 0) {
+      var cur = dots[ci];
+      add(t, document.createTextNode("통합 " + (ci + 1) + "/" + (r.total || dots.length) + " · "), el("b", "", (NAME[cur.id] || cur.id) + " " + (ROLE[cur.id] || "") + " 중"),
+        document.createTextNode(nx ? " · 다음 " + (NAME[nx.id] || nx.id) + " " + (ROLE[nx.id] || "") : " · 마지막 차례"));
+    } else {
+      t.textContent = "통합 작업 쉼" + (r.ask && r.ask.n ? " · 맡긴 일 " + r.ask.n : "") + (g.result && g.result.ago_s !== undefined ? " · 지난 결론 " + agoText(g.result.ago_s) : "");
+    }
+    if (dots.length) H.appendChild(q);
+    H.appendChild(t); H.setAttribute("aria-label", t.textContent);
   }
 
   // ── 첫 화면 ──
@@ -722,7 +771,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       if (a.reset_in_s !== null && a.reset_in_s !== undefined) {
         var rs = el("span", "rs"); rs.setAttribute("data-reset", String(a.reset_in_s)); meta.appendChild(rs);
       }
-      add(top, quotaRing(a, 54, 5), meta);
+      add(top, quotaRing(a, 52, 5), meta);
       // 아래 두 줄: 작업 내용 / [상태 칩] 진행 상태(허브 job · prog, 옛 응답이면 work 두 마디)
       // 한 줄: [상태 칩] 까닭 · 차례(맡은 일은 위 요약에)
       var pbits = [a.prog !== undefined ? a.prog : tl[1] || ""];
@@ -878,26 +927,6 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
   $("tog").addEventListener("click", function () {
     var open = $("more").classList.toggle("open");
     $("tog").setAttribute("aria-expanded", open ? "true" : "false");
-  });
-  // 위 왼쪽 홈: 처음 화면으로(열린 시트 · 표 닫고 맨 위로) + 새로 받기
-  $("home").addEventListener("click", function () {
-    if (dlg.open) closeSheet();
-    if ($("more").classList.contains("open")) { $("more").classList.remove("open"); $("tog").setAttribute("aria-expanded", "false"); }
-    window.scrollTo(0, 0); load();
-  });
-  // 위 오른쪽 닫기: 창을 닫는다. 아이폰 홈 화면 앱은 웹 화면이 스스로 못 닫으니, 안 닫히면 앞 화면으로 · 그것도 없으면 닫는 법을 알린다.
-  var toastT = 0;
-  function toast(msg) {
-    var t = $("toast"); if (!t) { t = el("div", "toast"); t.id = "toast"; t.setAttribute("role", "status"); document.body.appendChild(t); }
-    t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(function () { t.hidden = true; }, 3500);
-  }
-  $("close").addEventListener("click", function () {
-    window.close();
-    setTimeout(function () {
-      if (window.closed) return;
-      if (history.length > 1) history.back();
-      else toast("아이폰은 이 화면이 스스로 닫히지 않는다 · 아래 막대를 위로 쓸어 올려 닫아");
-    }, 250);
   });
   document.addEventListener("visibilitychange", function () { if (!document.hidden && !dlg.open) load(); });
   load();
