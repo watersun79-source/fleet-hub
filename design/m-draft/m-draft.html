@@ -52,6 +52,7 @@ h1{flex:none}
 .ai .pg{display:flex;align-items:center;gap:6px;min-width:0;font-size:12px;color:var(--ink2);white-space:nowrap}
 .ai .pg>span:last-child{overflow:hidden;text-overflow:ellipsis;min-width:0}
 .ai .ln.wk{font-weight:600}
+.ai .ln.l3{font-size:12px;color:var(--ink2)}
 .ai .nm{display:flex;align-items:center;gap:5px;font-weight:600;font-size:15px;white-space:nowrap}
 .ai .nm .chev{margin-left:auto}
 .badge{background:var(--blue);color:#fff;border-radius:5px;padding:1px 5px;font-size:10px;font-weight:700}
@@ -137,7 +138,9 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 .k3 .rb b{font-size:12px}
 .dots{display:flex;justify-content:space-around;align-items:flex-start;gap:4px;flex:1;padding-top:2px}
 .sbar{display:flex;flex-direction:column;justify-content:center;gap:7px;flex:1}
-#tcell .tl1{display:block;font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#tcell .tl1{display:block;font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#tcell .cnt{display:inline-flex;align-items:center;gap:3px;margin-left:auto;min-width:0;font-size:12px;font-weight:400;color:var(--ink2);overflow:hidden}
+#tcell .cnt span{overflow:hidden;text-overflow:ellipsis}#tcell .cnt+.chev{margin-left:2px}
 #tcell .pg{display:flex;align-items:center;gap:6px;min-width:0;font-size:12px;color:var(--ink2);white-space:nowrap}
 .sbar .r{display:grid;grid-template-columns:14px 30px minmax(0,1fr) 20px minmax(0,1fr) 20px;align-items:center;gap:4px;font-size:12px}
 .th .cols{margin-left:auto;font-size:11px;font-weight:400;color:var(--ink2)}.th .cols+.chev{margin-left:2px}
@@ -196,15 +199,14 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 .srv .lab{margin:0}.srv .ml{grid-template-columns:48px 1fr 56px;font-size:13px}
 .load{color:var(--ink2);font-size:13px;text-align:center;padding:16px}
 @media (prefers-reduced-motion: reduce){dialog.sheet[open]{animation:none}}
-.draftnote{margin:-4px 2px 8px;font-size:11px;color:var(--ink2)}
+.draftnote{flex:none;font-size:10px;font-weight:600;color:var(--ink2);background:var(--card);border-radius:6px;padding:2px 6px;align-self:center}
 </style>
 </head>
 <body>
 <header>
-  <div><h1>4-AI</h1><div class="sub"><span id="why" role="status"></span><span id="ago">불러오는 중…</span></div></div>
+  <div><h1>4-AI</h1><span class="draftnote">초안 · 예시</span><div class="sub"><span id="why" role="status"></span><span id="ago">불러오는 중…</span></div></div>
   <div class="pill" id="pill" role="status"><span class="ic" id="pic">…</span><span id="ptx">확인 중</span></div>
 </header>
-<div class="draftnote">디자인 초안 · 예시 데이터</div>
 <div class="row2" id="ais"></div>
 <div class="card job">
   <button type="button" class="jobb tap" id="job"></button>
@@ -634,7 +636,9 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       add(top, quotaRing(a, 44, 5), meta);
       // 아래 두 줄: 작업 내용 / [상태 칩] 진행 상태(허브 job · prog, 옛 응답이면 work 두 마디)
       var pg = el("span", "pg"); add(pg, stChip(a.st || (a.current ? "doing" : "idle")), el("span", "", a.prog !== undefined ? a.prog : tl[1] || ""));
-      add(c, top, el("span", "ln wk", a.job || tl[0]), pg);
+      var l3 = [a.done ? "오늘 " + a.done + "번 냄" : "오늘 낸 것 없음"];
+      if (a.tasks) l3.push("맡은 일 " + a.tasks + "건");
+      add(c, top, el("span", "ln wk", a.job || tl[0]), pg, el("span", "ln l3", l3.join(" · ")));
       c.addEventListener("click", function () { openAI(a); });
       box1.appendChild(c);
     });
@@ -713,14 +717,16 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 
     // 할 일 — 숫자 셋(열림 · 막힘 · 내 몫), 0 이 아니면 아이콘
     var tk = g.tasks || {}, tc = $("tcell"); tc.replaceChildren();
-    var th = el("span", "th"); add(th, el("span", "", "할 일"), chev());
-    // 두 줄 — 맨 위 일(누구 몫은 뺀 제목) / 칩(막힘 · 내 몫 · 없음) + 열림 수
-    var top0 = (tk.top || [])[0] ? String(tk.top[0]).replace(/ · [^·]+$/, "") : "할 일 없음";
-    var tl1 = el("span", "tl1", top0), tl2 = el("span", "pg");
-    var chip = tk.blocked ? ["blocked", "red", "막힘 " + tk.blocked] : tk.user ? ["user", "yellow", "내 몫 " + tk.user] : tk.open ? null : ["done", "green", "다 끝남"];
-    if (chip) { var cp = el("span", "st " + chip[0]); add(cp, icon(chip[1], true), document.createTextNode(chip[2])); tl2.appendChild(cp); }
-    tl2.appendChild(el("span", "", "열림 " + (tk.open || 0)));
-    add(tc, th, tl1, tl2);
+    // 제목 옆에 수(막힘 · 내 몫 · 열림 — 막힘은 ✕, 내 몫은 ! 아이콘), 아래는 할 일 두 줄(누구 몫은 뺀 제목)
+    var th = el("span", "th"), cnt = el("span", "cnt"), parts = [];
+    if (tk.blocked) parts.push("막힘 " + tk.blocked);
+    parts.push("내 몫 " + (tk.user || 0), "열림 " + (tk.open || 0));
+    if (tk.blocked || tk.user) cnt.appendChild(icon(tk.blocked ? "red" : "yellow", true));
+    cnt.appendChild(el("span", "", parts.join(" · ")));
+    add(th, el("span", "", "할 일"), cnt, chev());
+    tc.appendChild(th);
+    var tops = (tk.top || []).slice(0, 2).map(function (x) { return String(x).replace(/ · [^·]+$/, ""); });
+    (tops.length ? tops : ["할 일 없음"]).forEach(function (t) { tc.appendChild(el("span", "tl1", t)); });
     tc.setAttribute("aria-label", "할 일 열림 " + (tk.open || 0) + " · 막힘 " + (tk.blocked || 0) + " · 사용자 몫 " + (tk.user || 0));
 
     var tb = el("table"), hd = el("tr");
