@@ -25,21 +25,27 @@ button{font:inherit;color:inherit;background:none;border:0;-webkit-tap-highlight
 .tap{cursor:pointer}.tap:active{opacity:.6}
 :focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 .num{font-variant-numeric:tabular-nums}
-header{display:flex;flex-direction:column;gap:3px;margin:0 2px 6px}
-.ha{display:flex;align-items:center;gap:8px;min-width:0;height:21px}
-.ha #why{flex:1;min-width:0;font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ha #ago{margin-left:auto;font-size:11.5px;color:var(--ink2);white-space:nowrap}#why:not(:empty)+#ago{display:none}
-.hp{display:flex;align-items:center;gap:6px;min-width:0;height:20px;font-size:14px;color:var(--ink2);white-space:nowrap}
-.hp>span:last-child{overflow:hidden;text-overflow:ellipsis;min-width:0}.hp b{color:var(--ink);font-weight:700}
-.hp .stp{flex:none;font:700 12px/1 system-ui,sans-serif;color:#fff;background:var(--blue);border-radius:6px;padding:4px 6px}
-.hp .stp.idle{background:var(--fill);color:var(--ink2)}.hp .to{color:var(--ink3);margin:0 1px}
 .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
-.ov{display:flex;align-items:center;gap:5px;font:700 17px/1 -apple-system,"SF Pro Display",system-ui,sans-serif;white-space:nowrap}
-.ov .ic{width:19px;height:19px;font-size:11px}
-.sum{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}
-.sc{display:flex;flex-direction:column;justify-content:center;gap:2px;height:39px;min-width:0;padding:0 6px;border-radius:12px;background:var(--card);white-space:nowrap;color:var(--ink);cursor:pointer}
-.sc .k{display:flex;align-items:center;gap:3px;font-size:12px;font-weight:600;color:var(--ink2)}.sc .ic.sm{width:14px;height:14px;font-size:8.5px}
-.sc .v{font-size:14px;font-weight:700;line-height:1.15;overflow:hidden;text-overflow:ellipsis;letter-spacing:-.2px}
+/* 맨 위 세 줄(iOS 식) — ① 판정 ② 통합 진행 캡슐 ③ 아이콘 칩 네 개 */
+header{display:flex;flex-direction:column;gap:4px;margin:0 2px 6px}
+.ha{display:flex;align-items:center;gap:8px;min-width:0;height:24px}
+.ha #why{flex:1;min-width:0;font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right}
+.ha #ago{margin-left:auto;font-size:12px;color:var(--ink2);white-space:nowrap}#why:not(:empty)+#ago{display:none}
+.ov{display:flex;align-items:center;gap:6px;font:700 21px/1 -apple-system,"SF Pro Display",system-ui,sans-serif;white-space:nowrap;letter-spacing:-.3px}
+.ov .ic{width:22px;height:22px;font-size:12.5px}
+.hp{display:flex;align-items:center;gap:7px;min-width:0;height:22px;font-size:14.5px;color:var(--ink2);white-space:nowrap}
+.hp>span:last-child{overflow:hidden;text-overflow:ellipsis;min-width:0}.hp b{color:var(--ink);font-weight:600}
+.hp .stp{display:inline-flex;align-items:center;gap:4px;flex:none;height:22px;padding:0 8px 0 4px;border-radius:11px;background:rgba(0,122,255,.12);color:var(--blue);font:700 13px/1 -apple-system,system-ui,sans-serif;font-variant-numeric:tabular-nums}
+.hp .stp svg{width:15px;height:15px;transform:rotate(-90deg)}.hp .stp .rt{fill:none;stroke:rgba(0,122,255,.25);stroke-width:2.6}.hp .stp .rf{fill:none;stroke:currentColor;stroke-width:2.6;stroke-linecap:round}
+.hp .stp.idle{background:var(--fill);color:var(--ink2);padding:0 8px}
+@media (prefers-color-scheme: dark){.hp .stp{background:rgba(10,132,255,.24)}}
+.hp .to{color:var(--ink3)}
+.sum{display:flex;gap:4px;min-width:0}
+.sc{display:flex;align-items:center;gap:4px;flex:1 1 auto;min-width:0;height:32px;padding:0 6px 0 5px;border-radius:10px;background:var(--card);white-space:nowrap;color:var(--ink);cursor:pointer}
+.sc .sq{display:grid;place-items:center;width:21px;height:21px;flex:none;border-radius:5.5px;background:var(--gray);color:#fff;font:700 12px/1 system-ui,sans-serif}
+.sc .sq.green{background:var(--green)}.sc .sq.yellow{background:var(--yellow)}.sc .sq.red{background:var(--red)}
+.sc .sq svg{width:14.5px;height:14.5px;fill:none;stroke:#fff;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round}.sc .sq svg.f{fill:#fff;stroke:none}
+.sc .v{font-size:13.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;letter-spacing:-.3px}
 
 .sub{color:var(--ink2);font-size:12px}
 .ic{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--gray);color:#fff;font:700 12px/1 system-ui,sans-serif;flex:none}
@@ -709,10 +715,20 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
   // ── 맨 위 통합 상태 — 네 칸(AI · 서버 · 결론 · 할 일): 위 이름 + 색 표시(정상 초록 ✓ · 주의 노랑 ! · 위급 빨강 ✕), 아래 한마디. 누르면 그 시트 ──
   // 칸에는 가장 급한 한마디만(한눈에) — 자세한 것은 화면 읽기 이름 · 아래 카드 · 시트에.
   var SAY = [];
-  function sumChip(col, k, v, fn) {
+  // 칩 = iOS 설정 앱 아이콘처럼 색 네모(색 = 상태: 초록 정상 · 노랑 주의 · 빨강 위급) 안에 흰 그림(무엇: AI · 서버 · 결론 · 할 일) + 한마디(상태 말 포함).
+  var GL = {
+    ai: [["M11 3l2 5.4 5.4 2-5.4 2L11 17.8l-2-5.4-5.4-2 5.4-2z", "M18.3 14.6l.9 2.2 2.2.9-2.2.9-.9 2.2-.9-2.2-2.2-.9 2.2-.9z"], "f"],
+    srv: [["M5.5 4.5h13a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-13a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1z", "M5.5 13.5h13a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-13a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1z", "M8 7.5h.01", "M8 16.5h.01"]],
+    res: [["M7 3.5h6.5L18 8v12.5H7z", "M9.5 14.2l2 2 3.6-4.2"]],
+    task: [["M10.5 6.5h9", "M10.5 12h9", "M10.5 17.5h9", "M4.5 6.5l1.2 1.2 2.1-2.4", "M5.6 12h.01", "M5.6 17.5h.01"]]
+  };
+  function glyph(g) { var d = GL[g], v = document.createElementNS(NS, "svg"); v.setAttribute("viewBox", "0 0 24 24"); v.setAttribute("aria-hidden", "true"); if (d[1]) v.setAttribute("class", d[1]);
+    d[0].forEach(function (x) { var p = document.createElementNS(NS, "path"); p.setAttribute("d", x); v.appendChild(p); }); return v; }
+  function sumChip(col, k, v, fn, g) {
     var parts = Array.isArray(v) ? v : [v];
-    var c = el("button", "sc tap"), kk = el("span", "k"); c.type = "button";
-    add(kk, icon(col, true), el("span", "", k)); add(c, kk, el("span", "v", parts[0]));
+    var c = el("button", "sc tap"), sq = el("span", "sq " + (col || "gray")); c.type = "button";
+    if (g && GL[g]) sq.appendChild(glyph(g)); else sq.textContent = ICON[col] || ICON.gray;
+    sq.setAttribute("aria-hidden", "true"); add(c, sq, el("span", "v", parts[0]));
     c.setAttribute("aria-label", k + " " + parts.join(", "));
     if (fn) c.addEventListener("click", fn); return c;
   }
@@ -741,8 +757,8 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     if (T.open && (T.blocked || T.user)) tp.push("열림 " + T.open);
     var tk = [T.blocked ? "red" : T.user ? "yellow" : "green", tp];
     S.replaceChildren(
-      sumChip(ai[0], "AI", ai[1], ai[2] ? function () { openAI(ai[2]); } : null),
-      sumChip(srv[0], "서버", srv[1], openSrv), sumChip(res[0], "결론", res[1], openRes), sumChip(tk[0], "할 일", tk[1], openTasks));
+      sumChip(ai[0], "AI", ai[1], ai[2] ? function () { openAI(ai[2]); } : null, "ai"),
+      sumChip(srv[0], "서버", srv[1], openSrv, "srv"), sumChip(res[0], "결론", res[1], openRes, "res"), sumChip(tk[0], "할 일", tk[1], openTasks, "task"));
     var hp = hpLine(g);
     S.setAttribute("aria-label", "통합 상태 — AI " + ai[1].join(", ") + " / 서버 " + srv[1].join(", ") + " / 결론 " + res[1].join(", ") + " / 할 일 " + tk[1].join(", "));
     SAY = [hp, "AI " + ai[1][0], "서버 " + srv[1][0], "결론 " + res[1][0], "할 일 " + tk[1][0]];
@@ -757,7 +773,10 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var say;
     if (r.running && ci >= 0) {
       var cur = dots[ci], who = (NAME[cur.id] || cur.id) + " " + (ROLE[cur.id] || "") + " 중";
-      b = el("span", "stp", (ci + 1) + "/" + (r.total || dots.length));
+      var tot = r.total || dots.length, fr = (ci + 1) / tot, rg = document.createElementNS(NS, "svg"); rg.setAttribute("viewBox", "0 0 16 16");
+      [["rt", 1], ["rf", fr]].forEach(function (x) { var c0 = document.createElementNS(NS, "circle"); c0.setAttribute("cx", "8"); c0.setAttribute("cy", "8"); c0.setAttribute("r", "6"); c0.setAttribute("class", x[0]);
+        if (x[0] === "rf") { var L = 2 * Math.PI * 6; c0.setAttribute("stroke-dasharray", (L * x[1]).toFixed(2) + " " + L.toFixed(2)); } rg.appendChild(c0); });
+      b = el("span", "stp"); add(b, rg, document.createTextNode((ci + 1) + "/" + tot));
       add(t, el("b", "", who), el("span", "to", " → "), document.createTextNode(nx ? (NAME[nx.id] || nx.id) + " " + (ROLE[nx.id] || "") : "끝"));
       say = "통합 " + (ci + 1) + "단계, " + who + (nx ? ", 다음 " + (NAME[nx.id] || nx.id) + " " + (ROLE[nx.id] || "") : ", 마지막 단계");
     } else {
