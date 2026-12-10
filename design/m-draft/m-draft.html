@@ -37,22 +37,22 @@ h1{flex:none}
 #why{display:inline-flex;align-items:center;gap:5px;min-width:0;color:var(--ink);font-weight:600;overflow:hidden}
 #why .t{overflow:hidden;text-overflow:ellipsis}
 #why:empty{display:none}
-.row2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;margin-bottom:8px}
+.row2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:7px;margin-bottom:7px}
 .chev{color:var(--ink3);font-weight:600}
 .rb{position:relative;display:inline-grid;place-items:center;flex:none}
 .rb svg{display:block}
 .rb b{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1;font-weight:700;letter-spacing:-.3px;font-variant-numeric:tabular-nums}
 .rb b small{font-size:9px;font-weight:500;color:var(--ink2);margin-top:2px;letter-spacing:0}
-.ai{display:flex;flex-direction:column;gap:4px;min-width:0;padding:10px 12px}
+.ai{display:flex;flex-direction:column;gap:4px;min-width:0;padding:9px 12px}
 .ai.now{box-shadow:inset 0 0 0 2px var(--blue)}
 .ai .top{display:flex;align-items:center;gap:9px;min-width:0}
 .ai .rb b{font-size:12px}.ai .rb b small{font-size:8px;margin-top:0}
 .ai .meta{display:flex;flex-direction:column;justify-content:center;gap:4px;min-width:0;flex:1;height:44px}
 .ai .rs{font-size:12px}
-.ai .pg{display:flex;align-items:center;gap:6px;min-width:0;font-size:12px;color:var(--ink2);white-space:nowrap}
+.ai .pg{display:flex;align-items:center;gap:5px;min-width:0;font-size:11px;color:var(--ink2);white-space:nowrap}
 .ai .pg>span:last-child{overflow:hidden;text-overflow:ellipsis;min-width:0}
-.ai .ln.wk{font-weight:600;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;height:2.6em;word-break:keep-all;overflow-wrap:anywhere}
-.ai .ln.l3{font-size:12px;color:var(--ink2)}
+.ai .ln.wk{font-weight:600;white-space:normal;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;word-break:keep-all;overflow-wrap:anywhere}
+.ai .pg{margin-top:auto}
 .ai .nm{display:flex;align-items:center;gap:5px;font-weight:600;font-size:15px;white-space:nowrap}
 .ai .nm .chev{margin-left:auto}
 .badge{background:var(--blue);color:#fff;border-radius:5px;padding:1px 5px;font-size:10px;font-weight:700}
@@ -60,8 +60,10 @@ h1{flex:none}
 .rs.soon{color:var(--ink);font-weight:600}
 .ai .ln{display:block;font-size:13px;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ai .ln+.ln{color:var(--ink2);font-size:12px;margin-top:-4px}
-.tile{display:flex;flex-direction:column;gap:7px;min-width:0;padding:11px 12px}
+.tile{display:flex;flex-direction:column;gap:5px;min-width:0;padding:8px 12px 9px}
 .th{display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;white-space:nowrap}
+#job>.th,#srvs>.th,#tcell>.th,#res>.th{font-size:11px;line-height:14px;color:var(--ink2)}
+#res>.th .st{padding-top:2px;padding-bottom:2px}
 .th .chev{margin-left:auto}.th .rw+.chev{margin-left:0}
 .th small{font-weight:400;color:var(--ink2);font-size:12px}
 .ml{display:grid;grid-template-columns:22px 1fr 32px;align-items:center;gap:6px;font-size:11px;color:var(--ink2)}
@@ -73,10 +75,11 @@ h1{flex:none}
 .st.doing,.st.idle,.st.wait,.st.skip{padding-left:7px}
 .st.doing{background:var(--blue);color:#fff}
 .st .ic{width:14px;height:14px;font-size:9px}
-.job{position:relative;margin-bottom:8px;padding:0}
-.jobb{display:flex;flex-direction:column;gap:6px;width:100%;padding:11px 14px 12px;cursor:pointer;border-radius:20px}
+.job{position:relative;margin-bottom:7px;padding:0}
+.jobb{display:flex;flex-direction:column;gap:5px;width:100%;padding:8px 14px 10px;cursor:pointer;border-radius:20px}
+.jobb .l1{padding-right:36px}
 .jobb .th{padding-right:40px}
-.addb{position:absolute;top:8px;right:10px;width:32px;height:32px;border-radius:50%;background:var(--blue);color:#fff;font:400 24px/1 system-ui,sans-serif;display:grid;place-items:center;cursor:pointer}
+.addb{position:absolute;top:8px;right:10px;width:30px;height:30px;border-radius:50%;background:var(--blue);color:#fff;font:400 24px/1 system-ui,sans-serif;display:grid;place-items:center;cursor:pointer}
 .l1{display:flex;align-items:center;gap:6px;min-width:0;font-weight:600;font-size:14px}
 .l1 span,.l2 span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .l2{display:flex;gap:6px;min-width:0;font-size:12px;color:var(--ink2);margin-top:-2px}
@@ -91,7 +94,7 @@ h1{flex:none}
 .grade{display:flex;align-items:center;gap:12px}
 .grade b{font-size:30px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums}
 .grade b small{font-size:15px;color:var(--ink2);font-weight:600}
-.res{display:flex;flex-direction:column;gap:6px;margin-bottom:8px}
+.res{display:flex;flex-direction:column;gap:5px;margin-bottom:7px;padding-top:8px;padding-bottom:10px}
 .res .q{display:block;font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .rw{display:inline-flex;align-items:center;gap:6px;margin-left:auto;font-weight:600;font-size:13px}
 .seg{display:flex;gap:2px;height:20px}
@@ -636,10 +639,11 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       }
       add(top, quotaRing(a, 44, 5), meta);
       // 아래 두 줄: 작업 내용 / [상태 칩] 진행 상태(허브 job · prog, 옛 응답이면 work 두 마디)
-      var pg = el("span", "pg"); add(pg, stChip(a.st || (a.current ? "doing" : "idle")), el("span", "", a.prog !== undefined ? a.prog : tl[1] || ""));
-      var l3 = [a.done ? "오늘 " + a.done + "번 냄" : "오늘 낸 것 없음"];
-      if (a.tasks) l3.push("맡은 일 " + a.tasks + "건");
-      add(c, top, el("span", "ln wk", a.job || tl[0]), pg, el("span", "ln l3", l3.join(" · ")));
+      // 한 줄: [상태 칩] 까닭 · 차례 · 오늘 낸 수(맡은 일은 위 요약에)
+      var pbits = [a.prog !== undefined ? a.prog : tl[1] || ""];
+      if (a.done) pbits.push("오늘 " + a.done);
+      var pg = el("span", "pg"); add(pg, stChip(a.st || (a.current ? "doing" : "idle")), el("span", "", pbits.filter(Boolean).join(" · ")));
+      add(c, top, el("span", "ln wk", a.job || tl[0]), pg);
       c.addEventListener("click", function () { openAI(a); });
       box1.appendChild(c);
     });
