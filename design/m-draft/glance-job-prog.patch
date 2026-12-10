@@ -1,5 +1,5 @@
 diff --git a/worker/src/index.js b/worker/src/index.js
-index 49abab1..14c4820 100644
+index 49abab1..9206d98 100644
 --- a/worker/src/index.js
 +++ b/worker/src/index.js
 @@ -3728,6 +3728,7 @@ const BOARD_NAME = { chatgpt: "ChatGPT", claude: "Claude", gemini: "Gemini", pic
@@ -10,7 +10,7 @@ index 49abab1..14c4820 100644
  const REASON_KO = { quota_paced: "몫 아낌", no_fire: "Fire 없음", backoff: "중계 쉬기", quota_exhausted: "한도 소진",
    bridge_error: "중계 오류", daily_cap: "하루 상한", overdue: "시한 초과", test: "시험", done: "냄" };
  
-@@ -3986,7 +3987,23 @@ async function buildGlance(env) {
+@@ -3986,7 +3987,30 @@ async function buildGlance(env) {
      const tst = typeof c.turn === "string" ? c.turn.split(":")[0] : "";
      const st = says && says.state === "blocked" ? "blocked" : c.turn === "current" || (says && says.state === "doing") ? "doing"
        : TURN_KO[tst] === "냄" ? "done" : tst === "skipped" ? "skip" : tst === "waiting" ? "wait" : "idle";
@@ -21,8 +21,15 @@ index 49abab1..14c4820 100644
 +    const seq = Array.isArray(pl.order) && pl.order.length ? pl.order : Array.isArray(pl.turns) ? pl.turns.map((x) => x && x.agent) : [];
 +    const pos = seq.indexOf(a), cpos = seq.indexOf(pl.current);
 +    const myRole = (c.turn === "current" && typeof pl.current_role === "string" ? pl.current_role.split(" — ")[0].trim() : "") || GLANCE_ROLE[a] || "";
-+    const job = c.turn === "current" ? `${myRole}: ${qx || "질문 받는 중"}` : says && says.doing ? says.doing
-+      : mine ? `${mine.id} ${mine.title}` : qx && pos >= 0 && pl.status === "running" ? `${myRole}: ${qx}` : "맡은 일 없음";
++    const inRound = !!qx && pos >= 0 && pl.status === "running";
++    const kind = c.turn === "current" ? "turn" : says && says.doing ? "says" : mine ? "task" : inRound ? "round" : "none";
++    const job = kind === "turn" ? `${myRole}: ${qx || "질문 받는 중"}` : kind === "says" ? says.doing
++      : kind === "task" ? `${mine.id} ${mine.title}` : kind === "round" ? `${myRole}: ${qx}` : "맡은 일 없음";
++    // 요약 이어 쓰기(2026-12-10 사용자: "요약이 우측은 비었다, 꽉 채우고") — 첫 마디가 아닌 것만: 이번 회차 내 몫 · 맡은 판 일 · 그 밖 수
++    const more = [];
++    if (inRound && kind !== "turn" && kind !== "round") more.push(`회차 ${GLANCE_ROLE[a] || myRole}: ${qx}`);
++    if (mine && kind !== "task") more.push(`${mine.id} ${mine.title}`);
++    if (own.length > 1) more.push(`그 밖 ${own.length - 1}건`);
 +    const why = tst === "skipped" ? String(c.turn).split(/[;:]/)[1] || "" : "";
 +    const det = st === "doing" ? (c.turn === "current" && pos >= 0 ? `차례 ${pos + 1}/${seq.length}` : mine && mine.state === "doing" ? `${mine.id} 하는 중` : "")
 +      : st === "skip" ? REASON_KO[why] || why
@@ -30,7 +37,7 @@ index 49abab1..14c4820 100644
 +    // 칩 옆 한 마디만(카드 폭) — 까닭 · 몇째 차례. 오늘 낸 수 · 맡은 일은 앱 셋째 줄(done · tasks)
 +    const prog = det;
      return { id: a, name: BOARD_NAME[a], ring, color, quota: q ? q.id : null, current: c.turn === "current", st,
-+      job: clip(job, 60), prog: clip(prog, 30), // 요약은 앱에서 세 줄까지
++      job: clip(job, 60), more: more.length ? clip(more.join(" · "), 60) : null, prog: clip(prog, 30), // 요약은 앱에서 세 줄까지
        line: clip(line, 40), work: clip(work.join(" · "), 80), tasks: c.open_tasks || 0, done: c.today_done,
        reset: resetIn !== null ? kstMinute(rms).slice(11, 16) : null, reset_in_s: resetIn };
    });

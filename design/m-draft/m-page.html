@@ -51,7 +51,8 @@ h1{flex:none}
 .ai .rs{font-size:12px}
 .ai .pg{display:flex;align-items:center;gap:5px;min-width:0;font-size:11px;color:var(--ink2);white-space:nowrap}
 .ai .pg>span:last-child{overflow:hidden;text-overflow:ellipsis;min-width:0}
-.ai .ln.wk{font-weight:600;white-space:normal;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;word-break:keep-all;overflow-wrap:anywhere}
+.ai .ln.wk b{font-weight:600}.ai .ln.wk .more{font-weight:400;color:var(--ink2)}
+.ai .ln.wk{font-weight:400;white-space:normal;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;word-break:keep-all;overflow-wrap:anywhere}
 .ai .pg{margin-top:auto}
 .ai .nm{display:flex;align-items:center;gap:5px;font-weight:600;font-size:15px;white-space:nowrap}
 .ai .nm .chev{margin-left:auto}
@@ -148,6 +149,8 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 #tcell .pg{display:flex;align-items:center;gap:6px;min-width:0;font-size:12px;color:var(--ink2);white-space:nowrap}
 .sbar .r{display:grid;grid-template-columns:14px 30px minmax(0,1fr) 20px minmax(0,1fr) 20px;align-items:center;gap:4px;font-size:12px}
 .th .cols{margin-left:auto;font-size:11px;font-weight:400;color:var(--ink2)}.th .cols+.chev{margin-left:2px}
+.srvst{margin-left:4px;padding-top:2px;padding-bottom:2px}
+.sbar .r.hd{font-size:10px;color:var(--ink2);margin-bottom:-3px}.sbar .r.hd .k{grid-column:span 2}
 .sbar .r .off{grid-column:3 / 7;font-size:11px;color:var(--ink2)}
 .sbar .r b{font-weight:600;white-space:nowrap}
 .sbar .r .ic{width:14px;height:14px;font-size:8px}
@@ -268,6 +271,9 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var parts = String(a.work || a.line || "소식 없음").split(" · ");
     return [parts[0], parts.length > 1 ? parts.slice(1).join(" · ") : (a.line && a.line !== parts[0] ? a.line : "")];
   }
+  // 서버 색(2026-12-10 사용자): 정상 파랑 · 주의 노랑 · 비정상 빨강, 막대는 값 80% 노랑 · 95% 빨강
+  function scol(x) { var c = x.color || (x.ok ? "green" : "red"); return c === "green" ? "blue" : c; }
+  function vcol(v) { return v === null || v === undefined ? "gray" : v >= 95 ? "red" : v >= 80 ? "yellow" : "blue"; }
   function pctColor(v, warn, bad) { return v === null || v === undefined ? "gray" : v >= (bad || 95) ? "red" : v >= (warn || 80) ? "yellow" : "green"; }
   // 링(한도 · 비율) — 가운데에 값. 색은 상태(초록 · 주황 · 빨강), 트랙은 옅은 회색.
   // 동그라미 하나 = 한 값. 남은 한도는 배터리처럼(많이 남으면 길게), 가운데 숫자 + 아래 작은 말.
@@ -474,15 +480,15 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     openSheet("서버", function (p) {
       (g.servers || []).forEach(function (s) {
         var b = box("srv");
-        var h = el("div", "th"); add(h, icon(s.color || (s.ok ? "green" : "red"), true), el("span", "", SNAME[s.id] || s.id), el("small", "", s.ok ? (s.tests === false ? "시험 실패" : "정상") : "소식 없음"));
-        // CPU 는 무료 호기에서 클라우드 몫(steal)까지 잡혀 늘 높게 나온다 — 파랑(양)으로만, 상태 색 아님
-        add(b, h, mrow("CPU", s.cpu, n(s.cpu) + "%", "blue"), mrow("메모리", s.mem, n(s.mem) + "%", pctColor(s.mem, 90, 95)), mrow("디스크", s.disk, n(s.disk) + "%", pctColor(s.disk, 90, 95)));
+        var h = el("div", "th"); add(h, icon(scol(s), true), el("span", "", SNAME[s.id] || s.id), el("small", "", s.ok ? (s.tests === false ? "시험 실패" : scol(s) === "yellow" ? "주의" : "정상") : "비정상 · 소식 없음"));
+        // CPU 는 무료 호기에서 클라우드 몫(steal)까지 잡혀 늘 100% 근처 — 값대로 칠하면 빨강(허브가 steal 뺀 값을 보내면 바로 맞아진다)
+        add(b, h, mrow("CPU", s.cpu, n(s.cpu) + "%", vcol(s.cpu)), mrow("메모리", s.mem, n(s.mem) + "%", vcol(s.mem)), mrow("디스크", s.disk, n(s.disk) + "%", vcol(s.disk)));
         p.appendChild(b);
       });
       var br = g.browser;
       if (br) {
         var bb = box("srv"), t = el("div", "th");
-        add(t, icon(br.ok ? "green" : "red", true), el("span", "", "원격 브라우저"), el("small", "", br.ok ? (br.engine || "준비") : "안 됨"));
+        add(t, icon(br.ok ? "blue" : "red", true), el("span", "", "원격 브라우저"), el("small", "", br.ok ? (br.engine || "준비") : "안 됨"));
         add(bb, t, mrow("오늘", br.cap ? 100 * (br.today || 0) / br.cap : 0, (br.today || 0) + (br.cap ? "/" + br.cap : ""), "blue"));
         p.appendChild(bb);
       }
@@ -628,7 +634,9 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       var pbits = [a.prog !== undefined ? a.prog : tl[1] || ""];
       if (a.done) pbits.push("오늘 " + a.done);
       var pg = el("span", "pg"); add(pg, stChip(a.st || (a.current ? "doing" : "idle")), el("span", "", pbits.filter(Boolean).join(" · ")));
-      add(c, top, el("span", "ln wk", a.job || tl[0]), pg);
+      var wk = el("span", "ln wk"); wk.appendChild(el("b", "", a.job || tl[0]));
+      if (a.more) wk.appendChild(el("span", "more", " · " + a.more));
+      add(c, top, wk, pg);
       c.addEventListener("click", function () { openAI(a); });
       box1.appendChild(c);
     });
@@ -636,14 +644,18 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     // 서버 — 동그라미 셋(1호기 · 2호기 · 웹): ✓ 정상 · ! 주의 · ✕ 안 됨. 숫자는 누르면.
     var sb = $("srvs"); sb.replaceChildren();
     var sv0 = g.servers || [], okn = sv0.filter(function (x) { return x.ok; }).length, br = g.browser;
-    var sh = el("span", "th"); add(sh, el("span", "", "서버"), el("span", "cols", "CPU · 메모리"), chev()); sb.appendChild(sh);
-    // 두 줄 — 호기마다 ✓ ! ✕ · 이름 · CPU 막대 % · 메모리 막대 %. 막대는 한 색(파랑, 양), 상태는 앞 아이콘이 말한다.
+    // 상태 색: 정상 파랑 ✓ · 주의 노랑 ! · 비정상 빨강 ✕ — 머리에 한 낱말, 줄마다 아이콘. 막대는 값으로 80% 노랑 · 95% 빨강.
+    var nBad = sv0.filter(function (x) { return scol(x) === "red"; }).length, nWarn = sv0.filter(function (x) { return scol(x) === "yellow"; }).length;
+    var sst = nBad ? ["red", "비정상 " + nBad] : nWarn ? ["yellow", "주의 " + nWarn] : ["blue", "정상"];
+    var sc = el("span", "st srvst"); add(sc, icon(sst[0], true), document.createTextNode(sst[1]));
+    var sh = el("span", "th"); add(sh, el("span", "", "서버"), sc, chev()); sb.appendChild(sh);
     var bars = el("span", "sbar");
+    var hd = el("span", "r hd"); add(hd, el("span"), el("span"), el("span", "k", "CPU"), el("span", "k", "메모리")); bars.appendChild(hd);
     sv0.slice(0, 2).forEach(function (x) {
-      var col = x.color || (x.ok ? "green" : "red"), r = el("span", "r");
+      var col = scol(x), r = el("span", "r");
       add(r, icon(col, true), el("b", "", SNAME[x.id] || x.id));
-      if (x.ok) add(r, meter(x.cpu, "blue"), el("span", "v", n(x.cpu)), meter(x.mem, "blue"), el("span", "v", n(x.mem)));
-      else r.appendChild(el("span", "off", "꺼짐 · 소식 없음"));
+      if (x.ok) add(r, meter(x.cpu, vcol(x.cpu)), el("span", "v", n(x.cpu)), meter(x.mem, vcol(x.mem)), el("span", "v", n(x.mem)));
+      else r.appendChild(el("span", "off", "비정상 · 소식 없음"));
       bars.appendChild(r);
     });
     sb.appendChild(bars);
@@ -716,7 +728,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     cnt.appendChild(el("span", "", parts.join(" · ")));
     add(th, el("span", "", "할 일"), cnt, chev());
     tc.appendChild(th);
-    var tops = (tk.top || []).slice(0, 2).map(function (x) { return String(x).replace(/ · [^·]+$/, ""); });
+    var tops = (tk.top || []).slice(0, 3).map(function (x) { return String(x).replace(/ · [^·]+$/, ""); }); // 서버 칸 높이만큼 세 줄까지
     (tops.length ? tops : ["할 일 없음"]).forEach(function (t) { tc.appendChild(el("span", "tl1", t)); });
     tc.setAttribute("aria-label", "할 일 열림 " + (tk.open || 0) + " · 막힘 " + (tk.blocked || 0) + " · 사용자 몫 " + (tk.user || 0));
 
