@@ -274,15 +274,16 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
   <div class="ha"><div class="ov" id="ovr" role="status"><span class="ic" id="pic">…</span><span id="ptx">확인 중</span></div><span id="why" role="status"></span><div class="hp" id="hp" role="status"></div><span id="ago" hidden></span></div>
   <div class="sum" id="sum" role="status" aria-label="통합 상태 확인 중"></div>
 </header>
+<!-- 순서: 상태 보고(AI 넷 · 서버) → 진행(할 일 · 통합 작업) → 결과 보고(결론) -->
 <div class="row2" id="ais"></div>
-<div class="card job">
-  <button type="button" class="jobb tap" id="job"></button>
-</div>
-<button type="button" class="card res tap" id="res"></button>
 <div class="row2">
   <button type="button" class="card tile tap" id="srvs"></button>
   <button type="button" class="card tile tap" id="tcell"></button>
 </div>
+<div class="card job">
+  <button type="button" class="jobb tap" id="job"></button>
+</div>
+<button type="button" class="card res tap" id="res"></button>
 <button type="button" class="tog" id="tog" aria-expanded="false" aria-controls="more">표로 보기 <span class="chev" aria-hidden="true">›</span></button>
 <div id="more">
   <div class="card" id="tbl"></div>
@@ -779,10 +780,10 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var tk = [T.blocked ? "red" : T.user ? "yellow" : "green", tp];
     S.replaceChildren(
       sumChip(ai[0], "AI", ai[1], ai[2] ? function () { openAI(ai[2]); } : null, "ai"),
-      sumChip(srv[0], "서버", srv[1], openSrv, "srv"), sumChip(res[0], "결론", res[1], openRes, "res"), sumChip(tk[0], "할 일", tk[1], openTasks, "task"));
+      sumChip(srv[0], "서버", srv[1], openSrv, "srv"), sumChip(tk[0], "할 일", tk[1], openTasks, "task"), sumChip(res[0], "결론", res[1], openRes, "res")); // 상태 → 진행 → 결과 순
     var hp = hpLine(g);
-    S.setAttribute("aria-label", "통합 상태 — AI " + ai[1].join(", ") + " / 서버 " + srv[1].join(", ") + " / 결론 " + res[1].join(", ") + " / 할 일 " + tk[1].join(", "));
-    SAY = [hp, "AI " + ai[1][0], "서버 " + srv[1][0], "결론 " + res[1][0], "할 일 " + tk[1][0]];
+    S.setAttribute("aria-label", "통합 상태 — AI " + ai[1].join(", ") + " / 서버 " + srv[1].join(", ") + " / 할 일 " + tk[1].join(", ") + " / 결론 " + res[1].join(", "));
+    SAY = [hp, "AI " + ai[1][0], "서버 " + srv[1][0], "할 일 " + tk[1][0], "결론 " + res[1][0]];
   }
 
   // 통합 진행 한 줄 — [3/4] 지금 누가 무엇을 → 다음 누가. 쉴 때는 [쉼] 맡긴 일 · 지난 결론.
