@@ -25,7 +25,10 @@ button{font:inherit;color:inherit;background:none;border:0;-webkit-tap-highlight
 .tap{cursor:pointer}.tap:active{opacity:.6}
 :focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 .num{font-variant-numeric:tabular-nums}
-header{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px 8px;margin:0 2px 8px}
+header{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:center;gap:4px 7px;margin:0 0 8px}
+.nb{display:grid;place-items:center;width:30px;height:30px;border-radius:50%;background:var(--card);color:var(--ink);cursor:pointer;position:relative}
+.nb::after{content:"";position:absolute;inset:-7px}.nb svg{width:17px;height:17px;display:block}
+.toast{position:fixed;left:50%;bottom:calc(var(--sab) + 18px);transform:translateX(-50%);max-width:calc(100% - 40px);background:rgba(28,28,30,.92);color:#fff;font-size:13px;line-height:1.35;padding:9px 13px;border-radius:12px;text-align:center;word-break:keep-all;z-index:9}
 .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 .ttl{display:flex;flex-direction:column;gap:3px;min-width:0}
 .ov{display:flex;align-items:center;gap:5px;font:700 17px/1 -apple-system,"SF Pro Display",system-ui,sans-serif;white-space:nowrap}
@@ -161,6 +164,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 .sbar .r{display:grid;grid-template-columns:17px 41px minmax(0,1fr) 22px minmax(0,1fr) 22px;align-items:center;gap:4px;font-size:15px}
 .th .cols{margin-left:auto;font-size:11px;font-weight:400;color:var(--ink2)}.th .cols+.chev{margin-left:2px}
 .srvst{margin-left:4px;padding-top:2px;padding-bottom:2px}
+#srvs>.th .chev{margin-left:auto}.sbar .r.hd .hk{grid-column:span 2;min-width:0}.sbar .r.hd .lgc{margin:0;font-size:11.5px;white-space:nowrap}
 .sbar .r.hd{font-size:12.5px;color:var(--ink2);margin-bottom:-3px}.sbar .r.hd .k{grid-column:span 2}
 .sbar .r .off{grid-column:3 / 7;font-size:14px;color:var(--ink2)}
 .sbar .r b{font-weight:600;white-space:nowrap}
@@ -221,9 +225,11 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 </head>
 <body>
 <header>
+  <button type="button" class="nb tap" id="home" aria-label="홈 — 처음 화면으로, 새로 받기"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 11 12 4l8.5 7"/><path d="M6 9.5V20h4.5v-5.5h3V20H18V9.5"/></svg></button>
   <div class="ttl"><h1 class="vh">4-AI</h1><div class="ov" id="ovr" role="status"><span class="ic" id="pic">…</span><span id="ptx">확인 중</span></div>
     <div class="sub"><span id="why" role="status"></span><span id="ago">불러오는 중…</span></div></div>
   <div class="sum" id="sum" role="status" aria-label="통합 상태 확인 중"></div>
+  <button type="button" class="nb tap" id="close" aria-label="닫기"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
 </header>
 <div class="row2" id="ais"></div>
 <div class="card job">
@@ -722,10 +728,11 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var sst = nBad ? ["red", "이상 " + nBad] : nWarn ? ["yellow", "주의 " + nWarn] : ["green", "정상"];
     var sc = el("span", "st srvst"); add(sc, icon(sst[0], true), document.createTextNode(sst[1]));
     var sh = el("span", "th"); add(sh, el("span", "", "서버"), sc);
-    if (sv0.some(function (x) { return typeof x.steal === "number"; })) sh.appendChild(cloudKey("클라우드"));
     sh.appendChild(chev()); sb.appendChild(sh);
     var bars = el("span", "sbar");
-    var hd = el("span", "r hd"); add(hd, el("span"), el("span"), el("span", "k", "CPU"), el("span", "k", "메모리")); bars.appendChild(hd);
+    // 빗금 범례는 CPU · 메모리 머리 줄의 빈 왼쪽 칸에(제목 줄은 상태 칩만 — 비정상일 때도 한 줄에 들게)
+    var hk = el("span", "hk"); if (sv0.some(function (x) { return typeof x.steal === "number"; })) hk.appendChild(cloudKey("클라우드"));
+    var hd = el("span", "r hd"); add(hd, hk, el("span", "k", "CPU"), el("span", "k", "메모리")); bars.appendChild(hd);
     sv0.slice(0, 2).forEach(function (x) {
       var col = scol(x), r = el("span", "r");
       add(r, icon(col, true), el("b", "", SNAME[x.id] || x.id));
@@ -856,6 +863,26 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
   $("tog").addEventListener("click", function () {
     var open = $("more").classList.toggle("open");
     $("tog").setAttribute("aria-expanded", open ? "true" : "false");
+  });
+  // 위 왼쪽 홈: 처음 화면으로(열린 시트 · 표 닫고 맨 위로) + 새로 받기
+  $("home").addEventListener("click", function () {
+    if (dlg.open) closeSheet();
+    if ($("more").classList.contains("open")) { $("more").classList.remove("open"); $("tog").setAttribute("aria-expanded", "false"); }
+    window.scrollTo(0, 0); load();
+  });
+  // 위 오른쪽 닫기: 창을 닫는다. 아이폰 홈 화면 앱은 웹 화면이 스스로 못 닫으니, 안 닫히면 앞 화면으로 · 그것도 없으면 닫는 법을 알린다.
+  var toastT = 0;
+  function toast(msg) {
+    var t = $("toast"); if (!t) { t = el("div", "toast"); t.id = "toast"; t.setAttribute("role", "status"); document.body.appendChild(t); }
+    t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(function () { t.hidden = true; }, 3500);
+  }
+  $("close").addEventListener("click", function () {
+    window.close();
+    setTimeout(function () {
+      if (window.closed) return;
+      if (history.length > 1) history.back();
+      else toast("아이폰은 이 화면이 스스로 닫히지 않는다 · 아래 막대를 위로 쓸어 올려 닫아");
+    }, 250);
   });
   document.addEventListener("visibilitychange", function () { if (!document.hidden && !dlg.open) load(); });
   load();
