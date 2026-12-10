@@ -26,30 +26,31 @@ button{font:inherit;color:inherit;background:none;border:0;-webkit-tap-highlight
 :focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 .num{font-variant-numeric:tabular-nums}
 .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
-/* 맨 위 = 한 칸(초안 30 — 사용자: "젤 위 정상 3/4 칸은 더 키우고, 그 밑 AI · 서버 · 할 일 · 결론을 정상 3/4 칸에 통합")
-   iOS 위젯처럼 두 쪽: 왼쪽 = 판정 크게 + 통합 진행(캡슐 3/4 + 누가 무엇 → 다음, 알림이면 까닭), 오른쪽 = AI · 서버 · 할 일 · 결론 네 줄 */
-header{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.22fr);column-gap:12px;align-items:center;margin:0 0 6px;padding:12px 12px 12px 14px;border-radius:20px;background:var(--card)}
-.ha{display:flex;flex-direction:column;align-items:flex-start;gap:8px;min-width:0}
-.ha .h1{display:flex;flex-direction:column;align-items:flex-start;gap:5px;min-width:0;width:100%}
-.ha #why{min-width:0;font-size:16px;line-height:20px;font-weight:600;white-space:normal}
-#why:not(:empty)~.hp>span:last-child{display:none} /* 알림 땐 까닭이 먼저 — 진행은 캡슐만 */
+/* 맨 위 = 한 칸 두 줄(초안 31 — 사용자: "젤 위 칸이 4줄인데 2줄로 바꿔")
+   왼쪽: ① 판정 크게 ② 통합 진행 캡슐 [3/4] + 지금 차례 AI(알림이면 까닭). 오른쪽 2×2: ① AI · 서버 ② 할 일 · 결론 — 색 네모 그림(무엇) + 상태 말 */
+header{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:10px;align-items:center;margin:0 0 6px;padding:12px 12px 12px 13px;border-radius:20px;background:var(--card)}
+.ha{display:flex;flex-direction:column;align-items:flex-start;gap:8px;min-width:0;max-width:122px}
+.ha .h1{display:flex;align-items:center;gap:5px;min-width:0;width:100%;height:26px}
+.ha #why{display:block;min-width:0;max-width:100%;font-size:15px;line-height:20px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#why:not(:empty)~.hp{display:none} /* 알림 땐 까닭이 진행 자리에 */
 .ha #ago{font-size:13px;color:var(--ink2);white-space:nowrap} /* 5분 넘게 묵었을 때만 */
-.ov{display:flex;align-items:center;gap:7px;flex:none;font:700 33px/1 -apple-system,"SF Pro Display",system-ui,sans-serif;white-space:nowrap;letter-spacing:-.5px}
-.ov .ic{width:36px;height:36px;font-size:20px}
-.hp{display:flex;flex-direction:column;align-items:flex-start;gap:5px;min-width:0;width:100%;font-size:15.5px;line-height:20px;color:var(--ink2)}
-.hp>span:last-child{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;min-width:0;word-break:keep-all}.hp b{color:var(--ink);font-weight:600}
-.hp .stp{display:inline-flex;align-items:center;gap:5px;flex:none;height:26px;padding:0 10px 0 5px;border-radius:13px;background:rgba(0,122,255,.12);color:var(--blue);font:700 15px/1 -apple-system,system-ui,sans-serif;font-variant-numeric:tabular-nums}
+.ov{display:flex;align-items:center;gap:6px;flex:none;font:700 31px/1 -apple-system,"SF Pro Display",system-ui,sans-serif;white-space:nowrap;letter-spacing:-.5px}
+.ov .ic{width:33px;height:33px;font-size:19px}
+.hp{display:flex;align-items:center;gap:5px;min-width:0;width:100%;font-size:15px;line-height:20px;color:var(--ink2)}
+.hp>span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}.hp b{color:var(--ink);font-weight:600}
+.hp .stp{display:inline-flex;align-items:center;gap:4px;flex:none;height:26px;padding:0 8px 0 4px;border-radius:13px;background:rgba(0,122,255,.12);color:var(--blue);font:700 15px/1 -apple-system,system-ui,sans-serif;font-variant-numeric:tabular-nums}
 .hp .stp svg{width:18px;height:18px;transform:rotate(-90deg)}.hp .stp .rt{fill:none;stroke:rgba(0,122,255,.25);stroke-width:2.6}.hp .stp .rf{fill:none;stroke:currentColor;stroke-width:2.6;stroke-linecap:round}
 .hp .stp.idle{background:var(--fill);color:var(--ink2);padding:0 8px}
 @media (prefers-color-scheme: dark){.hp .stp{background:rgba(10,132,255,.24)}}
 .hp .to{color:var(--ink3)}
-.sum{display:flex;flex-direction:column;gap:6px;min-width:0;padding-left:12px;border-left:1px solid var(--sep)}
-.sc{display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:6px;min-width:0;height:26px;padding:0;border-radius:6px;background:none;white-space:nowrap;color:var(--ink);cursor:pointer;text-align:left}
-.sc .sk{display:flex;align-items:center;gap:6px;flex:none;width:60px;font-size:14.5px;line-height:18px;font-weight:600;color:var(--ink2)}
+.sum{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px 4px;align-content:center;min-width:0;padding-left:9px;border-left:1px solid var(--sep)}
+.sum .sc .sk>span:last-child{display:none} /* 이름 글자는 숨김(칸이 좁다) — 그림이 무엇인지 말하고, 화면 읽기에는 이름이 남는다 */
+.sc{display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:4px;min-width:0;height:30px;padding:0;border-radius:6px;background:none;white-space:nowrap;color:var(--ink);cursor:pointer;text-align:left}
+.sc .sk{display:flex;align-items:center;gap:6px;flex:none;font-size:14.5px;line-height:18px;font-weight:600;color:var(--ink2)}
 .sc .sq{display:grid;place-items:center;width:22px;height:22px;flex:none;border-radius:6px;background:var(--gray);color:#fff;font:700 10px/1 system-ui,sans-serif}
 .sc .sq.green{background:var(--green)}.sc .sq.yellow{background:var(--yellow)}.sc .sq.red{background:var(--red)}
 .sc .sq svg{width:15px;height:15px;fill:none;stroke:#fff;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round}.sc .sq svg.f{fill:#fff;stroke:none}
-.sc .v{min-width:0;font-size:17px;line-height:21px;font-weight:600;overflow:hidden;text-overflow:ellipsis;letter-spacing:-.3px}
+.sc .v{min-width:0;font-size:16px;line-height:21px;font-weight:600;overflow:hidden;text-overflow:ellipsis;letter-spacing:-.4px}
 
 .sub{color:var(--ink2);font-size:12px}
 .ic{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--gray);color:#fff;font:700 12px/1 system-ui,sans-serif;flex:none}
@@ -842,7 +843,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
     var aW = aBad[0] || aLow[0];
     if (aW) ai[1].push((NAME[aW.id] || aW.id) + (leftOf(aW) === null ? "" : " " + leftOf(aW) + "% 남음"));
     S.replaceChildren(
-      sumChip(ai[0], "AI", ai[1], ai[2] ? function () { openAI(ai[2]); } : null, "ai"),
+      sumChip(ai[0], "AI", ai[1], ai[2] ? function () { openAI(ai[2]); } : null, "ai", "", aBad.length ? "" : aLow.length ? "낮음 " + aLow.length : "여유"),
       sumChip(srv[0], "서버", srv[1], openSrv, "srv"), sumChip(tk[0], "할 일", tk[1], openTasks, "task"), sumChip(res[0], "결론", res[1], openRes, "res")); // 상태 → 진행 → 결과 순
     var hp = hpLine(g);
     S.setAttribute("aria-label", "통합 상태 — AI " + ai[1].join(", ") + " / 서버 " + srv[1].join(", ") + " / 할 일 " + tk[1].join(", ") + " / 결론 " + res[1].join(", "));
@@ -862,13 +863,14 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
       [["rt", 1], ["rf", fr]].forEach(function (x) { var c0 = document.createElementNS(NS, "circle"); c0.setAttribute("cx", "8"); c0.setAttribute("cy", "8"); c0.setAttribute("r", "6"); c0.setAttribute("class", x[0]);
         if (x[0] === "rf") { var L = 2 * Math.PI * 6; c0.setAttribute("stroke-dasharray", (L * x[1]).toFixed(2) + " " + L.toFixed(2)); } rg.appendChild(c0); });
       b = el("span", "stp"); add(b, rg, document.createTextNode((ci + 1) + "/" + tot));
-      // 맨 위 칸은 좁다 — 다음 차례의 "최종 합의"는 아래 흐름 카드처럼 "합의"로(화면 읽기 · 음성은 그대로)
-      add(t, el("b", "", who), el("span", "to", " → "), document.createTextNode(nx ? (NAME[nx.id] || nx.id) + " " + (roleOf(nx.id, nx) === "최종 합의" ? "합의" : roleOf(nx.id, nx)) : "끝"));
+      // 맨 위 칸은 두 줄 — 캡슐 옆에는 지금 차례 AI 이름만(무엇 · 다음은 아래 통합 작업 카드, 화면 읽기 · 음성은 다 읽음)
+      t.appendChild(el("b", "", NAME[cur.id] || cur.id));
       say = "통합 " + (ci + 1) + "단계, " + who + (nx ? ", 다음 " + (NAME[nx.id] || nx.id) + " " + roleOf(nx.id, nx) : ", 마지막 단계");
     } else {
       b = el("span", "stp idle", "쉼");
-      t.textContent = (r.ask && r.ask.n ? "맡긴 일 " + r.ask.n + " · " : "") + (g.result && g.result.ago_s !== undefined ? "지난 결론 " + agoText(g.result.ago_s) : "다음 회차 기다림");
-      say = "통합 작업 쉬는 중, " + t.textContent;
+      var idl = (r.ask && r.ask.n ? "맡긴 일 " + r.ask.n + " · " : "") + (g.result && g.result.ago_s !== undefined ? "지난 결론 " + agoText(g.result.ago_s) : "다음 회차 기다림");
+      t.textContent = r.ask && r.ask.n ? "맡긴 일 " + r.ask.n : "";
+      say = "통합 작업 쉬는 중, " + idl;
     }
     b.setAttribute("aria-hidden", "true");
     add(H, b, t); H.setAttribute("aria-label", say);
