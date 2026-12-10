@@ -2,7 +2,7 @@
 // 스크립트 · 시트 · 명령 칸 · 화살표를 빼고, 쓰는 CSS 만 남기고, 화면 맞춤 몇 줄만 붙인다.
 const { chromium } = require("playwright"); const fs = require("fs");
 (async () => {
-  const src = process.argv[2], out = process.argv[3];
+  const src = process.argv[2], out = process.argv[3], preview = process.argv[4] === "preview";
   const b = await chromium.launch();
   const c = await b.newContext({ viewport: { width: 360, height: 2000 }, isMobile: true, hasTouch: true });
   const p = await c.newPage(); await p.goto("file://" + src); await p.waitForSelector(".ai"); await p.waitForTimeout(400);
@@ -33,11 +33,20 @@ const { chromium } = require("playwright"); const fs = require("fs");
     return { B, css: css.join("\n"), body: d.body.innerHTML.replace(/<!--[\s\S]*?-->/g, "").replace(/\n\s*/g, "\n").trim(), H };
   });
   await b.close();
+  // 피클 앱 위 메뉴(미리보기 전용 — 피클에 넣는 m-mini.html 에는 없다): 왼쪽 ≡ · 가운데 캐릭터 · 오른쪽 …
+  const PK_CSS = `.pk{position:fixed;left:0;right:0;top:0;z-index:9;zoom:var(--iz,1);height:calc(var(--pst,47px) + 63px);pointer-events:none;background:linear-gradient(to bottom,var(--bg) 82%,transparent)}
+.pk .pb{position:absolute;top:calc(var(--pst,47px) + 6px);width:44px;height:44px;border-radius:50%;display:grid;place-items:center;background:rgba(120,120,128,.12);color:var(--ink)}
+.pk .pb svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round}
+.pk .pl{left:16px}.pk .pr{right:16px}.pk .pr svg{fill:currentColor;stroke:none}
+.pk .pc{left:50%;margin-left:-22px;background:var(--card);box-shadow:0 1px 6px rgba(0,0,0,.12)}
+.pk .mo{width:30px;height:25px;border-radius:9px;background:linear-gradient(180deg,#5cb8ff,#2f86f0);display:flex;align-items:center;justify-content:center;gap:5px;box-shadow:inset 0 -2px 3px rgba(0,0,0,.12)}
+.pk .mo i{display:block;width:5px;height:9px;border-radius:3px;background:#111;box-shadow:inset 1px 1px 0 rgba(255,255,255,.55)}`;
+  const PK_HTML = `<div class="pk" aria-hidden="true"><span class="pb pl"><svg viewBox="0 0 20 20"><path d="M4 7h12M4 13h12"/></svg></span><span class="pb pc"><span class="mo"><i></i><i></i></span></span><span class="pb pr"><svg viewBox="0 0 20 20"><circle cx="4" cy="10" r="1.9"/><circle cx="10" cy="10" r="1.9"/><circle cx="16" cy="10" r="1.9"/></svg></span></div>`;
   const fit = `(function(){var W=360,C=${r.H},B=${r.B},d=document.documentElement,q=location.search;
 function p(n){var m=new RegExp("[?&]"+n+"=([0-9]+)").exec(q);return m?+m[1]:null}
 function ins(){var e=document.createElement("div");e.style.cssText="position:fixed;visibility:hidden;padding:env(safe-area-inset-top,0px) 0 env(safe-area-inset-bottom,0px)";d.appendChild(e);var s=getComputedStyle(e),r=[parseFloat(s.paddingTop)||0,parseFloat(s.paddingBottom)||0];e.remove();return r}
 function fit(){d.style.zoom="";var w=innerWidth,h=innerHeight;if(!w||!h)return;var i=ins(),T=p("top"),S=p("bottom");if(T===null)T=Math.max(i[0],47)+63;if(S===null)S=i[1];
-var k=Math.round(Math.max(.7,Math.min(1.3,w/W,(h-T-S)/(C+B)))*1000)/1000;d.style.zoom=String(k);d.style.setProperty("--top",(T/k).toFixed(1)+"px");d.style.setProperty("--bot",(S/k).toFixed(1)+"px")}
+var k=Math.round(Math.max(.7,Math.min(1.3,w/W,(h-T-S)/(C+B)))*1000)/1000;d.style.zoom=String(k);d.style.setProperty("--top",(T/k).toFixed(1)+"px");d.style.setProperty("--bot",(S/k).toFixed(1)+"px");d.style.setProperty("--iz",String(1/k));d.style.setProperty("--pst",Math.max(i[0],47)+"px")}
 fit();addEventListener("resize",fit)})();`;
   const html = `<!DOCTYPE html>
 <html lang="ko">
@@ -45,17 +54,18 @@ fit();addEventListener("resize",fit)})();`;
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<title>4-AI 대시보드 — 피클 미니앱 전체 화면(기능 없음)</title>
+<title>4-AI 대시보드 — 피클 미니앱 전체 화면(기능 없음)${preview ? " · 피클 메뉴 미리보기" : ""}</title>
 <style>
 ${r.css}
 /* 피클 미니앱 전체 화면: 위 = 피클 메뉴 자리(--top), 아래 = 명령 칸 + 홈 막대 자리(--bot) — 값은 아래 스크립트가 확대 비율에 맞춰 넣는다 */
 body{padding:calc(var(--top,0px) + 8px) 12px calc(var(--bot,0px) + ${r.B + 2}px)} /* 결론 카드 아래 6 + 2 = 8px 띄움 */
 .cmp{padding-bottom:calc(var(--bot,0px) + 4px)}
+${preview ? PK_CSS : ""}
 .cbar .cph{flex:1;min-width:0;padding:0 4px;font:16px/1.3 -apple-system,system-ui,sans-serif;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 </style>
 </head>
 <body>
-${r.body}
+${r.body}${preview ? PK_HTML : ""}
 <script>${fit}</script>
 </body>
 </html>
