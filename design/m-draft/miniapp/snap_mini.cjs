@@ -7,7 +7,7 @@ const { chromium } = require("playwright"); const fs = require("fs");
   const c = await b.newContext({ viewport: { width: 360, height: 2000 }, isMobile: true, hasTouch: true });
   const p = await c.newPage(); await p.goto("file://" + src); await p.waitForSelector(".ai"); await p.waitForTimeout(400);
   // 아래 입력 칸 키우기(2026-12-11 사용자: "아래 채팅창 좀더 키워") — 46 → 58px, 단추 40 → 50px, 글자 16 → 18px
-  await p.addStyleTag({ content: ".cbar{min-height:58px;gap:4px;padding:4px 5px 4px 4px;border-radius:29px}.cb{width:50px;height:50px}.cb svg{width:28px;height:28px}.cb.plus svg{width:30px;height:30px}" });
+  await p.addStyleTag({ content: ".cbar{min-height:52px;gap:4px;padding:4px 5px 4px 4px;border-radius:26px}.cb{width:44px;height:44px}.cb svg{width:26px;height:26px}.cb.plus svg{width:28px;height:28px}" });
   const r = await p.evaluate(() => {
     const d = document;
     d.documentElement.style.zoom = ""; d.documentElement.removeAttribute("data-fit");
@@ -63,7 +63,7 @@ ${r.css}
 body{padding:calc(var(--top,0px) + 8px) 12px calc(var(--rb,${r.B}px) + 2px)} /* 결론 카드 아래 6 + 2 = 8px 띄움 */
 .cmp{zoom:var(--iz,1);padding-bottom:calc(var(--sbp,0px) + 4px)} /* 입력 칸은 늘 실제 크기 */
 ${preview ? PK_CSS : ""}
-.cbar .cph{flex:1;min-width:0;padding:0 6px;font:18px/1.3 -apple-system,system-ui,sans-serif;font-size:clamp(13px,calc(6.5vw - 7.5px),18px);color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cbar .cph{flex:1;min-width:0;padding:0 6px;font:17px/1.3 -apple-system,system-ui,sans-serif;font-size:clamp(13px,calc(6.5vw - 7.5px),17px);color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 </style>
 </head>
 <body>
