@@ -24,7 +24,10 @@ body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} 
 #err{position:fixed;z-index:6;left:0;right:0;bottom:calc(var(--rb,62px) + 2px);width:max-content;max-width:calc(100% - 24px);margin:0 auto;padding:3px 10px;border-radius:10px;background:var(--card);box-shadow:0 1px 4px rgba(0,0,0,.14)}
 </style>"""
 i = s.index("</style>"); s = s[:i] + CSS[:-len("</style>")] + s[i:]
-FIT = """var HUB = location.hostname === "%s" ? "" : "https://%s"; // 미니앱은 다른 주소에서 열리므로 허브 절대 주소(허브가 CORS 허용)
+FIT = """var HUB = location.hostname === "%s" ? "" : "https://%s"; // 브라우저 미리보기 등 다른 주소에서는 허브 절대 주소(허브가 CORS 허용)
+  // 피클 미니앱(pickle-artifact:)은 바깥 주소가 모두 막혀 같은 폴더 백엔드(app.py)가 대신 읽는다: /4ai/glance → api/glance
+  var API = /^pickle/.test(location.protocol) || /[?&]api=1/.test(location.search);
+  function hubURL(p) { return API ? "api/" + String(p).replace(/^\\/(4ai\\/)?/, "").replace(/\\.json(?=$|\\?)/, "") : HUB + p; }
   // 미니앱 맞춤: 확대 비율 = (화면 높이 − 위 피클 메뉴 − 아래 홈 막대 − 입력 칸 62) ÷ 카드들 716(가장 긴 요약), 폭 360 비율보다 크지 않게(0.65~1.3배)
   var MW = 360, MC = 716, MB = 62;
   function mq(n) { var m = new RegExp("[?&]" + n + "=([0-9]+)").exec(location.search); return m ? +m[1] : null; }
@@ -48,26 +51,26 @@ FIT = """var HUB = location.hostname === "%s" ? "" : "https://%s"; // 미니앱�
   document.addEventListener("securitypolicyviolation", function (v) { var t = (v.effectiveDirective || v.violatedDirective) + " ← " + String(v.blockedURI || "").replace(/^https?:\\/\\//, "").slice(0, 32); if (CSPV.indexOf(t) < 0) CSPV.push(t); });
   function diag(e) {
     if (diagOn) return; diagOn = true;
-    var u = HUB + "/4ai/glance", R = { f: "실패 · " + String(e && e.message || e).slice(0, 40) }, box = document.createElement("pre");
+    var u = hubURL("/4ai/glance"), R = { f: "실패 · " + String(e && e.message || e).slice(0, 40) }, box = document.createElement("pre");
     box.id = "diag"; document.body.appendChild(box);
     function br() { var n = []; try { n = Object.getOwnPropertyNames(window).filter(function (k) { return /pickle|bridge|native|webview|flutter|android|host|sdk|mini/i.test(k); }); } catch (_) {}
       if (window.webkit && window.webkit.messageHandlers) n.push("webkit.messageHandlers"); if (window.parent !== window) n.push("parent"); return n.slice(0, 8).join(", ") || "없음"; }
     function show() { var i = mins(); box.textContent = ["연결 진단 — 이 화면을 찍어 보내 줘",
       "fetch: " + R.f, "no-cors: " + (R.n || "…"), "XHR: " + (R.x || "…"), "script: " + (R.s || "…"),
       "막은 규칙: " + (CSPV.length ? CSPV.slice(0, 3).join(" | ") : "없음"),
-      "주소: " + (location.origin || "?") + " (" + location.protocol + ")" + (window.top !== window ? " · 액자 안" : ""),
+      "읽는 곳: " + u, "주소: " + (location.origin || "?") + " (" + location.protocol + ")" + (window.top !== window ? " · 액자 안" : ""),
       "화면: " + innerWidth + "×" + innerHeight + " / " + screen.width + "×" + screen.height + " · 안전 " + i[0] + "/" + i[1] + " · ×" + document.documentElement.getAttribute("data-fit"),
       "다리: " + br()].join("\\n"); }
     show();
     try { fetch(u, { mode: "no-cors", cache: "no-store" }).then(function () { R.n = "됨(주소는 열림)"; }, function (x) { R.n = "실패 · " + String(x && x.message || x).slice(0, 30); }).then(show); } catch (x) { R.n = "예외 · " + x; show(); }
-    try { var q = new XMLHttpRequest(); q.open("GET", u); q.timeout = 8000; q.onload = function () { R.x = "됨 · " + q.status; show(); }; q.onerror = function () { R.x = "실패"; show(); }; q.ontimeout = function () { R.x = "시간 초과"; show(); }; q.send(); } catch (x) { R.x = "예외 · " + x; show(); }
+    try { var q = new XMLHttpRequest(); q.open("GET", u); q.timeout = 8000; q.onload = function () { R.x = "됨 · " + q.status + " · " + String(q.responseText || "").slice(0, 70); show(); }; q.onerror = function () { R.x = "실패"; show(); }; q.ontimeout = function () { R.x = "시간 초과"; show(); }; q.send(); } catch (x) { R.x = "예외 · " + x; show(); }
     try { var sc = document.createElement("script"); sc.src = u + "?diag=1"; sc.onload = function () { R.s = "불러짐"; show(); }; sc.onerror = function () { R.s = "막힘 또는 실패"; show(); }; document.head.appendChild(sc); } catch (x) { R.s = "예외 · " + x; show(); }
     setTimeout(show, 9000);
   }""" % (HOST, HOST)
 rep('  fitScreen(true);\n  window.addEventListener("resize", function () { fitScreen(false); });', "  " + FIT)
-rep('fetch("/4ai/glance", { cache: "no-store" })', 'fetch(HUB + "/4ai/glance", { cache: "no-store" })')
+rep('fetch("/4ai/glance", { cache: "no-store" })', 'fetch(hubURL("/4ai/glance"), { cache: "no-store" })')
 rep('    }).catch(function () {\n      $("err").hidden = false;', '    }).catch(function (e) {\n      if (!last) diag(e);\n      $("err").hidden = false;')
-rep('function getJSON(u) { return fetch(u, {', 'function getJSON(u) { return fetch((String(u).charAt(0) === "/" ? HUB : "") + u, {')
+rep('function getJSON(u) { return fetch(u, {', 'function getJSON(u) { return fetch(String(u).charAt(0) === "/" ? hubURL(u) : u, {')
 if len(sys.argv) > 3 and sys.argv[3] == "preview":
     j = open(sys.argv[4], encoding="utf-8").read()
     pk_css = re.search(r"const PK_CSS = `(.*?)`;", j, re.S).group(1); pk_html = re.search(r"const PK_HTML = `(.*?)`;", j, re.S).group(1)

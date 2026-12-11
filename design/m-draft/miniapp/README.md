@@ -13,6 +13,10 @@
 - 실제 피클 앱 첫 시험(2026-12-11 08:47, `live/pickle-live-1.png`): ① 피클 미니앱 웹 보기는 **피클 메뉴 아래(위에서 약 109px)부터** 시작하고 안전 영역 값을 주지 않는다 — 메뉴 자리를 또 비워 카드가 225px부터 내려갔고 입력 칸이 홈 막대에 닿았다. ② 허브에 닿지 못함("끊김").
   → 맞춤 고침(정적판 · 작동판 둘 다): 웹 보기가 화면보다 짧으면 메뉴 아래에서 시작한 것으로 보고 위를 비우지 않는다. 안전 영역 값이 없어도 홈 막대 있는 아이폰이면 아래 34px. 실제 피클 앱 크기(390×735)에서 맨 위 칸 화면 116px · 입력 칸 아래 806px — 처음 그린 기본 화면과 같다. 검사: `node live/pk_chk.cjs`.
   → 연결 진단: 처음 불러오기가 실패하면 화면 가운데에 진단 칸(fetch · no-cors · XHR · script 결과, 막은 규칙(CSP), 주소, 화면 크기, 다리)을 띄운다. 화면에만 보이고 어디에도 보내지 않는다. 예: `live/diag-example.png`(connect-src 로 막힌 경우).
+- 두 번째 시험(09:04, `live/pickle-live-2.png`): 맞춤은 맞았다(맨 위 칸 116px · 입력 칸 806px). 진단 칸 — 주소 `pickle-artifact://page`(액자 안), 막은 규칙 `connect-src` · `script-src-elem`(허브), 다리 `pickleArtifactPolicy`. 피클 답(`skills/mini-app/SKILL.md`): 바깥 주소 fetch · 스크립트 · 글꼴 · 그림 모두 막힘, 허용 목록 없음, **같은 폴더 Flask 백엔드(`app.py`, `fetch("api/...")`)만** 된다.
+  → `live/app.py`(백엔드): 허브 공개 읽기 주소만 대신 읽어 준다(`api/glance` → 허브 `/4ai/glance`, 그 밖 board · state · series · brief · usage · status). 읽기 전용 · 토큰 없음 · 15초 동안 같은 값 재사용 · 허브에 못 닿으면 마지막 값(없으면 502 + 까닭). 표준 라이브러리 `urllib` 만 쓴다.
+  → 작동판은 `pickle-artifact:` 에서 열리면(또는 `?api=1`) `api/glance` 를 부르고, 그 밖(브라우저 미리보기)은 허브를 바로 부른다. 검사: `venv/bin/python live/apptest_srv.py live 5051 good` 띄우고 `node live/api_chk.cjs` — 피클처럼 CSP 로 바깥을 막은 채 백엔드로 실제 값이 들어오는지(`live/backend-live.png`), 백엔드가 허브에 못 닿을 때 진단 칸에 까닭이 뜨는지.
+- 결론 점수: 허브가 7.482 처럼 주면 7.5 로(소수 한 자리). `../m-page.html` · `../m-draft.html` 도 같이 고침(기본 `../base/` 는 그대로 둠).
 - `live/m-live-preview.html` — 같은 것에 피클 메뉴 흉내를 얹은 미리보기. `live/live-light.png` · `live-dark.png` — 실제 데이터, `live-worst.png` — 가장 긴 경우(기본 화면과 같은지), `live-fail.png` — 허브에 못 닿을 때.
 - 만들기: `python3 live/make_live_mini.py ../m-page.html live/m-live.html` (미리보기: 끝에 `preview snap_mini.cjs`). 검사: `node live/live_chk.cjs`(5 기종 × 가장 긴 · 보통 · 실제 · 끊김).
 - 검사(결론 카드와 입력 칸 사이 px, 가장 긴 / 보통 / 실제): 12 Pro 13 / 51 / 73 · SE 12 / 41 / 72 · 15 Pro Max 14 / 56 / 81 · S9+ 12 / 40 / 57 · 픽셀 7 15 / 59 / 86. 모두 넘김 없음 · 잘림 0 · 오류 0. 끊김도 오류 0.

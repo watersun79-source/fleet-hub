@@ -34,3 +34,12 @@
 - 확인: 맨 위가 "정상 · 주의 · 위급" 중 하나이고 AI 네 칸 남은 %가 `/4ai/glance` 의 `100 − ais[].ring`(ring = 쓴 %)과 같으면 작동.
 - 안 될 때: 맨 위 "끊김" + "허브에 닿지 못했다" = 미니앱이 바깥 주소를 막음. "확인 중"에서 멈춤 = 스크립트를 막음. 화면이 하얌 = 파일 크기 · 형식 제한. 스스로 고치지 말고 어느 것인지만 알린다.
 - 2026-12-11 08:47 첫 시험: 카드가 아래로 밀리고 "끊김". 맞춤을 고치고 진단 칸을 넣은 새 파일로 같은 주소를 바꿨다 — 다시 같은 미니앱에 바꿔 넣는다. 또 "끊김"이면 가운데 진단 칸이 뜬다(사용자가 찍어 보낸다).
+
+## 백엔드(app.py) — 2026-12-11 09:04 두 번째 시험 뒤
+피클 미니앱은 바깥 주소가 모두 막혀 있다(`connect-src` · `script-src-elem`). 같은 폴더 Flask 백엔드만 부를 수 있으므로 허브 값을 백엔드가 대신 읽는다.
+1. 같은 미니앱 폴더에 두 파일을 넣는다(둘 다 한 글자도 바꾸지 않는다):
+   - 화면: https://raw.githubusercontent.com/watersun79-source/fleet-hub/claude/m-two-lines/design/m-draft/miniapp/live/m-live.html
+   - 백엔드: https://raw.githubusercontent.com/watersun79-source/fleet-hub/claude/m-two-lines/design/m-draft/miniapp/live/app.py (`app.py` 라는 이름으로)
+2. 화면은 `fetch("api/glance")` 를 부르고, `app.py` 의 `/api/glance` 가 허브 `/4ai/glance` 를 읽어 그대로 돌려준다.
+3. SKILL.md 의 백엔드 규칙(라우트 접두 · 실행 방법 · 앱 이름)이 다르면 **`app.py` 의 Flask 틀만** 맞춘다. 허브 주소 · 읽는 주소 목록 · 읽기 전용은 그대로. 토큰 · 비밀 값은 넣지 않는다.
+4. 확인: 화면 맨 위가 "정상 · 주의 · 위급" 중 하나. 또 "끊김"이면 가운데 진단 칸의 "fetch"와 "XHR" 줄에 까닭이 나온다(예: `HTTP 502 · {"ok": false, "error": ...}` = 백엔드가 허브에 못 닿음).

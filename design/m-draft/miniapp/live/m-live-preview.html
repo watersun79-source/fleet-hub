@@ -416,7 +416,10 @@ body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} 
     r.style.setProperty("--vh", (h / k).toFixed(1) + "px");
     r.setAttribute("data-fit", String(k));
   }
-  var HUB = location.hostname === "pickle-fleet-hub.watersun79.workers.dev" ? "" : "https://pickle-fleet-hub.watersun79.workers.dev"; // 미니앱은 다른 주소에서 열리므로 허브 절대 주소(허브가 CORS 허용)
+  var HUB = location.hostname === "pickle-fleet-hub.watersun79.workers.dev" ? "" : "https://pickle-fleet-hub.watersun79.workers.dev"; // 브라우저 미리보기 등 다른 주소에서는 허브 절대 주소(허브가 CORS 허용)
+  // 피클 미니앱(pickle-artifact:)은 바깥 주소가 모두 막혀 같은 폴더 백엔드(app.py)가 대신 읽는다: /4ai/glance → api/glance
+  var API = /^pickle/.test(location.protocol) || /[?&]api=1/.test(location.search);
+  function hubURL(p) { return API ? "api/" + String(p).replace(/^\/(4ai\/)?/, "").replace(/\.json(?=$|\?)/, "") : HUB + p; }
   // 미니앱 맞춤: 확대 비율 = (화면 높이 − 위 피클 메뉴 − 아래 홈 막대 − 입력 칸 62) ÷ 카드들 716(가장 긴 요약), 폭 360 비율보다 크지 않게(0.65~1.3배)
   var MW = 360, MC = 716, MB = 62;
   function mq(n) { var m = new RegExp("[?&]" + n + "=([0-9]+)").exec(location.search); return m ? +m[1] : null; }
@@ -440,19 +443,19 @@ body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} 
   document.addEventListener("securitypolicyviolation", function (v) { var t = (v.effectiveDirective || v.violatedDirective) + " ← " + String(v.blockedURI || "").replace(/^https?:\/\//, "").slice(0, 32); if (CSPV.indexOf(t) < 0) CSPV.push(t); });
   function diag(e) {
     if (diagOn) return; diagOn = true;
-    var u = HUB + "/4ai/glance", R = { f: "실패 · " + String(e && e.message || e).slice(0, 40) }, box = document.createElement("pre");
+    var u = hubURL("/4ai/glance"), R = { f: "실패 · " + String(e && e.message || e).slice(0, 40) }, box = document.createElement("pre");
     box.id = "diag"; document.body.appendChild(box);
     function br() { var n = []; try { n = Object.getOwnPropertyNames(window).filter(function (k) { return /pickle|bridge|native|webview|flutter|android|host|sdk|mini/i.test(k); }); } catch (_) {}
       if (window.webkit && window.webkit.messageHandlers) n.push("webkit.messageHandlers"); if (window.parent !== window) n.push("parent"); return n.slice(0, 8).join(", ") || "없음"; }
     function show() { var i = mins(); box.textContent = ["연결 진단 — 이 화면을 찍어 보내 줘",
       "fetch: " + R.f, "no-cors: " + (R.n || "…"), "XHR: " + (R.x || "…"), "script: " + (R.s || "…"),
       "막은 규칙: " + (CSPV.length ? CSPV.slice(0, 3).join(" | ") : "없음"),
-      "주소: " + (location.origin || "?") + " (" + location.protocol + ")" + (window.top !== window ? " · 액자 안" : ""),
+      "읽는 곳: " + u, "주소: " + (location.origin || "?") + " (" + location.protocol + ")" + (window.top !== window ? " · 액자 안" : ""),
       "화면: " + innerWidth + "×" + innerHeight + " / " + screen.width + "×" + screen.height + " · 안전 " + i[0] + "/" + i[1] + " · ×" + document.documentElement.getAttribute("data-fit"),
       "다리: " + br()].join("\n"); }
     show();
     try { fetch(u, { mode: "no-cors", cache: "no-store" }).then(function () { R.n = "됨(주소는 열림)"; }, function (x) { R.n = "실패 · " + String(x && x.message || x).slice(0, 30); }).then(show); } catch (x) { R.n = "예외 · " + x; show(); }
-    try { var q = new XMLHttpRequest(); q.open("GET", u); q.timeout = 8000; q.onload = function () { R.x = "됨 · " + q.status; show(); }; q.onerror = function () { R.x = "실패"; show(); }; q.ontimeout = function () { R.x = "시간 초과"; show(); }; q.send(); } catch (x) { R.x = "예외 · " + x; show(); }
+    try { var q = new XMLHttpRequest(); q.open("GET", u); q.timeout = 8000; q.onload = function () { R.x = "됨 · " + q.status + " · " + String(q.responseText || "").slice(0, 70); show(); }; q.onerror = function () { R.x = "실패"; show(); }; q.ontimeout = function () { R.x = "시간 초과"; show(); }; q.send(); } catch (x) { R.x = "예외 · " + x; show(); }
     try { var sc = document.createElement("script"); sc.src = u + "?diag=1"; sc.onload = function () { R.s = "불러짐"; show(); }; sc.onerror = function () { R.s = "막힘 또는 실패"; show(); }; document.head.appendChild(sc); } catch (x) { R.s = "예외 · " + x; show(); }
     setTimeout(show, 9000);
   }
@@ -590,7 +593,7 @@ body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} 
   }
   function gone() { return Math.round((Date.now() - gotAt) / 1000); }
   function txt(x) { return typeof x === "string" ? x : x && (x.text || x.action || x.key || x.claim) || ""; }
-  function getJSON(u) { return fetch((String(u).charAt(0) === "/" ? HUB : "") + u, { cache: "no-store" }).then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); }); }
+  function getJSON(u) { return fetch(String(u).charAt(0) === "/" ? hubURL(u) : u, { cache: "no-store" }).then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); }); }
   function getBoard() {
     if (boardC && Date.now() - boardAt < 30000) return Promise.resolve(boardC);
     return getJSON("/4ai/board").then(function (b) { boardC = b; boardAt = Date.now(); return b; });
@@ -1067,7 +1070,7 @@ body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} 
       var gd = grade(R.reward, R.reward_max);
       var ct = R.counts || {};
       // 첫 줄 = 숫자 하나(iOS 통계 칸처럼): "결론" · 7/9 · 등급(아이콘 + 말) · 최근 회차 점수 추이(회색 선, 지금은 파랑 점)
-      var rv = el("span", "rv"), rbig = el("b", "rbig", String(R.reward));
+      var rv = el("span", "rv"), rbig = el("b", "rbig", String(Math.round(Number(R.reward) * 10) / 10)); // 7.482 → 7.5
       rbig.appendChild(el("small", "", "/" + R.reward_max));
       add(rv, el("span", "rk", "결론"), rbig);
       if (gd) { var gc = el("span", "st"); add(gc, icon(gd[1], true), document.createTextNode(gd[0])); rv.appendChild(gc); }
@@ -1146,7 +1149,7 @@ body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} 
     }
   }
   function load() {
-    fetch(HUB + "/4ai/glance", { cache: "no-store" }).then(function (r) {
+    fetch(hubURL("/4ai/glance"), { cache: "no-store" }).then(function (r) {
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function (g) {
