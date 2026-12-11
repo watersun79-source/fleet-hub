@@ -335,6 +335,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 body{padding:calc(var(--top,0px) + 8px) 12px calc(var(--rb,62px) + 2px)}
 .cmp{zoom:var(--iz,1);padding-bottom:calc(var(--sbp,0px) + 4px)} /* 입력 칸은 늘 실제 크기 */
 .chev,#tog,#more{display:none!important}
+html,body{overflow-x:hidden}.card{overflow:hidden}.card>*,.jobb>*,.res>*{min-width:0;max-width:100%} /* 넘쳐도 옆으로 밀리지 않게 */
 body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} /* 누르는 서브 화면은 다음 단계 */
 #diag{position:fixed;z-index:7;left:12px;right:12px;top:38%;margin:0;padding:10px 12px;border-radius:12px;background:var(--card);color:var(--ink);font:12px/1.45 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all;box-shadow:0 1px 6px rgba(0,0,0,.12)}
 #err{position:fixed;z-index:6;left:0;right:0;bottom:calc(var(--rb,62px) + 2px);width:max-content;max-width:calc(100% - 24px);margin:0 auto;padding:3px 10px;border-radius:10px;background:var(--card);box-shadow:0 1px 4px rgba(0,0,0,.14)}
@@ -356,13 +357,13 @@ body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} 
 <!-- 순서: 상태 보고(AI 넷 · 서버) → 진행(할 일 · 통합 작업) → 결과 보고(결론) -->
 <div class="row2" id="ais"></div>
 <div class="row2">
-  <button type="button" class="card tile tap" id="srvs"></button>
-  <button type="button" class="card tile tap" id="tcell"></button>
+  <div class="card tile tap" id="srvs"></div>
+  <div class="card tile tap" id="tcell"></div>
 </div>
 <div class="card job">
-  <button type="button" class="jobb tap" id="job"></button>
+  <div class="jobb tap" id="job"></div>
 </div>
-<button type="button" class="card res tap" id="res"></button>
+<div class="card res tap" id="res"></div>
 <button type="button" class="tog" id="tog" aria-expanded="false" aria-controls="more">표로 보기 <span class="chev" aria-hidden="true">›</span></button>
 <div id="more">
   <div class="card" id="tbl"></div>
@@ -867,7 +868,7 @@ body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} 
   // 타일 = 위 이름(k, 또는 짧은 이름 kd) · 아래 상태 한마디(parts[0], 또는 짧은 말 vd). 화면 읽기에는 긴 말 그대로.
   function sumChip(col, k, v, fn, g, kd, vd) {
     var parts = Array.isArray(v) ? v : [v];
-    var c = el("button", "sc tap"), sq = el("span", "sq " + (col || "gray")); c.type = "button";
+    var c = el("div", "sc tap"), sq = el("span", "sq " + (col || "gray")); c.type = "button";
     if (g && GL[g]) sq.appendChild(glyph(g)); else sq.textContent = ICON[col] || ICON.gray;
     sq.setAttribute("aria-hidden", "true"); var sk = el("span", "sk"); add(sk, sq, el("span", "", kd || k)); add(c, sk, el("span", "v", vd || parts[0]));
     c.setAttribute("aria-label", k + " " + parts.join(", "));
@@ -911,7 +912,7 @@ body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} 
     // 신경 쓸 것이 없으면 지금 누가 무엇을 하는지. 네 가지 모두는 화면 읽기 이름 · 아래 카드 · 음성에.
     var TT = { ai: aBad.length ? "AI 막힘 " + aBad.length : aLow.length > 1 ? "AI 한도 낮음 " + aLow.length : "AI 한도 낮음",
       srv: "서버 " + srv[1][0], task: T.blocked ? "막힌 일 " + T.blocked : "내 할 일 " + (T.user || 0), res: "결론 " + res[1][0] };
-    var hp = hpLine(g), top = att[0], btn = el("button", "sc tap"), txt, more = 0, tcol;
+    var hp = hpLine(g), top = att[0], btn = el("div", "sc tap"), txt, more = 0, tcol;
     btn.type = "button";
     if (why) { txt = why; tcol = g.color === "red" ? "red" : "yellow"; more = Math.max(0, att.length - 1); }
     else if (top) { txt = TT[top.g]; tcol = top.c; more = att.length - 1; }
@@ -977,7 +978,7 @@ body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} 
 
     var box1 = $("ais"); box1.replaceChildren();
     (g.ais || []).forEach(function (a) {
-      var c = el("button", "card ai tap" + (a.current ? " now" : "")); c.type = "button";
+      var c = el("div", "card ai tap" + (a.current ? " now" : "")); c.type = "button";
       var tl = twoLines(a);
       c.setAttribute("aria-label", a.name + (a.id === COND ? " · 지휘자" : "") + " · " + (ST[a.st] || ST.idle)[0] + " · 남은 한도 " + (leftOf(a) === null ? "확인 안 됨" : leftOf(a) + "%") + " · " + tl.join(" · "));
       var top = el("span", "top"), meta = el("span", "meta"), nm = el("span", "nm", a.name);

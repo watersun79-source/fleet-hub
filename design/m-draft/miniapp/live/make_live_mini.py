@@ -19,6 +19,7 @@ CSS = """
 body{padding:calc(var(--top,0px) + 8px) 12px calc(var(--rb,62px) + 2px)}
 .cmp{zoom:var(--iz,1);padding-bottom:calc(var(--sbp,0px) + 4px)} /* 입력 칸은 늘 실제 크기 */
 .chev,#tog,#more{display:none!important}
+html,body{overflow-x:hidden}.card{overflow:hidden}.card>*,.jobb>*,.res>*{min-width:0;max-width:100%} /* 넘쳐도 옆으로 밀리지 않게 */
 body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} /* 누르는 서브 화면은 다음 단계 */
 #diag{position:fixed;z-index:7;left:12px;right:12px;top:38%;margin:0;padding:10px 12px;border-radius:12px;background:var(--card);color:var(--ink);font:12px/1.45 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all;box-shadow:0 1px 6px rgba(0,0,0,.12)}
 #err{position:fixed;z-index:6;left:0;right:0;bottom:calc(var(--rb,62px) + 2px);width:max-content;max-width:calc(100% - 24px);margin:0 auto;padding:3px 10px;border-radius:10px;background:var(--card);box-shadow:0 1px 4px rgba(0,0,0,.14)}
@@ -70,6 +71,13 @@ FIT = """var HUB = location.hostname === "%s" ? "" : "https://%s"; // 브라우�
 rep('  fitScreen(true);\n  window.addEventListener("resize", function () { fitScreen(false); });', "  " + FIT)
 rep('fetch("/4ai/glance", { cache: "no-store" })', 'fetch(hubURL("/4ai/glance"), { cache: "no-store" })')
 rep('    }).catch(function () {\n      $("err").hidden = false;', '    }).catch(function (e) {\n      if (!last) diag(e);\n      $("err").hidden = false;')
+# 아이폰(WebKit)은 <button> 을 flex 상자로 쓰면 안쪽이 카드 폭을 안 따른다(2026-12-11 피클 실제 화면: 결론 · 할 일 글이 카드 밖으로,
+# 확정/미검증 막대 · 차례 줄이 짧아짐) — 미니앱은 아직 누를 것이 없으니 카드 버튼을 div 로 바꾼다(모양 · 아이디 · 클래스 그대로)
+for b in ['<button type="button" class="card tile tap" id="srvs"></button>', '<button type="button" class="card tile tap" id="tcell"></button>',
+          '<button type="button" class="jobb tap" id="job"></button>', '<button type="button" class="card res tap" id="res"></button>']:
+    rep(b, b.replace('<button type="button" ', '<div ').replace('</button>', '</div>'))
+rep('el("button", "card ai tap"', 'el("div", "card ai tap"')
+rep('el("button", "sc tap")', 'el("div", "sc tap")', 2)
 rep('function getJSON(u) { return fetch(u, {', 'function getJSON(u) { return fetch(String(u).charAt(0) === "/" ? hubURL(u) : u, {')
 if len(sys.argv) > 3 and sys.argv[3] == "preview":
     j = open(sys.argv[4], encoding="utf-8").read()

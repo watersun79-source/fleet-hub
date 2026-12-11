@@ -16,6 +16,9 @@
 - 두 번째 시험(09:04, `live/pickle-live-2.png`): 맞춤은 맞았다(맨 위 칸 116px · 입력 칸 806px). 진단 칸 — 주소 `pickle-artifact://page`(액자 안), 막은 규칙 `connect-src` · `script-src-elem`(허브), 다리 `pickleArtifactPolicy`. 피클 답(`skills/mini-app/SKILL.md`): 바깥 주소 fetch · 스크립트 · 글꼴 · 그림 모두 막힘, 허용 목록 없음, **같은 폴더 Flask 백엔드(`app.py`, `fetch("api/...")`)만** 된다.
   → `live/app.py`(백엔드): 허브 공개 읽기 주소만 대신 읽어 준다(`api/glance` → 허브 `/4ai/glance`, 그 밖 board · state · series · brief · usage · status). 읽기 전용 · 토큰 없음 · 15초 동안 같은 값 재사용 · 허브에 못 닿으면 마지막 값(없으면 502 + 까닭). 표준 라이브러리 `urllib` 만 쓴다.
   → 작동판은 `pickle-artifact:` 에서 열리면(또는 `?api=1`) `api/glance` 를 부르고, 그 밖(브라우저 미리보기)은 허브를 바로 부른다. 검사: `venv/bin/python live/apptest_srv.py live 5051 good` 띄우고 `node live/api_chk.cjs` — 피클처럼 CSP 로 바깥을 막은 채 백엔드로 실제 값이 들어오는지(`live/backend-live.png`), 백엔드가 허브에 못 닿을 때 진단 칸에 까닭이 뜨는지.
+- 세 번째 시험(12-12 08:11, `live/pickle-live-3a.png` · `3b.png`): **실제 값이 들어옴**(백엔드 `api/glance` 200 ok). 남은 문제 — 아이폰(WebKit)에서 결론 · 할 일 글이 카드 밖으로 넘치고 화면이 옆으로 밀림(3b), 확정/미검증 막대 · 차례 줄이 짧음. 원인: 카드가 `<button>` 인데 WebKit 은 버튼을 flex 상자로 쓰면 안쪽이 카드 폭을 안 따른다.
+  → 미니앱 작동판: 카드 버튼(서버 · 할 일 · 통합 작업 · 결론 · AI 넷 · 맨 위 칸)을 `div` 로(모양 · 아이디 · 클래스 그대로 — 정적판은 처음부터 div). 넘침 막기(`html,body{overflow-x:hidden}` · `.card{overflow:hidden}` · 카드 안 `min-width:0;max-width:100%`). 크롬 검사 숫자는 그대로.
+  → **할 일(서브 화면 단계)**: 실제 `/m` 도 아이폰 사파리에서 같은 문제가 난다 — 누르는 카드는 `div role="button" tabindex="0"` + Enter/Space 로 바꾼다.
 - 결론 점수: 허브가 7.482 처럼 주면 7.5 로(소수 한 자리). `../m-page.html` · `../m-draft.html` 도 같이 고침(기본 `../base/` 는 그대로 둠).
 - `live/m-live-preview.html` — 같은 것에 피클 메뉴 흉내를 얹은 미리보기. `live/live-light.png` · `live-dark.png` — 실제 데이터, `live-worst.png` — 가장 긴 경우(기본 화면과 같은지), `live-fail.png` — 허브에 못 닿을 때.
 - 만들기: `python3 live/make_live_mini.py ../m-page.html live/m-live.html` (미리보기: 끝에 `preview snap_mini.cjs`). 검사: `node live/live_chk.cjs`(5 기종 × 가장 긴 · 보통 · 실제 · 끊김).
