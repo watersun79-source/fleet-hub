@@ -3826,6 +3826,16 @@ function boardOpen(tasks) {
     .sort((a, b) => (BOARD_ORDER[a.state] - BOARD_ORDER[b.state]) || (b.up - a.up));
 }
 
+// 정각 원탁(허브 4ai.py hourly, 매시 00분 · LLM 호출 0) — 허브가 오라클 토큰으로 남긴 '지금' 한 줄(bs.oracle).
+// 판(get_board)과 brief 에 그대로 실어, 어느 AI 든 한 번 읽으면 지난 1시간 검증 · 아낌 · 넘김 · 기억 공유를 본다. 2시간 넘으면 묵음.
+const HOURLY_STALE_S = 2 * 3600;
+function boardHourly(board, t) {
+  const s = board && board.status && board.status.oracle;
+  if (!s || !s.doing) return null;
+  const ago = Math.max(0, t - (Number(s.at) || 0));
+  return { line: clip(s.doing, 140), ago_s: ago, stale: ago > HOURLY_STALE_S };
+}
+
 // brief 에 싣는 짧은 요약 — 피클은 10분마다 brief 하나만 읽으므로 피클 · 사용자 몫을 따로 뽑는다.
 function boardBrief(board) {
   if (!board) return null;
@@ -3836,6 +3846,7 @@ function boardBrief(board) {
     open: open.length, blocked: open.filter((x) => x.state === "blocked").length,
     for_pickle: mine.slice(0, 3).map(line),
     top: open.filter((x) => !mine.includes(x)).slice(0, 3).map(line),
+    hourly: (() => { const h = boardHourly(board, nowSec()); return h && !h.stale ? h.line : null; })(),
   };
 }
 
@@ -3863,6 +3874,7 @@ async function buildBoard(env, opts = {}) {
     doctor: brief.doctor, servers, relay: brief.relay, hub: brief.hub, render_age_s: brief.render_age_s,
     pipeline: { ...brief.pipeline, question: pl.question ? clip(pl.question, 120) : null, next },
     ais: boardAis(state, self, board, nowMs),
+    hourly: boardHourly(board, t),
     tasks: boardOpen(tasks).map((x) => slimTask(x, t)),
     done: tasks.filter((x) => !BOARD_OPEN.has(x.state) && t - (Number(x.up) || 0) < BOARD_DONE_SHOW_S)
       .sort((a, b) => b.up - a.up).slice(0, 5).map((x) => slimTask(x, t)),
@@ -4069,6 +4081,7 @@ function boardMd(b, opts = {}) {
     L.push(`라운드 ${p.progress || "?"} · 지금 ${BOARD_NAME[p.current] || p.current || "-"}${p.question ? ` · 질문: ${p.question}` : ""}`);
   }
   if (!opts.compact && p.next && p.next.length) L.push(`지난 회차 다음 할 일: ${p.next.join(" / ")}`);
+  if (b.hourly) L.push(`정각 원탁: ${b.hourly.line} (${agoKo(b.hourly.ago_s)}${b.hourly.stale ? ", 묵음" : ""})`);
   L.push("", `${h}# AI 상태`);
   for (const a of BOARD_AGENTS) {
     const c = b.ais[a];

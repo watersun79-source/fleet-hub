@@ -1203,6 +1203,10 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     check("허브는 as 로 그 AI 대신 알림", r.status === 200 && j.agent === "gemini", JSON.stringify(j));
     r = await worker.fetch(new Request(base + "/4ai/board", { method: "POST", body: "{}" }), renv);
     check("POST /4ai/board 토큰 없으면 401", r.status === 401);
+    r = await worker.fetch(new Request(base + "/4ai/board", { method: "POST", headers: { authorization: "Bearer oracle-token-456" },
+      body: JSON.stringify({ action: "status", state: "working", doing: "09:00 파이프라인 1건 · 게시 ✓ · 아낌 ChatGPT · 기억 공유 1" }) }), renv);
+    j = await r.json();
+    check("허브 정각 원탁 한 줄(as 없이 = oracle)", r.status === 200 && j.agent === "oracle", JSON.stringify(j));
 
     out = await call("get_board", {});
     t = out.content[0].text;
@@ -1215,6 +1219,8 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       t.includes("T1 [진행·Claude] Lightpanda 메모리 다시 재기 — h1 에서 재는 중") && t.includes("T2 [할 일·사용자]") &&
       t.includes("T3 [진행·4-AI] 질문:") && t.includes("지난 회차 다음 할 일: 메모리 승격 후보 확인 / h2 시험 다시") &&
       t.includes("최근 메모") && !t.includes("1234-5678") && t.length < 3000, t);
+    check("get_board: 정각 원탁 줄은 라운드 · 다음 할 일 뒤, AI 상태 앞", t.includes("정각 원탁: 09:00 파이프라인 1건 · 게시 ✓ · 아낌 ChatGPT · 기억 공유 1 (") &&
+      t.indexOf("지난 회차 다음 할 일") < t.indexOf("정각 원탁:") && t.indexOf("정각 원탁:") < t.indexOf("## AI 상태"), t.slice(0, 900));
     check("열린 일 순서: 진행 먼저", t.indexOf("T3 [진행") < t.indexOf("T2 [할 일") && t.indexOf("T1 [진행") < t.indexOf("T2 [할 일"));
     out = await call("get_board", { format: "json" });
     const bj = out.structuredContent;
@@ -1222,10 +1228,13 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       bj.ais.claude.trust === 0.77 && bj.ais.pickle.says.doing === "04:00 시트 처리" && bj.ais.claude.open_tasks === 1 &&
       bj.ais.gemini.quota[0].startsWith("gemini_flash 16/18") && bj.tasks.length === 3 && bj.board_ok === true &&
       bj.servers.h1 && bj.notes.length >= 1, JSON.stringify(bj.ais));
+    check("get_board json: hourly", bj.hourly && bj.hourly.line.startsWith("09:00 파이프라인") && bj.hourly.stale === false &&
+      bj.ais.oracle === undefined, JSON.stringify(bj.hourly));
     r = await worker.fetch(new Request(base + "/4ai/brief"), renv);
     j = await r.json();
     check("brief.board: 열린 수 · 피클 · 사용자 몫 따로", j.board && j.board.open === 3 && j.board.for_pickle.length === 1 &&
-      j.board.for_pickle[0].startsWith("T2 할 일·사용자") && j.board.top.length === 2 && j.relay.lightpanda === "ready", JSON.stringify(j.board));
+      j.board.for_pickle[0].startsWith("T2 할 일·사용자") && j.board.top.length === 2 && j.relay.lightpanda === "ready" &&
+      j.board.hourly.startsWith("09:00 파이프라인"), JSON.stringify(j.board));
     r = await worker.fetch(new Request(base + "/4ai/board?format=md"), renv);
     t = await r.text();
     check("GET /4ai/board?format=md", r.status === 200 && r.headers.get("content-type").includes("markdown") && t.includes("T2"));
