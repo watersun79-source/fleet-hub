@@ -13,7 +13,7 @@ const S = __dirname, URLG = "https://pickle-fleet-hub.watersun79.workers.dev/4ai
     await p.goto("file://" + S + "/m-live.html" + q); await p.waitForTimeout(mode === "live" ? 4000 : 800);
     const r = await p.evaluate(() => { const z = Math.round, g = (s) => document.querySelector(s).getBoundingClientRect();
       const res = g("#res"), bar = g(".cbar"), hd = g("header"), err = document.getElementById("err");
-      const clip = [...document.querySelectorAll(".sc .v, .ai .nm, .ai .rs, .ai .pg *, .ov *, .hp *, .sg *, .tst *, .flow, .rv, .seg i")].filter((e) => e.scrollWidth > e.clientWidth + 1).length;
+      const clipL = [...document.querySelectorAll(".sc .v, .ai .nm, .ai .rs, .ai .pg *, .ov *, .hp *, .sg *, .tst *, .flow, .rv, .seg i")].filter((e) => e.scrollWidth > e.clientWidth + 1); const clip = clipL.map((e) => e.className || e.tagName).join(",");
       return { k: document.documentElement.getAttribute("data-fit"), hdr: z(hd.top), gap: z(bar.top - res.bottom), barH: z(bar.height), barBot: z(bar.bottom), scroll: document.scrollingElement.scrollHeight > innerHeight + 1, clip, ptx: document.getElementById("ptx").textContent, err: err.hidden ? "" : err.textContent, ai: [...document.querySelectorAll(".ai")].length };
     });
     rows.push({ name, mode, ...r, errs: errs.length });

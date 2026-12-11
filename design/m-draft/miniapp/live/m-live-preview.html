@@ -335,6 +335,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45)}
 body{padding:calc(var(--top,0px) + 8px) 12px calc(var(--rb,62px) + 2px)}
 .cmp{zoom:var(--iz,1);padding-bottom:calc(var(--sbp,0px) + 4px)} /* 입력 칸은 늘 실제 크기 */
 .chev,#tog,#more{display:none!important}
+header,.row2,.card.job{margin-bottom:calc(6px + var(--xg,0px))} /* 빈칸 없이: 남는 높이를 카드 사이에 */
 html,body{overflow-x:hidden}.card{overflow:hidden}.card>*,.jobb>*,.res>*{min-width:0;max-width:100%} /* 넘쳐도 옆으로 밀리지 않게 */
 body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} /* 누르는 서브 화면은 다음 단계 */
 #diag{position:fixed;z-index:7;left:12px;right:12px;top:38%;margin:0;padding:10px 12px;border-radius:12px;background:var(--card);color:var(--ink);font:12px/1.45 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all;box-shadow:0 1px 6px rgba(0,0,0,.12)}
@@ -425,20 +426,45 @@ body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} 
   var MW = 360, MC = 716, MB = 62;
   function mq(n) { var m = new RegExp("[?&]" + n + "=([0-9]+)").exec(location.search); return m ? +m[1] : null; }
   function mins() { var e = document.createElement("div"); e.style.cssText = "position:fixed;visibility:hidden;padding:env(safe-area-inset-top,0px) 0 env(safe-area-inset-bottom,0px)"; document.documentElement.appendChild(e); var c = getComputedStyle(e), r = [parseFloat(c.paddingTop) || 0, parseFloat(c.paddingBottom) || 0]; e.remove(); return r; }
-  function fitMini() {
-    var d = document.documentElement; d.style.zoom = ""; var w = innerWidth, h = innerHeight; if (!w || !h) return;
-    var i = mins(), T = mq("top"), S = mq("bottom");
+  function edges() { // [위 자리, 아래 자리] 화면 px
+    var i = mins(), h = innerHeight, T = mq("top"), S = mq("bottom");
     // 위: 웹 보기가 화면 전체면(피클 메뉴가 위에 떠 있음) 상태 막대 + 메뉴 자리를 비우고, 화면보다 짧으면(피클 메뉴 아래에서 시작 — 실제 피클 앱) 비우지 않는다
     if (T === null) T = h >= screen.height - 2 ? Math.max(i[0], 47) + 63 : i[0];
     // 아래: 안전 영역 값이 없어도 홈 막대 있는 아이폰이면 34px(실제 피클 앱은 값을 주지 않는다)
     if (S === null) { S = i[1]; if (!S && /iPhone/.test(navigator.userAgent) && screen.height >= 812) S = 34; }
-    var k = Math.round(Math.max(0.65, Math.min(1.3, w / MW, (h - T - S - MB) / MC)) * 1000) / 1000;
-    d.style.zoom = String(k); d.setAttribute("data-fit", String(k));
-    d.style.setProperty("--top", (T / k).toFixed(1) + "px"); d.style.setProperty("--rb", ((S + MB) / k).toFixed(1) + "px");
-    d.style.setProperty("--sbp", S + "px"); d.style.setProperty("--iz", String(1 / k)); d.style.setProperty("--vh", ((h - T - S) / k).toFixed(1) + "px"); d.style.setProperty("--pst", Math.max(i[0], 47) + "px");
+    return [T, S, i[0]];
+  }
+  function setK(k, e) {
+    var d = document.documentElement; d.style.zoom = String(k); d.setAttribute("data-fit", String(k));
+    d.style.setProperty("--top", (e[0] / k).toFixed(1) + "px"); d.style.setProperty("--rb", ((e[1] + MB) / k).toFixed(1) + "px");
+    d.style.setProperty("--sbp", e[1] + "px"); d.style.setProperty("--iz", String(1 / k)); d.style.setProperty("--vh", ((innerHeight - e[0] - e[1]) / k).toFixed(1) + "px");
+    d.style.setProperty("--pst", Math.max(e[2], 47) + "px");
+  }
+  // 처음(데이터 전): 가장 긴 요약(카드 716px) 기준
+  function fitMini() {
+    var w = innerWidth, h = innerHeight; if (!w || !h) return; var e = edges();
+    setK(Math.round(Math.max(0.65, Math.min(1.3, w / MW, (h - e[0] - e[1] - MB) / MC)) * 1000) / 1000, e);
+  }
+  // 빈칸 없이(2026-12-12 사용자: "빈칸없이 수정해줘"): 그린 뒤 실제 카드 높이를 재서 결론 카드가 입력 칸 바로 위까지 오는 가장 큰 비율을 찾는다.
+  // 비율이 커지면 폭이 좁아져 글줄이 늘 수 있으므로 반 나누기로 찾는다(높이 × 비율은 비율이 클수록 커진다). 폭 360px 보다 좁아지지 않게(0.65~1.3배).
+  function fitFill() {
+    var w = innerWidth, h = innerHeight, hd = document.querySelector("header"), rs = document.getElementById("res");
+    if (!w || !h || !hd || !rs || !rs.firstChild) return;
+    var e = edges(), room = h - e[0] - e[1] - MB, cur = parseFloat(document.documentElement.getAttribute("data-fit")) || 0;
+    var fl = document.querySelector(".flow");
+    function need(k) { setK(k, e); var u = hd.offsetHeight / 56 || 1;
+      if (fl && fl.scrollWidth > fl.clientWidth + 1) return 1e9; // 차례 줄(질문 아래 넷)이 잘리면 그 비율은 안 된다
+      return ((rs.offsetTop + rs.offsetHeight - hd.offsetTop) / u + 16) * k; } // 위 8 + 아래 8
+    var lo = 0.65, hi = Math.min(1.3, w / MW);
+    if (need(hi) <= room) lo = hi; else for (var n = 0; n < 9; n++) { var m = (lo + hi) / 2; if (need(m) <= room) lo = m; else hi = m; }
+    var k = Math.floor(lo * 1000) / 1000;
+    if (cur && Math.abs(k - cur) < 0.004 && need(cur) <= room) k = cur; // 1분마다 새로 그릴 때 조금씩 출렁이지 않게
+    document.documentElement.style.setProperty("--xg", "0px");
+    var left = (room - need(k)) / k; // 글줄이 바뀌는 경계라 비율로 다 못 채운 나머지(CSS px) → 카드 사이 네 칸에 나눠 넣는다(한 칸 최대 10px)
+    if (left > 1) document.documentElement.style.setProperty("--xg", Math.min(10, Math.floor(left / 4 * 10) / 10) + "px");
   }
   fitMini();
-  window.addEventListener("resize", fitMini);
+  window.addEventListener("resize", function () { fitMini(); fitFill(); });
   // 연결 진단(2026-12-11 피클 미니앱에서 "끊김") — 처음 불러오기가 실패했을 때만, 화면에만 보여 준다(어디에도 보내지 않음)
   var CSPV = [], diagOn = false;
   document.addEventListener("securitypolicyviolation", function (v) { var t = (v.effectiveDirective || v.violatedDirective) + " ← " + String(v.blockedURI || "").replace(/^https?:\/\//, "").slice(0, 32); if (CSPV.indexOf(t) < 0) CSPV.push(t); });
@@ -1156,7 +1182,7 @@ body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} 
     }).then(function (g) {
       last = g; lastAt = Date.parse(g.at) || Date.now(); gotAt = Date.now();
       $("err").hidden = true;
-      render(g); tick();
+      render(g); tick(); fitFill();
     }).catch(function (e) {
       if (!last) diag(e);
       $("err").hidden = false; $("err").textContent = last ? "연결이 끊겨 마지막 값을 보여 주는 중" : "허브에 닿지 못했다 · 잠시 뒤 다시";
