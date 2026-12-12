@@ -96,3 +96,15 @@ JSON-RPC 2.0 Streamable HTTP, **세션·SSE 없는 매 요청 완결형**(Worker
 
 `/4ai/guide` 는 허브 콘텐츠(KV `4ai:guide`)라 배포와 별개로 오라클에서 재게시했다 —
 `python3 ~/4ai-hub/4ai.py guide --write 4ai-join-guide.md --publish` (guide.py 에 6장 "원격 MCP 로 붙는 길(`/mcp`)" 추가, 오라클 1·2호기 동일 사본 배포).
+
+## MCP OAuth 2.0 (Gemini 앱 맞춤 앱) — 2026-12-12 10:44 KST, PR #31
+
+| 항목 | 내용 |
+|---|---|
+| 증상 | Gemini 앱 커넥터에서 `update_board` 가 `unauthorized`. 우리 `/mcp` 는 인증 없이 200 을 주므로 Gemini 가 OAuth 를 시작하지 않고 토큰 없이 도구를 불렀다. |
+| 수정 | `worker/src/index.js` — discovery(`/.well-known/oauth-protected-resource(/mcp)` · `/.well-known/oauth-authorization-server(/mcp)` · `/.well-known/openid-configuration`) · `GET /oauth/authorize`(state 에코 · `https://oauth-redirect.googleusercontent.com/...` 만 · HMAC 서명 코드 10분 · KV 쓰기 0 · PKCE S256) · `POST /oauth/token`(authorization_code · refresh_token 회전 없음 · client_credentials · client_secret_post/Basic). `access_token` = `FOURAI_TOKEN_GEMINI` 라서 기존 슬롯 인증이 gemini 로 인식. 인증 없이 온 Gemini(UA/clientInfo)에게만 `/mcp` 401 + `WWW-Authenticate: Bearer resource_metadata=…`. `/mcp/oauth` 는 늘 401(대안 경로). `4ai:mcp:probe`(KV, 값 바뀔 때만) + `/debug`. |
+| 시험 | `node test/local.test.mjs` → **361 passed, 0 failed** (OAuth 25개 추가) |
+| 배포 | `CF_API_TOKEN`(일회성 `pickle-gemini-oauth 2026-12-12`, 7일) `python3 deploy/cf_deploy.py --code-only --account 23ded43818894c2544f28cce5a0adbe3` → 업로드 OK · 시크릿 그대로 · cron `*/10` 유지 → **대시보드에서 즉시 삭제**(남은 토큰 3개) · 금고 임시 비밀값 삭제 |
+| 검증 | discovery 5종 200 · Gemini UA `/mcp` 401 + resource_metadata · curl UA 200(Claude 무영향) · client_credentials 200 · authorize 302(PKCE) → 코드 교환 200(access_token == gemini 슬롯) · Bearer 로 `update_board` T9 성공 · **Gemini 앱 대화에서 `get_board` + `update_board` 성공, `unauthorized` 없음(T10)** |
+| 커넥터 | 기존 `Pickle Fleet Hub` 삭제 → `맞춤 앱 만들기` 로 재등록: MCP URL `/mcp`, 클라이언트 ID `gemini`, 클라이언트 비밀번호 = GEMINI 슬롯 토큰, Update board 권한 `항상 허용`. 앱 이름 `Pickle Fleet Hub 4 AI` |
+| 커밋 | `watersun79-source/fleet-hub` PR #31 → main `ae8bbb8` 위에 머지(`2026-12-12T01:48:53Z`) |
