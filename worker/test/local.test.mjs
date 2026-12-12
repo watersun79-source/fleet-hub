@@ -21,6 +21,8 @@ function check(name, cond, extra = "") {
 }
 
 const base = "https://hub.test";
+const b64urlOf = (buf) => Buffer.from(new Uint8Array(buf)).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const sha256 = (s) => globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
 
 // 1) 기본 응답
 let r = await worker.fetch(new Request(base + "/"), env);
@@ -1425,6 +1427,99 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   } finally {
     globalThis.fetch = realFetch;
   }
+}
+
+// 11) MCP OAuth (Gemini 맞춤 앱 연결) — discovery · authorize(PKCE) · token · /mcp 401 안내
+{
+  const oh = { "content-type": "application/json", "user-agent": "Gemini-Connector/1.0" };
+  r = await worker.fetch(new Request(base + "/.well-known/oauth-authorization-server"), fenv);
+  j = await r.json();
+  check("oauth discovery 200", r.status === 200 && j.authorization_endpoint === base + "/oauth/authorize" && j.token_endpoint === base + "/oauth/token", JSON.stringify(j));
+  check("oauth discovery S256 · code · client_secret", (j.code_challenge_methods_supported || []).includes("S256") &&
+    (j.response_types_supported || []).includes("code") && (j.token_endpoint_auth_methods_supported || []).includes("client_secret_post"));
+  check("oauth discovery 동적 등록(DCR)은 없다", !j.registration_endpoint);
+
+  r = await worker.fetch(new Request(base + "/.well-known/oauth-authorization-server/mcp"), fenv);
+  check("oauth discovery 경로형(/mcp)도 200", r.status === 200);
+  r = await worker.fetch(new Request(base + "/.well-known/oauth-protected-resource"), fenv);
+  j = await r.json();
+  check("oauth protected-resource", r.status === 200 && j.resource === base + "/mcp" && (j.authorization_servers || [])[0] === base, JSON.stringify(j));
+  r = await worker.fetch(new Request(base + "/.well-known/oauth-protected-resource/mcp"), fenv);
+  check("oauth protected-resource 경로형도 200", r.status === 200);
+
+  const redirect = "https://oauth-redirect.googleusercontent.com/r/test-project";
+  const authz = (q) => worker.fetch(new Request(base + "/oauth/authorize?" + new URLSearchParams(q)), fenv);
+  r = await authz({ response_type: "code", client_id: "nope", redirect_uri: redirect, state: "s1" });
+  check("authorize 잘못된 client_id 400", r.status === 400, `got ${r.status}`);
+  r = await authz({ response_type: "code", client_id: "gemini", redirect_uri: "https://evil.example/cb", state: "s1" });
+  check("authorize Google 리다이렉트 아니면 400", r.status === 400, `got ${r.status}`);
+
+  const verifier = "pickle-verifier-0123456789abcdefghij-0123456789";
+  const challenge = b64urlOf(await sha256(verifier));
+  r = await authz({ response_type: "code", client_id: "gemini", redirect_uri: redirect, state: "st-9", scope: "mcp",
+    code_challenge: challenge, code_challenge_method: "S256" });
+  const loc = r.headers.get("location") || "";
+  check("authorize 302 + code + state", r.status === 302 && loc.startsWith(redirect + "?") && loc.includes("code=") && loc.includes("state=st-9"), `got ${r.status} ${loc.slice(0, 120)}`);
+  const code = new URL(loc).searchParams.get("code");
+
+  const tokenPost = (form, headers = {}) => worker.fetch(new Request(base + "/oauth/token", {
+    method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", ...headers }, body: new URLSearchParams(form).toString(),
+  }), fenv);
+  r = await tokenPost({ grant_type: "authorization_code", client_id: "gemini", client_secret: "wrong", code, code_verifier: verifier, redirect_uri: redirect });
+  check("token 잘못된 secret 401", r.status === 401, `got ${r.status}`);
+  r = await tokenPost({ grant_type: "authorization_code", client_id: "gemini", client_secret: "agent-gemini-1", code, code_verifier: "nope", redirect_uri: redirect });
+  j = await r.json();
+  check("token PKCE 틀리면 invalid_grant", r.status === 400 && j.error === "invalid_grant", JSON.stringify(j));
+  r = await tokenPost({ grant_type: "authorization_code", client_id: "gemini", client_secret: "agent-gemini-1", code, code_verifier: verifier, redirect_uri: redirect });
+  j = await r.json();
+  check("token 정상 — access_token = GEMINI 슬롯 토큰", r.status === 200 && j.access_token === "agent-gemini-1" && j.token_type === "Bearer" && j.expires_in > 0, JSON.stringify({ ...j, access_token: j.access_token ? "<len " + j.access_token.length + ">" : null }));
+  check("token refresh_token 발급(회전 없음)", typeof j.refresh_token === "string" && j.refresh_token.startsWith("rt_"));
+  const access = j.access_token;
+  const refresh = j.refresh_token;
+
+  r = await tokenPost({ grant_type: "refresh_token", client_id: "gemini", client_secret: "agent-gemini-1", refresh_token: refresh });
+  j = await r.json();
+  check("refresh_token 갱신 — 같은 access · 같은 refresh", r.status === 200 && j.access_token === access && j.refresh_token === refresh);
+  r = await tokenPost({ grant_type: "refresh_token", client_id: "gemini", client_secret: "agent-gemini-1", refresh_token: "rt_wrong" });
+  check("refresh_token 틀리면 400", r.status === 400);
+  r = await tokenPost({ grant_type: "client_credentials", client_id: "gemini", client_secret: "agent-gemini-1" });
+  j = await r.json();
+  check("client_credentials 200", r.status === 200 && j.access_token === access);
+  r = await worker.fetch(new Request(base + "/oauth/token", { method: "POST", headers: { authorization: "Basic " + btoa("gemini:agent-gemini-1"), "content-type": "application/x-www-form-urlencoded" }, body: "grant_type=client_credentials" }), fenv);
+  check("HTTP Basic 클라이언트 인증도 받는다", r.status === 200);
+
+  // Gemini 처럼 인증 없이 initialize 하면 401 + WWW-Authenticate
+  r = await worker.fetch(new Request(base + "/mcp", { method: "POST", headers: oh,
+    body: JSON.stringify(rpc(900, "initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "gemini", version: "1" } })) }), fenv);
+  const wa = r.headers.get("www-authenticate") || "";
+  check("Gemini 무인증 /mcp → 401 + resource_metadata", r.status === 401 && wa.includes("resource_metadata=") && wa.includes("/.well-known/oauth-protected-resource"), `got ${r.status} ${wa}`);
+  check("401 본문은 JSON", ((await r.json()).error === "unauthorized"));
+  r = await worker.fetch(new Request(base + "/mcp", { method: "GET", headers: { "user-agent": "GeminiApp/2026" } }), fenv);
+  check("Gemini 무인증 /mcp GET → 401", r.status === 401);
+
+  // 기존 클라이언트(Claude · ChatGPT)는 그대로 — 인증 없이 initialize 200
+  r = await worker.fetch(new Request(base + "/mcp", { method: "POST", headers: { "content-type": "application/json", "user-agent": "claude-connector/1.0" },
+    body: JSON.stringify(rpc(901, "initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "claude-ai", version: "1" } })) }), fenv);
+  check("Claude 는 그대로 200(인증 없이 읽기)", r.status === 200);
+
+  // OAuth 로 받은 토큰을 Bearer 로 넣으면 update_board 가 인증을 통과한다(RELAY 없으면 relay_not_deployed 까지 간다)
+  r = await worker.fetch(new Request(base + "/mcp", { method: "POST", headers: { ...oh, authorization: "Bearer " + access },
+    body: JSON.stringify(rpc(902, "tools/call", { name: "update_board", arguments: { action: "status", doing: "Gemini OAuth 시험" } })) }), fenv);
+  j = await r.json();
+  const err0 = j.result && j.result.structuredContent && j.result.structuredContent.error;
+  check("OAuth 토큰으로 update_board — unauthorized 아님", err0 === "relay_not_deployed", JSON.stringify(j).slice(0, 240));
+  r = await worker.fetch(new Request(base + "/mcp", { method: "POST", headers: { "content-type": "application/json", "user-agent": "curl/8.0" },
+    body: JSON.stringify(rpc(903, "tools/call", { name: "update_board", arguments: { action: "status", doing: "x" } })) }), fenv);
+  j = await r.json();
+  check("인증 없이 update_board 는 unauthorized", j.result && j.result.structuredContent.error === "unauthorized", JSON.stringify(j).slice(0, 200));
+
+  // 늘 인증을 요구하는 별칭(진단·대안 경로)
+  r = await worker.fetch(new Request(base + "/mcp/oauth", { method: "POST", headers: { "content-type": "application/json", "user-agent": "whatever/1" },
+    body: JSON.stringify(rpc(904, "initialize", { clientInfo: { name: "x" } })) }), fenv);
+  check("/mcp/oauth 는 어떤 클라이언트든 401", r.status === 401);
+  r = await worker.fetch(new Request(base + "/debug", { headers: { authorization: "Bearer test-token-123" } }), fenv);
+  j = await r.json();
+  check("/debug 에 mcp_probe · oauth 상태가 보인다", !!j.mcp_probe && j.oauth.client_id === "gemini" && j.oauth.access_token_present === true, JSON.stringify(j.oauth));
 }
 
 // 11) 없는 경로
