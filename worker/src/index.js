@@ -1401,9 +1401,264 @@ async function mcpOne(msg, request, env) {
   }
 }
 
-async function handleMcp(request, env) {
+// ── MCP OAuth 2.0 (Gemini 앱 «맞춤 앱» 연결) ───────────────────────────────────
+// gemini.google.com › 설정 › 연결된 앱 › 맞춤 앱 추가 는 MCP 서버를 먼저 두드려 보고
+// 401 + WWW-Authenticate(resource_metadata=…) 를 받으면 OAuth 로그인을 시작한다. 동적 클라이언트 등록(DCR)을
+// 지원하지 않으면 화면에서 «추가 설정 자세히 보기» 로 클라이언트 ID · 비밀번호를 직접 넣는다.
+// 우리는 DCR 대신 고정 클라이언트 하나를 쓴다 — client_id=`gemini`, client_secret=`MCP_OAUTH_CLIENT_SECRET`(없으면 GEMINI 슬롯 토큰).
+// access_token 은 GEMINI 슬롯 토큰 그대로다(`FOURAI_TOKEN_GEMINI`). 그래서 Gemini 가 /mcp 에 Bearer 로 붙이면
+// 기존 슬롯 인증(agentForToken)이 gemini 로 알아보고 update_board · remember · browse 가 그대로 된다. 상태 저장 없음.
+const OAUTH_CLIENT_ID_DEFAULT = "gemini";
+const OAUTH_CODE_TTL_S = 600;              // 인가 코드 10분
+const OAUTH_ACCESS_TTL_S = 31536000;       // 1년 — 갱신 토큰은 회전하지 않는다(Google 권고)
+const OAUTH_UA = /(gemini|google|antigravity|aistudio)/i;   // 이 클라이언트가 오면 OAuth 로 안내한다
+
+function oauthClientId(env) { return String(env.MCP_OAUTH_CLIENT_ID || OAUTH_CLIENT_ID_DEFAULT).trim(); }
+function oauthSecret(env) { return env.MCP_OAUTH_CLIENT_SECRET || env.FOURAI_TOKEN_GEMINI || ""; }
+function oauthAccessToken(env) { return env.FOURAI_TOKEN_GEMINI || ""; }
+
+function safeEqual(a, b) {
+  const x = String(a === undefined || a === null ? "" : a);
+  const y = String(b === undefined || b === null ? "" : b);
+  if (!x || !y || x.length !== y.length) return false;
+  let d = 0;
+  for (let i = 0; i < x.length; i++) d |= x.charCodeAt(i) ^ y.charCodeAt(i);
+  return d === 0;
+}
+
+function b64url(data) {
+  const bytes = typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data);
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function hmacSign(secret, data) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return b64url(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(data)));
+}
+
+// 인가 코드는 KV 에 쓰지 않고 서명으로 만든다(hub KV 쓰기 예산을 건드리지 않는다).
+async function oauthIssueCode(env, { redirectUri, codeChallenge, scope }) {
+  const payload = b64url(JSON.stringify({ t: "c", exp: nowSec() + OAUTH_CODE_TTL_S, ru: redirectUri || "", cc: codeChallenge || "", sc: scope || "" }));
+  return `${payload}.${await hmacSign(oauthSecret(env), payload)}`;
+}
+
+async function oauthReadCode(env, code) {
+  const [payload, sig] = String(code || "").split(".");
+  if (!payload || !sig) return null;
+  if (!safeEqual(sig, await hmacSign(oauthSecret(env), payload))) return null;
+  let obj;
+  try { obj = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(payload.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0)))); } catch { return null; }
+  if (!obj || obj.t !== "c" || !(Number(obj.exp) > nowSec())) return null;
+  return obj;
+}
+
+function oauthRedirectAllowed(uri) {
+  if (!uri) return false;
+  try {
+    const u = new URL(uri);
+    if (u.protocol !== "https:") return false;
+    // Gemini 앱의 리다이렉트(https://oauth-redirect.googleusercontent.com/r/<project>) 만 받는다.
+    if (u.hostname === "oauth-redirect.googleusercontent.com") return true;
+    return false;
+  } catch { return false; }
+}
+
+function oauthJsonError(error, description, status = 400, extra = {}) {
+  return new Response(JSON.stringify({ error, error_description: description, ...extra }), {
+    status,
+    headers: { ...CORS_HEADERS, "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+  });
+}
+
+function oauthMetadata(origin) {
+  return {
+    issuer: origin,
+    authorization_endpoint: `${origin}/oauth/authorize`,
+    token_endpoint: `${origin}/oauth/token`,
+    scopes_supported: ["mcp"],
+    response_types_supported: ["code"],
+    response_modes_supported: ["query"],
+    grant_types_supported: ["authorization_code", "refresh_token", "client_credentials"],
+    token_endpoint_auth_methods_supported: ["client_secret_post", "client_secret_basic"],
+    code_challenge_methods_supported: ["S256"],
+    service_documentation: `${HUB_URL}/memory/setup`,
+  };
+}
+
+function oauthProtectedResource(origin) {
+  return {
+    resource: `${origin}/mcp`,
+    authorization_servers: [origin],
+    bearer_methods_supported: ["header"],
+    scopes_supported: ["mcp"],
+    resource_name: "Pickle Fleet Hub — 4-AI MCP",
+    resource_documentation: `${HUB_URL}/memory/setup`,
+  };
+}
+
+// GET /oauth/authorize — 비밀번호 확인은 토큰 교환에서 한다(코드만으로는 아무것도 못 얻는다).
+// 사용자는 자기 Gemini 계정 화면에서 이 서버를 승인하는 중이므로 여기서는 자동 승인하고 곧장 되돌린다.
+async function handleOAuthAuthorize(request, env, url) {
+  if (request.method !== "GET" && request.method !== "POST") return oauthJsonError("invalid_request", "GET 만", 405);
+  const q = url.searchParams;
+  const clientId = q.get("client_id") || "";
+  const redirectUri = q.get("redirect_uri") || "";
+  const state = q.get("state") || "";
+  const responseType = q.get("response_type") || "code";
+  const challenge = q.get("code_challenge") || "";
+  const method = q.get("code_challenge_method") || (challenge ? "S256" : "");
+  const scope = q.get("scope") || "";
+  if (!safeEqual(clientId, oauthClientId(env))) {
+    return oauthJsonError("invalid_client", `client_id 는 '${oauthClientId(env)}' 이다(맞춤 앱 «추가 설정 자세히 보기» 에 넣은 값)`, 400);
+  }
+  if (q.get("client_secret") && !safeEqual(q.get("client_secret"), oauthSecret(env))) {
+    return oauthJsonError("invalid_client", "client_secret 이 다르다", 401);
+  }
+  if (!oauthRedirectAllowed(redirectUri)) {
+    return oauthJsonError("invalid_request", "redirect_uri 는 https://oauth-redirect.googleusercontent.com/... 만 받는다", 400);
+  }
+  if (responseType !== "code") {
+    return new Response(null, { status: 302, headers: { location: oauthErrorRedirect(redirectUri, "unsupported_response_type", state), "cache-control": "no-store" } });
+  }
+  if (challenge && method !== "S256") {
+    return new Response(null, { status: 302, headers: { location: oauthErrorRedirect(redirectUri, "invalid_request", state), "cache-control": "no-store" } });
+  }
+  const code = await oauthIssueCode(env, { redirectUri, codeChallenge: challenge, scope });
+  const to = new URL(redirectUri);
+  to.searchParams.set("code", code);
+  if (state) to.searchParams.set("state", state);
+  return new Response(null, { status: 302, headers: { location: to.toString(), "cache-control": "no-store" } });
+}
+
+function oauthErrorRedirect(redirectUri, error, state) {
+  try {
+    const u = new URL(redirectUri);
+    u.searchParams.set("error", error);
+    if (state) u.searchParams.set("state", state);
+    return u.toString();
+  } catch { return redirectUri; }
+}
+
+async function oauthParams(request) {
+  const ct = (request.headers.get("content-type") || "").toLowerCase();
+  const raw = await request.text();
+  const out = {};
+  if (ct.includes("application/json")) {
+    try {
+      const j = JSON.parse(raw || "{}");
+      if (j && typeof j === "object") for (const [k, v] of Object.entries(j)) if (typeof v === "string" || typeof v === "number") out[k] = String(v);
+    } catch { /* 빈 본문 */ }
+    return out;
+  }
+  for (const [k, v] of new URLSearchParams(raw)) out[k] = v;
+  return out;
+}
+
+function basicClientAuth(header) {
+  const m = /^Basic\s+(.+)$/i.exec(header || "");
+  if (!m) return null;
+  try {
+    const dec = atob(m[1].trim());
+    const i = dec.indexOf(":");
+    if (i < 0) return null;
+    return [decodeURIComponent(dec.slice(0, i)), decodeURIComponent(dec.slice(i + 1))];
+  } catch { return null; }
+}
+
+// POST /oauth/token — authorization_code(PKCE S256) · refresh_token · client_credentials 셋 다 지원.
+async function handleOAuthToken(request, env) {
+  if (request.method !== "POST") return oauthJsonError("invalid_request", "POST 만", 405);
+  const body = await oauthParams(request);
+  const basic = basicClientAuth(request.headers.get("authorization"));
+  const clientId = body.client_id || (basic ? basic[0] : "");
+  const secret = body.client_secret || (basic ? basic[1] : "");
+  if (!safeEqual(clientId, oauthClientId(env)) || !safeEqual(secret, oauthSecret(env))) {
+    const res = oauthJsonError("invalid_client", "client_id · client_secret 이 다르다", 401);
+    res.headers.set("www-authenticate", `Basic realm="pickle-fleet-hub"`);
+    return res;
+  }
+  const grant = String(body.grant_type || "authorization_code");
+  const access = oauthAccessToken(env);
+  if (!access) return oauthJsonError("server_error", "이 서버에 GEMINI 슬롯 토큰이 없다(MCP 쓰기도 켜지지 않는다)", 503);
+  const refresh = `rt_${(await hmacSign(oauthSecret(env), "refresh-token")).slice(0, 32)}`;
+  const payload = { access_token: access, token_type: "Bearer", expires_in: OAUTH_ACCESS_TTL_S,
+    refresh_token: refresh, scope: String(body.scope || "mcp") };
+
+  if (grant === "authorization_code") {
+    const code = await oauthReadCode(env, body.code);
+    if (!code) return oauthJsonError("invalid_grant", "code 가 없거나 만료됐다(10분)", 400);
+    if (code.ru && body.redirect_uri && body.redirect_uri !== code.ru) return oauthJsonError("invalid_grant", "redirect_uri 가 코드 발급 때와 다르다", 400);
+    if (code.cc) {   // PKCE S256
+      const verifier = String(body.code_verifier || "");
+      if (!verifier) return oauthJsonError("invalid_grant", "code_verifier 가 필요하다(PKCE)", 400);
+      const digest = b64url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
+      if (!safeEqual(digest, code.cc)) return oauthJsonError("invalid_grant", "code_verifier 가 code_challenge 와 맞지 않는다", 400);
+    }
+    if (code.sc) payload.scope = code.sc;
+    return new Response(JSON.stringify(payload), { status: 200,
+      headers: { ...CORS_HEADERS, "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
+  }
+  if (grant === "refresh_token") {
+    if (body.refresh_token && !safeEqual(body.refresh_token, refresh)) return oauthJsonError("invalid_grant", "refresh_token 이 다르다", 400);
+    return new Response(JSON.stringify(payload), { status: 200,
+      headers: { ...CORS_HEADERS, "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
+  }
+  if (grant === "client_credentials") {
+    return new Response(JSON.stringify({ access_token: access, token_type: "Bearer", expires_in: OAUTH_ACCESS_TTL_S, scope: String(body.scope || "mcp") }), { status: 200,
+      headers: { ...CORS_HEADERS, "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
+  }
+  return oauthJsonError("unsupported_grant_type", `grant_type: ${grant}`, 400);
+}
+
+// MCP 401 — 이 헤더를 보고 클라이언트가 OAuth 를 시작한다(MCP 인증 규격).
+function mcpAuthChallenge(request, extra = {}) {
+  const origin = new URL(request.url).origin;
+  return new Response(JSON.stringify({ error: "unauthorized", message: "OAuth 로 연결한다 — discovery → /oauth/authorize → /oauth/token", ...extra }), {
+    status: 401,
+    headers: { ...CORS_HEADERS, "content-type": "application/json; charset=utf-8", "cache-control": "no-store",
+      "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource", scope="mcp"` },
+  });
+}
+
+function mcpLooksOauth(request, msg) {
+  if (OAUTH_UA.test(request.headers.get("user-agent") || "")) return true;
+  const info = msg && msg.params && msg.params.clientInfo;
+  return !!(info && typeof info.name === "string" && OAUTH_UA.test(info.name));
+}
+
+// arguments.token 으로 슬롯 토큰을 보내는 기존 클라이언트(Claude 웹 커넥터 등)는 그대로 통과시킨다.
+function hasArgToken(msg) {
+  const list = Array.isArray(msg) ? msg : [msg];
+  for (const m of list) {
+    const args = m && m.params && m.params.arguments;
+    if (args && typeof args === "object" && typeof args.token === "string" && args.token.trim()) return true;
+  }
+  return false;
+}
+
+// 어떤 클라이언트가 인증 없이 두드렸는지 남긴다 — 값이 바뀔 때만 쓴다(하루 몇 건). /debug 에서 본다.
+async function noteMcpProbe(env, request, msg) {
+  try {
+    const info = msg && msg.params && msg.params.clientInfo;
+    const probe = { ua: clip(request.headers.get("user-agent") || "", 120),
+      client: clip(info && typeof info.name === "string" ? info.name : "", 60), oauth: mcpLooksOauth(request, msg) };
+    const raw = await env.FLEET_KV.get("4ai:mcp:probe");
+    let prev = null;
+    try { prev = raw ? JSON.parse(raw) : null; } catch { prev = null; }
+    if (prev && prev.ua === probe.ua && prev.client === probe.client && prev.oauth === probe.oauth) return;
+    await kvPut(env, "4ai:mcp:probe", JSON.stringify({ ...probe, at: new Date().toISOString() }), { expirationTtl: 7 * 86400 });
+  } catch { /* 진단용이라 실패해도 넘어간다 */ }
+}
+
+async function handleMcp(request, env, opts = {}) {
   if (request.method === "OPTIONS") return mcpNoContent(204);
   if (request.method === "GET" || request.method === "HEAD") {
+    // 인증 없이 오는 OAuth 클라이언트(Gemini)에게는 401 로 인증 시작을 알린다.
+    if (!opts.public && !(request.headers.get("authorization") || "").trim() &&
+        (opts.strict || OAUTH_UA.test(request.headers.get("user-agent") || ""))) return mcpAuthChallenge(request);
     // 스트림(SSE)이 아닌 안내 JSON — 클라이언트가 GET 으로 두드려도 405 로 막지 않는다.
     return mcpJson({
       ok: true,
@@ -1413,8 +1668,10 @@ async function handleMcp(request, env) {
       protocolVersions: MCP_SUPPORTED,
       methods: ["initialize", "notifications/initialized", "ping", "tools/list", "tools/call"],
       tools: MCP_TOOLS.map((t) => ({ name: t.name, title: t.title, description: clip(t.description, 200) })),
-      auth: { read: "none", "submit_4ai_turn · ack_pickle_inbox · browse · remember · kaggle": "Authorization: Bearer <슬롯 토큰> 또는 arguments.token" },
-      hint: "MCP 클라이언트(Claude 웹 커넥터 · 데스크톱 · Claude Code)에 이 URL 을 Streamable HTTP MCP 서버로 등록한다.",
+      auth: { read: "none", "submit_4ai_turn · ack_pickle_inbox · browse · remember · kaggle · update_board": "Authorization: Bearer <슬롯 토큰> 또는 arguments.token",
+        oauth: { flows: ["authorization_code+PKCE", "client_credentials"], client_id: oauthClientId(env),
+          discovery: ["/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server"], token: "/oauth/token" } },
+      hint: "MCP 클라이언트(Claude 웹 커넥터 · 데스크톱 · Claude Code · Gemini 맞춤 앱)에 이 URL 을 Streamable HTTP MCP 서버로 등록한다.",
     });
   }
   if (request.method === "DELETE") return mcpNoContent(204);
@@ -1424,6 +1681,17 @@ async function handleMcp(request, env) {
   if (raw.length > MCP_MAX) return mcpJson(rpcErr(null, -32600, "request too large"));
   let msg;
   try { msg = JSON.parse(raw); } catch { return mcpJson(rpcErr(null, -32700, "parse error")); }
+  // 인증 없이 오는 OAuth 클라이언트(Gemini 맞춤 앱)에게는 401 + WWW-Authenticate 로 OAuth 를 시작시킨다.
+  // (Claude · ChatGPT · 피클 같은 기존 클라이언트는 그대로 통과 — 읽기는 인증 없이도 된다.)
+  if (!opts.public) {
+    const headerTok = (request.headers.get("authorization") || "").trim();
+    const first = Array.isArray(msg) ? msg[0] : msg;
+    const argTok = hasArgToken(msg);
+    if (!headerTok && !argTok) {
+      await noteMcpProbe(env, request, first);
+      if (opts.strict || mcpLooksOauth(request, first)) return mcpAuthChallenge(request);
+    }
+  }
   if (Array.isArray(msg)) {
     if (msg.length === 0) return mcpJson(rpcErr(null, -32600, "empty batch"));
     const out = [];
@@ -4254,7 +4522,19 @@ async function route(request, env) {
     if (path === "/keepalive") return json({ ts: nowSec(), render: await pingRender(env) });
 
     // ── MCP 원격 서버 ──────────────────────────────────────────────────
-    if (path === "/mcp") return handleMcp(request, env);
+    if (path === "/mcp") return handleMcp(request, env);   // 기존 클라이언트 그대로 + Gemini 는 401 로 OAuth 안내
+    if (path === "/mcp/oauth" || path === "/gemini/mcp") return handleMcp(request, env, { strict: true });   // 늘 OAuth 를 요구
+
+    // ── MCP OAuth (Gemini 맞춤 앱) ─────────────────────────────────────
+    if (path === "/.well-known/oauth-authorization-server" || path.startsWith("/.well-known/oauth-authorization-server/") ||
+        path === "/.well-known/openid-configuration" || path.startsWith("/.well-known/openid-configuration/")) {
+      return json(oauthMetadata(url.origin));
+    }
+    if (path === "/.well-known/oauth-protected-resource" || path.startsWith("/.well-known/oauth-protected-resource/")) {
+      return json(oauthProtectedResource(url.origin));
+    }
+    if (path === "/oauth/authorize") return handleOAuthAuthorize(request, env, url);
+    if (path === "/oauth/token") return handleOAuthToken(request, env);
 
     // ── 원격 브라우저 중계 · 공용 기억 ─────────────────────────────────────
     if (path === "/relay/connect") {
@@ -4424,11 +4704,14 @@ async function route(request, env) {
       const nodesRaw = await env.FLEET_KV.get("nodes");
       const h1Raw = await env.FLEET_KV.get("node:h1");
       const kvList = env.FLEET_KV ? Object.keys(env.FLEET_KV) : null;
+      const probeRaw = await env.FLEET_KV.get("4ai:mcp:probe");
       return json({
         nodesRaw, h1Raw,
         nodesLen: nodesRaw ? nodesRaw.length : null,
         hasKv: !!env.FLEET_KV,
         kvKeys: kvList,
+        mcp_probe: probeRaw ? JSON.parse(probeRaw) : null,
+        oauth: { client_id: oauthClientId(env), secret_present: !!oauthSecret(env), access_token_present: !!oauthAccessToken(env) },
         bindingNames: Object.keys(env),
         tokenPresent: !!env.HUB_TOKEN,
         tokenLen: env.HUB_TOKEN ? env.HUB_TOKEN.length : 0,
@@ -4440,7 +4723,8 @@ async function route(request, env) {
 // 인증 없는 읽기 끝점 — 다른 주소의 앱(피클 미니 앱 · 아이폰 홈 화면 웹앱)이 브라우저에서 바로 읽게 CORS 를 연다.
 // 쿠키 · 인증 헤더는 쓰지 않으므로 * 로 충분하다(쓰기 · 인증 끝점은 그대로).
 const PUBLIC_READ = new Set(["/status", "/4ai/brief", "/4ai/board", "/board", "/4ai/glance", "/4ai/series", "/4ai/dash.json", "/usage", "/4ai/usage",
-  "/4ai/state", "/4ai/history", "/4ai/health", "/memory", "/relay/status", "/last-tick"]);
+  "/4ai/state", "/4ai/history", "/4ai/health", "/memory", "/relay/status", "/last-tick",
+  "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource", "/.well-known/openid-configuration"]);
 
 export default {
   async fetch(request, env) {

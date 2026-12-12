@@ -84,6 +84,24 @@ MCP URL  https://pickle-fleet-hub.watersun79.workers.dev/mcp
 ```
 
 * `GET /mcp` 는 405 대신 서버·도구 안내 JSON 을 준다(클라이언트 호환). CORS `*`.
+
+### Gemini 앱 «맞춤 앱» OAuth (2026-12-12)
+
+Gemini 앱(설정 › 연결된 앱 › 맞춤 앱 추가)은 MCP 서버가 **401 + `WWW-Authenticate: Bearer resource_metadata=…`** 로 답할 때만
+OAuth 로그인을 시작한다. 인증 없이 그냥 200 을 주면 Gemini 는 토큰 없이 도구를 부르고 `update_board` 가 `unauthorized` 가 된다.
+
+| 쓰는 곳 | 값 |
+|---|---|
+| MCP 서버 URL | `https://pickle-fleet-hub.watersun79.workers.dev/mcp` (인증이 계속 안 되면 `/mcp/oauth` — 늘 401 로 안내) |
+| 클라이언트 ID | `MCP_OAUTH_CLIENT_ID`(기본 `gemini`) |
+| 클라이언트 비밀번호 | `MCP_OAUTH_CLIENT_SECRET`(없으면 **GEMINI 슬롯 토큰** = `FOURAI_TOKEN_GEMINI`) |
+
+* discovery: `/.well-known/oauth-protected-resource(/mcp)` · `/.well-known/oauth-authorization-server(/mcp)` · `/.well-known/openid-configuration`
+* `GET /oauth/authorize` — state 그대로 돌려줌, redirect 는 `https://oauth-redirect.googleusercontent.com/...` 만, 인가 코드는 HMAC 서명(10분 · KV 쓰기 0)에 PKCE S256 · redirect_uri 결합
+* `POST /oauth/token` — `authorization_code` · `refresh_token`(회전 없음) · `client_credentials`, `client_secret_post` · HTTP Basic 둘 다
+* `access_token` 은 **GEMINI 슬롯 토큰 그대로** — Gemini 가 `/mcp` 에 Bearer 로 붙이면 기존 슬롯 인증(`agentForToken`)이 `gemini` 로 알아본다(추가 저장 없음)
+* 왜 DCR(동적 클라이언트 등록)이 없나: 등록을 열면 아무나 슬롯 토큰을 받아 판에 쓸 수 있다. 대신 고정 클라이언트 + 비밀번호(토큰 교환에서 대조)만 받는다.
+* 진단: 인증 없이 온 클라이언트를 `4ai:mcp:probe`(KV · 값이 바뀔 때만)에 남기고 `GET /debug`(Bearer HUB_TOKEN)에 `mcp_probe` · `oauth` 로 보인다.
 * `submit_4ai_turn` 은 기존 `/4ai/submit` 의 토큰·턴 순서 검증과 PII 치환을 그대로 재사용한다.
 * Claude 웹 커넥터는 커스텀 헤더를 못 넣어서 `arguments.token` 경로를 둔다. 토큰은 응답에 되돌려주지 않는다.
 * 등록 방법·실측 검증 결과는 [DEPLOYED.md](DEPLOYED.md).
