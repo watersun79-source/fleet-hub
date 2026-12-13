@@ -128,6 +128,31 @@ rep('el("button", "card ai tap"', 'el("div", "card ai tap"')
 rep('el("button", "sc tap")', 'el("div", "sc tap")', 2)
 rep('render(g); tick();', 'render(g); tick(); fitFill();')
 rep('function getJSON(u) { return fetch(u, {', 'function getJSON(u) { return fetch(String(u).charAt(0) === "/" ? hubURL(u) : u, {')
+# 2026-12-12 09:33 사용자(피클 앱 실제 화면 · 판 T4): ① AI 반지 남음 → 사용(쓴 %) ② 글이 오른쪽으로 넘침 → 카드 안에서 말줄임 · 가로 스크롤 금지
+# ③ 결론 카드: 확정 · 미검증 수를 '결론 … 7/9' 머리줄로, 아래 막대 · 범례 삭제 ④ 칸 간격 · 안쪽 여백 통일(12px 14px), 상태 칩 높이 20px 고정
+rep('  function quotaRing(a, size, w) { var l = leftOf(a); return ring(l === null ? 0 : l, a.color, size, w, l === null ? "?" : l + "%", l === null ? "미확인" : "남음"); }',
+    '  function usedOf(a) { return a.ring === null || a.ring === undefined ? null : Math.max(0, Math.min(100, Math.round(a.ring))); }\n'
+    '  function quotaRing(a, size, w) { var u = usedOf(a); return ring(u === null ? 0 : u, a.color, size, w, u === null ? "?" : u + "%", u === null ? "미확인" : "사용"); }')
+rep('(leftOf(aW) === null ? "" : " " + leftOf(aW) + "% 남음")', '(usedOf(aW) === null ? "" : " " + usedOf(aW) + "% 사용")')
+rep('" · 남은 한도 " + (leftOf(a) === null ? "확인 안 됨" : leftOf(a) + "%")', '" · 한도 사용 " + (usedOf(a) === null ? "확인 안 됨" : usedOf(a) + "%")')
+rep('      add(rv, el("span", "rk", "결론"), rbig);',
+    '      add(rv, el("span", "rk", "결론"), el("span", "rcn", "확정 " + (ct.confirmed || 0) + " · 미검증 " + (ct.unverified || 0) + (ct.conflicts ? " · 충돌 " + ct.conflicts : "")), rbig);')
+rep('      if (trd.length > 1) rv.appendChild(spark(trd, 140, 26, R.reward_max || 9));\n', '')
+rep('      res.appendChild(segbar(ct));\n', '')
+T4 = """
+/* T4(12-12): 결론 머리줄 = 결론 · 확정/미검증 수 · 점수 · 등급 */
+.rv .rcn{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;font-weight:500;color:var(--ink2)}
+.rv .rbig,.rv>.st{flex:none}
+/* T4: 넘침 — 칸 밖으로 안 나가게, 화면 가로 스크롤 없게 */
+html,body{max-width:100%;overflow-x:hidden}.row2>*,.card,.jobb{min-width:0;max-width:100%;overflow:hidden}
+.ai .ln,.ai .rs,.ai .pg>span:last-child,.l1 span,.l2 span,.res .q,#tcell .tl1>span:last-child,.sc .v{overflow:hidden;text-overflow:ellipsis}
+/* T4: 칸 간격 · 안쪽 여백 통일 — 카드 안 12px 14px, 카드 사이 위아래 · 좌우 같은 간격 */
+.card.ai,.card.tile,#srvs.tile.card,.jobb,.card.res{padding:12px 14px}
+.row2{gap:calc(8px + var(--xg,0px))}header,.row2,.card.job{margin-bottom:calc(8px + var(--xg,0px))}
+/* T4: 상태 칩 높이 20px 고정 */
+.st,.chip{height:20px;line-height:20px;padding-top:0!important;padding-bottom:0!important;box-sizing:border-box}
+</style>"""
+i = s.index("</style>"); s = s[:i] + T4[:-len("</style>")] + s[i:]
 if len(sys.argv) > 3 and sys.argv[3] == "preview":
     j = open(sys.argv[4], encoding="utf-8").read()
     pk_css = re.search(r"const PK_CSS = `(.*?)`;", j, re.S).group(1); pk_html = re.search(r"const PK_HTML = `(.*?)`;", j, re.S).group(1)

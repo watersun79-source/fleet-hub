@@ -341,6 +341,18 @@ html,body{overflow-x:hidden}.card{overflow:hidden}.card>*,.jobb>*,.res>*{min-wid
 body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} /* 누르는 서브 화면은 다음 단계 */
 #diag{position:fixed;z-index:7;left:12px;right:12px;top:38%;margin:0;padding:10px 12px;border-radius:12px;background:var(--card);color:var(--ink);font:12px/1.45 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all;box-shadow:0 1px 6px rgba(0,0,0,.12)}
 #err{position:fixed;z-index:6;left:0;right:0;bottom:calc(var(--rb,62px) + 2px);width:max-content;max-width:calc(100% - 24px);margin:0 auto;padding:3px 10px;border-radius:10px;background:var(--card);box-shadow:0 1px 4px rgba(0,0,0,.14)}
+
+/* T4(12-12): 결론 머리줄 = 결론 · 확정/미검증 수 · 점수 · 등급 */
+.rv .rcn{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;font-weight:500;color:var(--ink2)}
+.rv .rbig,.rv>.st{flex:none}
+/* T4: 넘침 — 칸 밖으로 안 나가게, 화면 가로 스크롤 없게 */
+html,body{max-width:100%;overflow-x:hidden}.row2>*,.card,.jobb{min-width:0;max-width:100%;overflow:hidden}
+.ai .ln,.ai .rs,.ai .pg>span:last-child,.l1 span,.l2 span,.res .q,#tcell .tl1>span:last-child,.sc .v{overflow:hidden;text-overflow:ellipsis}
+/* T4: 칸 간격 · 안쪽 여백 통일 — 카드 안 12px 14px, 카드 사이 위아래 · 좌우 같은 간격 */
+.card.ai,.card.tile,#srvs.tile.card,.jobb,.card.res{padding:12px 14px}
+.row2{gap:calc(8px + var(--xg,0px))}header,.row2,.card.job{margin-bottom:calc(8px + var(--xg,0px))}
+/* T4: 상태 칩 높이 20px 고정 */
+.st,.chip{height:20px;line-height:20px;padding-top:0!important;padding-bottom:0!important;box-sizing:border-box}
 </style>
 </head>
 <body>
@@ -530,7 +542,8 @@ body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} 
   function av(id, off) { var a = el("span", "av" + (String(MONO[id] || "").length > 2 ? " s" : "") + (off ? " off" : ""), MONO[id] || "?"); a.setAttribute("aria-hidden", "true"); return a; }
   function leftOf(a) { return a.ring === null || a.ring === undefined ? null : Math.max(0, Math.round(100 - a.ring)); }
   // 한도를 못 읽은 AI 는 "?" + "미확인"(예전 "– 모름"은 고장처럼 보였다)
-  function quotaRing(a, size, w) { var l = leftOf(a); return ring(l === null ? 0 : l, a.color, size, w, l === null ? "?" : l + "%", l === null ? "미확인" : "남음"); }
+  function usedOf(a) { return a.ring === null || a.ring === undefined ? null : Math.max(0, Math.min(100, Math.round(a.ring))); }
+  function quotaRing(a, size, w) { var u = usedOf(a); return ring(u === null ? 0 : u, a.color, size, w, u === null ? "?" : u + "%", u === null ? "미확인" : "사용"); }
   // 허브가 주는 짧은 말 중 뜻이 애매한 것 → 쉬운 말(적용 때 Worker REASON_KO 도 같이 바꾼다)
   var PLAIN = { "몫 아낌": "한도 아낌", "중계 쉬기": "잠깐 쉬는 중", "Fire 없음": "실행 칸 없음" };
   function plain(x) { return PLAIN[x] || x; }
@@ -941,7 +954,7 @@ body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} 
     var tk = [T.blocked ? "red" : T.user ? "yellow" : "green", tp];
     // 맨 위 카드 안 2×2 — AI · 서버 / 할 일 · 결론(상태 → 진행 → 결과 순). 누르면 그 시트(AI 는 가장 급한 AI).
     var aW = aBad[0] || aLow[0];
-    if (aW) ai[1].push((NAME[aW.id] || aW.id) + (leftOf(aW) === null ? "" : " " + leftOf(aW) + "% 남음"));
+    if (aW) ai[1].push((NAME[aW.id] || aW.id) + (usedOf(aW) === null ? "" : " " + usedOf(aW) + "% 사용"));
     var items = [
       { c: ai[0], k: "AI", v: ai[1], fn: ai[2] ? function () { openAI(ai[2]); } : null, g: "ai", vd: aBad.length ? "" : aLow.length ? "한도 낮음 " + aLow.length : "모두 여유" },
       { c: srv[0], k: "서버", v: srv[1], fn: openSrv, g: "srv" }, { c: tk[0], k: "할 일", v: tk[1], fn: openTasks, g: "task" }, { c: res[0], k: "결론", v: res[1], fn: openRes, g: "res" }];
@@ -1021,7 +1034,7 @@ body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} 
     (g.ais || []).forEach(function (a) {
       var c = el("div", "card ai tap" + (a.current ? " now" : "")); c.type = "button";
       var tl = twoLines(a);
-      c.setAttribute("aria-label", a.name + (a.id === COND ? " · 지휘자" : "") + " · " + (ST[a.st] || ST.idle)[0] + " · 남은 한도 " + (leftOf(a) === null ? "확인 안 됨" : leftOf(a) + "%") + " · " + tl.join(" · "));
+      c.setAttribute("aria-label", a.name + (a.id === COND ? " · 지휘자" : "") + " · " + (ST[a.st] || ST.idle)[0] + " · 한도 사용 " + (usedOf(a) === null ? "확인 안 됨" : usedOf(a) + "%") + " · " + tl.join(" · "));
       var top = el("span", "top"), meta = el("span", "meta"), nm = el("span", "nm", a.name);
       nm.appendChild(chev());
       // 동그라미 옆 두 줄: 이름 / ↻ 한도가 다시 차는 때
@@ -1114,10 +1127,9 @@ body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} 
       // 첫 줄 = 숫자 하나(iOS 통계 칸처럼): "결론" · 7/9 · 등급(아이콘 + 말) · 최근 회차 점수 추이(회색 선, 지금은 파랑 점)
       var rv = el("span", "rv"), rbig = el("b", "rbig", String(Math.round(Number(R.reward) * 10) / 10)); // 7.482 → 7.5
       rbig.appendChild(el("small", "", "/" + R.reward_max));
-      add(rv, el("span", "rk", "결론"), rbig);
+      add(rv, el("span", "rk", "결론"), el("span", "rcn", "확정 " + (ct.confirmed || 0) + " · 미검증 " + (ct.unverified || 0) + (ct.conflicts ? " · 충돌 " + ct.conflicts : "")), rbig);
       if (gd) { var gc = el("span", "st"); add(gc, icon(gd[1], true), document.createTextNode(gd[0])); rv.appendChild(gc); }
       var trd = Array.isArray(R.trend) ? R.trend : [];
-      if (trd.length > 1) rv.appendChild(spark(trd, 140, 26, R.reward_max || 9));
       rv.appendChild(chev());
       res.appendChild(rv);
       var cf0 = Array.isArray(R.confirmed) ? R.confirmed : [];
@@ -1126,7 +1138,6 @@ body *{pointer-events:none!important;-webkit-user-select:none;user-select:none} 
       } else {
         var l0 = el("span", "l1"); l0.appendChild(el("span", "", "확정된 결론 없음")); res.appendChild(l0);
       }
-      res.appendChild(segbar(ct));
       res.setAttribute("aria-label", "결론 " + agoText(R.ago_s) + (trd.length > 1 ? " · 최근 " + trd.length + "회 점수 " + trd.join(", ") : "") + (gd ? " · " + gd[0] + " " + R.reward + "/" + R.reward_max : "") + " · " + cf0.join(" · ") +
         " · 확정 " + (ct.confirmed || 0) + " 미검증 " + (ct.unverified || 0) + " 충돌 " + (ct.conflicts || 0));
     } else {
