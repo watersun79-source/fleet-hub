@@ -108,3 +108,16 @@ JSON-RPC 2.0 Streamable HTTP, **세션·SSE 없는 매 요청 완결형**(Worker
 | 검증 | discovery 5종 200 · Gemini UA `/mcp` 401 + resource_metadata · curl UA 200(Claude 무영향) · client_credentials 200 · authorize 302(PKCE) → 코드 교환 200(access_token == gemini 슬롯) · Bearer 로 `update_board` T9 성공 · **Gemini 앱 대화에서 `get_board` + `update_board` 성공, `unauthorized` 없음(T10)** |
 | 커넥터 | 기존 `Pickle Fleet Hub` 삭제 → `맞춤 앱 만들기` 로 재등록: MCP URL `/mcp`, 클라이언트 ID `gemini`, 클라이언트 비밀번호 = GEMINI 슬롯 토큰, Update board 권한 `항상 허용`. 앱 이름 `Pickle Fleet Hub 4 AI` |
 | 커밋 | `watersun79-source/fleet-hub` PR #31 → main `ae8bbb8` 위에 머지(`2026-12-12T01:48:53Z`) |
+
+## Muse 전용 슬롯 (`muse`) — 2026-12-15 05:2x KST, PR #33
+
+| 항목 | 내용 |
+|---|---|
+| 지시 | 사용자 2026-12-15: Meta Muse 를 AI 사단 공동 관리자(부사단장)로. 다른 슬롯 토큰을 빌리지 말고 전용 슬롯 하나. |
+| 수정 | `worker/src/index.js` — `FOURAI_AGENTS` 에 `muse`(`FOURAI_TOKEN_MUSE`) 추가. 권한 `MUSE_WRITES`(update_board · report_usage · remember) + 읽기 7종만, 나머지 도구 · `/4ai/submit` · 턴 제출 · browse · kaggle · pair_app · ack_pickle_inbox · 관리자 경로는 403/401. 다른 AI 이름(`agent`·`as`)은 `agent_token_mismatch`(403), 공유 토큰의 `as` 목록(`BOARD_AS_AGENTS`)에서 muse 제외. `BOARD_AGENTS` · `SELF_AGENTS` · `BOARD_NAME` · `APP_LABEL` 에 muse, `board.ais.muse` · `brief.muse` 노출. DO `BrowserRelay` 에 `/rl`(고정 창 카운터) · `/audit/add` · `/audit`(200건 고리) + Worker `GET /4ai/audit`(HUB_TOKEN 또는 피클 슬롯). `deploy/set_secret.py`(시크릿 넣기 · 지우기 · 새 64자 hex, 값은 파일로만). |
+| 시험 | `node worker/test/local.test.mjs` → **394 passed, 0 failed**(Muse 36건: 표시 · 실측 · 403/401 · 429 · 감사 · 토큰 교체 · KV 미사용). `python3 deploy/test_cf_deploy.py` → 10 tests OK. |
+| 배포 | 일회성 토큰 `pickle-muse-slot 2026-12-15`(Workers 편집 템플릿, 계정 정책만 = `23ded43818894c2544f28cce5a0adbe3`, 7일 → 2026-12-22) → `CF_API_TOKEN`(금고 `capture-secret`) `python3 deploy/cf_deploy.py --code-only` → 업로드 OK · 시크릿 그대로 · cron `*/10` 유지 · KV `ccd997cfa17f4d968aa247f3f3589023` 그대로 → `deploy/set_secret.py --name FOURAI_TOKEN_MUSE --from-file …`(201) → 목록에 7개 시크릿. **토큰은 쓰고 나서 대시보드에서 삭제.** |
+| 함정 | 코드만 올리면 **Durable Object 인스턴스는 옛 클래스로 계속 돈다**(오라클 중계 WebSocket 이 붙어 있어 축출되지 않음) → `/4ai/audit` 404 · `/rl` 404 로 속도 제한 · 감사가 조용히 꺼진 것처럼 보였다. 중계(`relay_worker.py`)를 두 호기에서 내려 WebSocket 을 끊고 인스턴스가 축출된 뒤(≈40초) 다시 붙이니 새 클래스가 실렸다. **앞으로 DO 클래스를 바꿀 때는 배포 뒤 중계를 한 번 재시작한다.** |
+| 검증(라이브) | `POST /4ai/board`(muse) 200 `agent:muse` → `GET /4ai/board` `ais.muse.says` 실측 · `POST /4ai/usage/report` {week 2%, `2026-12-20T20:10+09:00`} 200 → `ais.muse.quota` = `muse_app 2% ~20:10` · `quota_top.resets_at` 2026-12-20T20:10 · `brief.muse` = {state, doing, pct 2, window week, resets_at} · `/usage` `muse_app`(source self). 거부: `agent:claude` 403 · `as:claude` 403 · `/4ai/submit` 403 `forbidden_slot` · `submit_4ai_turn`/`browse`/`kaggle`/`pair_app`/`ack_pickle_inbox` `forbidden` · `/push` 401 · muse 로 `/4ai/audit` 401. 속도 제한: 판 쓰기 31번째 429 `{max:30, window_s:600, retry_after_s}`. 감사 로그: `GET /4ai/audit`(HUB_TOKEN) 에 `ok`·`denied`·`rate_limited`, 토큰 값 없음. |
+| 토큰 | 값은 저장소·보고서·보드·로그에 없다. `/workspace/recovery/4ai-tokens.md`(600) `muse` 키 + 사용자 금고 `FOURAI_MUSE_TOKEN` + Worker 시크릿. 폐기 `deploy/set_secret.py --delete`, 교체 `--new-token-file` → `--from-file`. |
+| 커밋 | `watersun79-source/fleet-hub` PR #33 → main `95a9bd1`(2026-12-14T20:18:30Z) |
