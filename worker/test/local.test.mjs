@@ -1522,6 +1522,169 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   check("/debug 에 mcp_probe · oauth 상태가 보인다", !!j.mcp_probe && j.oauth.client_id === "gemini" && j.oauth.access_token_present === true, JSON.stringify(j.oauth));
 }
 
+// 15) Muse 전용 슬롯 — 공동 관리자지만 쓰기는 판 · 사용량 · 기억 세 가지뿐(2026-12-15)
+{
+  class MSock {
+    constructor() { this.att = null; this.closed = false; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att; }
+    send() {}
+    close() { this.closed = true; }
+  }
+  function museDoState() {
+    const m = new Map();
+    const sockets = [];
+    return {
+      _m: m, _sockets: sockets,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list({ prefix = "" } = {}) { return new Map([...m.entries()].filter(([k]) => k.startsWith(prefix)).sort()); },
+      },
+      acceptWebSocket(ws) { sockets.push(ws); },
+      getWebSockets() { return sockets.filter((w) => !w.closed); },
+      setWebSocketAutoResponse() {},
+    };
+  }
+  const MST = museDoState();
+  const mrelay = new BrowserRelay(MST, {});
+  const MUSE = "muse-slot-token-2026-12-15-aaaaaaaaaaaaaaaa";
+  const menv = {
+    FLEET_KV: makeKV(), HUB_TOKEN: "test-token-123", RENDER_URL: "", FOURAI_TOKEN_MUSE: MUSE,
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (input, init) => mrelay.fetch(new Request(input, init)) }) },
+  };
+  const MH = (extra = {}) => ({ ...MCPH, authorization: "Bearer " + MUSE, ...extra });
+  const mcall = async (name, args) => {
+    const res = await worker.fetch(new Request(base + "/mcp", { method: "POST", headers: MH(),
+      body: JSON.stringify(rpc(1200, "tools/call", { name, arguments: args || {} })) }), menv);
+    return (await res.json()).result;
+  };
+  const mboard = async (body) => {
+    const res = await worker.fetch(new Request(base + "/4ai/board", { method: "POST", headers: { authorization: "Bearer " + MUSE },
+      body: JSON.stringify(body) }), menv);
+    return { status: res.status, json: await res.clone().json().catch(() => ({})) , res };
+  };
+
+  // 15-1) 시크릿이 없으면 토큰도 없는 것 — 폐기·교체는 값만 바꾸면 된다
+  const noMuse = { FLEET_KV: makeKV(), HUB_TOKEN: "x", RENDER_URL: "" };
+  let res = await worker.fetch(new Request(base + "/4ai/board", { method: "POST", headers: { authorization: "Bearer " + MUSE },
+    body: JSON.stringify({ action: "status", doing: "시험" }) }), noMuse);
+  check("muse 시크릿 없으면 401(폐기 = 값 비움)", res.status === 401, `got ${res.status}`);
+
+  // 15-2) 판 쓰기(status) — ais.muse 에 그대로 보인다
+  let out = await mboard({ action: "status", doing: "매시 정각 허브 검수", state: "working" });
+  check("muse board status 200", out.status === 200 && out.json.ok === true && out.json.agent === "muse", JSON.stringify(out.json));
+  let r2 = await worker.fetch(new Request(base + "/4ai/board"), menv);
+  let bj = await r2.json();
+  check("board.ais.muse: 스스로 알린 한 줄", bj.ais && bj.ais.muse && bj.ais.muse.says &&
+    bj.ais.muse.says.doing === "매시 정각 허브 검수" && bj.ais.muse.says.state === "working" && bj.ais.muse.says.stale === false,
+    JSON.stringify(bj.ais && bj.ais.muse));
+
+  // 15-3) 사용량 실측 — 주간 창 2% · 2026-12-20 20:10 KST 초기화
+  out = await mboard({});
+  res = await worker.fetch(new Request(base + "/4ai/usage/report", { method: "POST", headers: { authorization: "Bearer " + MUSE },
+    body: JSON.stringify({ pct: 2, windows: [{ name: "week", pct: 2, resets_at: "2026-12-20T20:10:00+09:00" }], note: "첫 실측" }) }), menv);
+  let uj = await res.json();
+  check("muse POST /4ai/usage/report 저장", res.status === 200 && uj.ok === true && uj.agent === "muse" && uj.stored === true && uj.pct === 2, JSON.stringify(uj));
+  r2 = await worker.fetch(new Request(base + "/4ai/board"), menv);
+  bj = await r2.json();
+  const mq = (bj.ais.muse && bj.ais.muse.quota) || [];
+  check("board.ais.muse 사용량 실측(주간 2% · 초기화 20:10)", mq[0] === "muse_app 2% ~20:10", JSON.stringify(mq));
+  check("board.ais.muse quota_top", bj.ais.muse.quota_top && bj.ais.muse.quota_top.pct === 2 &&
+    String(bj.ais.muse.quota_top.resets_at).startsWith("2026-12-20T20:10"), JSON.stringify(bj.ais.muse.quota_top));
+  r2 = await worker.fetch(new Request(base + "/usage"), menv);
+  uj = await r2.json();
+  check("/usage 에 muse 주간 사용량(source:self)", uj.ai.some((x) => x.id === "muse_app" && x.who === "muse" && x.pct === 2 && x.source === "self"),
+    JSON.stringify(uj.ai.filter((x) => x.who === "muse")));
+  r2 = await worker.fetch(new Request(base + "/4ai/brief"), menv);
+  bj = await r2.json();
+  check("brief.muse — 한 줄 · 실측 %", bj.muse && bj.muse.doing === "매시 정각 허브 검수" && bj.muse.pct === 2, JSON.stringify(bj.muse));
+  r2 = await worker.fetch(new Request(base + "/4ai/board?format=md"), menv);
+  const md = await r2.text();
+  check("board 마크다운에 뮤즈(Muse) 줄", md.includes("- 뮤즈(Muse):") && md.includes("말: 작업 중 — 매시 정각 허브 검수"), md.slice(0, 400));
+
+  // 15-4) 할 일 add · update — owner me 는 muse 가 된다
+  out = await mboard({ action: "add", title: "정각 검수 결과 정리", owner: "me" });
+  const tid = out.json.id;
+  check("muse add(owner me → muse)", out.status === 200 && out.json.task && out.json.task.owner === "muse", JSON.stringify(out.json));
+  out = await mboard({ action: "update", id: tid, state: "done", note: "검수 마침" });
+  check("muse update(done)", out.status === 200 && out.json.task.state === "done" && out.json.task.log.slice(-1)[0].by === "muse", JSON.stringify(out.json));
+
+  // 15-5) 다른 AI 이름으로 쓰기 → 403
+  out = await mboard({ action: "status", doing: "남의 이름", agent: "claude" });
+  check("muse → agent:claude 403", out.status === 403 && out.json.error === "agent_token_mismatch", JSON.stringify(out.json));
+  let o2 = await mcall("update_board", { action: "status", doing: "남의 이름", as: "claude" });
+  check("muse update_board as:claude 403", o2.isError === true && o2.structuredContent.error === "agent_token_mismatch", JSON.stringify(o2).slice(0, 240));
+  o2 = await mcall("update_board", { action: "status", doing: "남의 이름", token: "agent-claude-1" });
+  check("muse 토큰 + 남의 슬롯 토큰은 muse 로(남의 이름 아님)", !o2.isError && o2.structuredContent.agent === "muse", JSON.stringify(o2).slice(0, 200));
+
+  // 15-6) 관리자 · 슬롯 기능은 막힌다
+  o2 = await mcall("submit_4ai_turn", { claims: [{ key: "a", text: "x" }] });
+  check("muse 턴 제출 403(forbidden)", o2.isError === true && o2.structuredContent.error === "forbidden", JSON.stringify(o2).slice(0, 200));
+  res = await worker.fetch(new Request(base + "/4ai/submit", { method: "POST", headers: { authorization: "Bearer " + MUSE },
+    body: JSON.stringify({ claims: [{ key: "a", text: "x" }] }) }), menv);
+  check("muse POST /4ai/submit 403", res.status === 403 && (await res.json()).error === "forbidden_slot");
+  for (const t of ["browse", "kaggle", "pair_app"]) {
+    o2 = await mcall(t, t === "browse" ? { url: "https://static.test/a" } : {});
+    check(`muse ${t} 거부`, o2.isError === true && (o2.structuredContent.error === "forbidden" || String(o2.content[0].text).includes("forbidden")), JSON.stringify(o2).slice(0, 200));
+  }
+  o2 = await mcall("ack_pickle_inbox", { node: "h1", seq: 1 });
+  check("muse 피클 인수인계 거부", o2.isError === true && o2.structuredContent.error === "forbidden");
+  res = await worker.fetch(new Request(base + "/push", { method: "POST", headers: { authorization: "Bearer " + MUSE }, body: "{}" }), menv);
+  check("muse /push(관리자) 401", res.status === 401, `got ${res.status}`);
+  res = await worker.fetch(new Request(base + "/4ai/audit", { headers: { authorization: "Bearer " + MUSE } }), menv);
+  check("muse 감사 로그 열람 불가", res.status === 401, `got ${res.status}`);
+  o2 = await mcall("remember", { text: "Muse 슬롯 시험 메모", type: "state" });
+  check("muse remember 허용", !o2.isError && o2.structuredContent.ok === true, JSON.stringify(o2).slice(0, 200));
+  o2 = await mcall("get_board", { format: "json" });
+  check("muse 읽기(get_board) 허용", !o2.isError && o2.structuredContent.ais.muse, JSON.stringify(o2).slice(0, 160));
+
+  // 15-7) 쓰기 속도 제한 — 10분에 30번
+  let limited = null;
+  for (let i = 0; i < 40; i++) {
+    const rr = await mboard({ action: "status", doing: "도배 " + i });
+    if (rr.status === 429) { limited = rr; break; }
+  }
+  check("muse 판 쓰기 속도 제한 429", !!limited && limited.json.error === "rate_limited" && limited.json.retry_after_s > 0,
+    JSON.stringify(limited && limited.json));
+  // 사용량 알림도 1시간에 20번
+  let uLimited = null;
+  for (let i = 0; i < 25; i++) {
+    const rr = await worker.fetch(new Request(base + "/4ai/usage/report", { method: "POST", headers: { authorization: "Bearer " + MUSE },
+      body: JSON.stringify({ pct: 2 + i * 4 }) }), menv);
+    if (rr.status === 429) { uLimited = await rr.json(); break; }
+  }
+  check("muse 사용량 알림 속도 제한 429", !!uLimited && uLimited.error === "rate_limited", JSON.stringify(uLimited));
+
+  // 15-8) 감사 로그 — 누가 무엇을 어떻게 했는지만, 토큰 값은 없다
+  res = await worker.fetch(new Request(base + "/4ai/audit?limit=200", { headers: { authorization: "Bearer test-token-123" } }), menv);
+  const au = await res.json();
+  check("감사 로그 HUB_TOKEN 으로 읽힘", res.status === 200 && au.ok === true && Array.isArray(au.entries) && au.entries.length > 0, JSON.stringify(au).slice(0, 200));
+  const mine = au.entries.filter((x) => x.agent === "muse");
+  check("감사 로그: muse ok · denied · rate_limited 모두", mine.some((x) => x.outcome === "ok") &&
+    mine.some((x) => x.outcome === "denied") && mine.some((x) => x.outcome === "rate_limited"),
+    JSON.stringify(mine.slice(0, 3)));
+  check("감사 로그에 토큰 값이 없다", !JSON.stringify(au).includes(MUSE));
+  res = await worker.fetch(new Request(base + "/4ai/audit"), menv);
+  check("감사 로그 무토큰 401", res.status === 401);
+
+  // 15-9) 토큰 교체 — 값만 바꾸면 옛 토큰은 바로 죽는다
+  const NEWM = "muse-slot-token-rotated-bbbbbbbbbbbbbbbbbbbb";
+  const rotEnv = { ...menv, FOURAI_TOKEN_MUSE: NEWM,
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (input, init) => new BrowserRelay(museDoState(), {}).fetch(new Request(input, init)) }) } };
+  res = await worker.fetch(new Request(base + "/4ai/board", { method: "POST", headers: { authorization: "Bearer " + MUSE },
+    body: JSON.stringify({ action: "status", doing: "옛 토큰" }) }), rotEnv);
+  check("교체 뒤 옛 muse 토큰 401", res.status === 401, `got ${res.status}`);
+  res = await worker.fetch(new Request(base + "/4ai/board", { method: "POST", headers: { authorization: "Bearer " + NEWM },
+    body: JSON.stringify({ action: "status", doing: "새 토큰" }) }), rotEnv);
+  check("교체 뒤 새 muse 토큰 200", res.status === 200, `got ${res.status}`);
+
+  // 15-10) KV 를 아껴 쓴다 — 판 쓰기 · 속도 제한 · 감사 로그는 DO 저장소만
+  check("판 쓰기 · 속도 제한 · 감사 로그는 KV 를 쓰지 않는다", menv.FLEET_KV._m.get("usage:self") !== undefined &&
+    [...menv.FLEET_KV._m.keys()].every((k) => k === "usage:self"), JSON.stringify([...menv.FLEET_KV._m.keys()]));
+}
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);
