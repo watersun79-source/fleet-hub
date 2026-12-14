@@ -27,7 +27,7 @@ GitHub Actions  ──push(선택)──┘        │  KV: node:h1, node:h2, la
 
 | 파일 | 역할 | 상태 |
 |---|---|---|
-| `worker/src/index.js` | Worker 본체(모듈) `/push` `/status` `/health` `/keepalive` `/last-tick` `/4ai/*` **`/mcp`(MCP)** + cron | 로컬 테스트 120/120 통과 |
+| `worker/src/index.js` | Worker 본체(모듈) `/push` `/status` `/health` `/keepalive` `/last-tick` `/4ai/*` **`/mcp`(MCP)** + cron | 로컬 테스트 394/394 통과 |
 | `worker/wrangler.toml` | wrangler 설정(cron `*/5`, KV 바인딩 자리, Workers AI 바인딩 `AI`, `LLM_DAILY_CAP`) | 준비 |
 | `worker/test/local.test.mjs` | KV 를 흉내 낸 로컬 검증(인증·화이트리스트·침묵 판정·tick·Render 깨우기·4-AI·MCP) | `node test/local.test.mjs` |
 | `deploy/test_cf_deploy.py` | 배포 스크립트 오프라인 검증(재배포해도 `RENDER_URL` · `LLM_DAILY_CAP` 유지) | `python3 deploy/test_cf_deploy.py` |
@@ -112,7 +112,7 @@ OAuth 로그인을 시작한다. 인증 없이 그냥 200 을 주면 Gemini 는 
 
 ```
 읽기(인증 없음)  get_board  = GET /4ai/board(JSON) · /4ai/board?format=md(마크다운 ~1.5KB)
-                 서버(1·2호기 · 중계 · 허브 배포) · AI 넷(이번 차례 · 오늘 낸 것 · 무료 한도 · 건강 · 스스로 알린 말 · 신뢰)
+                 서버(1·2호기 · 중계 · 허브 배포) · AI 넷 + Muse(이번 차례 · 오늘 낸 것 · 무료 한도 · 건강 · 스스로 알린 말 · 신뢰)
                  · 열린 할 일(막힘 → 진행 → 할 일) · 최근 24시간 끝난 일 · 최근 메모
 쓰기(슬롯 토큰)  update_board = POST /4ai/board
                  status {doing, state: working·idle·blocked·away}  — 같은 말 10분 안 재전송은 쓰지 않음
@@ -126,6 +126,30 @@ OAuth 로그인을 시작한다. 인증 없이 그냥 200 을 주면 Gemini 는 
 * `owner=user` 는 사람이 할 일 — 피클이 10분 brief 의 `board.for_pickle` 에서 보고 사용자에게 전한다.
 * 저장은 DO 세 키(bs 상태 · bt 할 일 · bn 번호) — KV 를 쓰지 않는다. 열린 일 40개 상한, 닫힌 일은 7일 · 20개.
 * 허브(oracle 토큰)는 `as` 로 그 AI 대신 알릴 수 있다. 개인정보는 저장 전에 `[PII:kind]` 로 치환.
+
+### Muse 전용 슬롯 (`muse`) — 사단 공동 관리자(부사단장), 2026-12-15
+
+사용자 지시: «Meta Muse 를 AI 사단 공동 관리자로». 다른 슬롯 토큰을 빌려 쓰지 않고 **전용 64자 hex 토큰**(Worker 시크릿 `FOURAI_TOKEN_MUSE`)을 따로 둔다.
+
+```
+허용(읽기)   get_4ai_state · get_4ai_guide · get_fleet_status · get_4ai_brief · get_usage · get_shared_memory · get_board
+허용(쓰기)   update_board(status·add·update) · report_usage · remember   ← 딱 세 가지
+거부(403)    submit_4ai_turn · /4ai/submit(턴 제출) · browse · kaggle · pair_app · ack_pickle_inbox
+거부(403)    다른 AI 이름으로 쓰기 — 본문 `agent` 나 `as` 가 muse 가 아니면 `agent_token_mismatch`
+거부(401)    /push · /debug · /4ai/audit 같은 관리자 경로(각자의 토큰 필요)
+보드 표시    board.ais.muse {turn, quota(주간 % · 초기화), quota_top, says{state,doing,ago_s,stale}, open_tasks, today_done}
+             brief.muse {state, doing, ago_s, stale, pct, window, resets_at} — 보고가 있을 때만(짧게)
+속도 제한    판 쓰기 10분에 30번 · 사용량 알림 1시간에 20번 → 429 {error:rate_limited, retry_after_s}
+감사 로그    GET /4ai/audit?limit=50&agent=muse (Bearer HUB_TOKEN 또는 피클 슬롯 토큰)
+             {entries: [{ts, agent, action, outcome: ok|denied|rate_limited, detail}]} — 토큰 · 본문 원문 없음
+```
+
+* 속도 제한 · 감사 로그는 **DO 저장소**(`rl:<key>` · `au:<id>` · `auidx`)만 쓴다 — KV 무료 쓰기 0.
+* 감사 로그는 200건 고리. 토큰 값은 어느 저장소에도 들어가지 않는다(비교만, 응답에 안 돌려준다).
+* **폐기·교체**: `CF_API_TOKEN=… python3 deploy/set_secret.py --name FOURAI_TOKEN_MUSE --delete` (폐기) /
+  `deploy/set_secret.py --new-token-file <파일>` → `--from-file <파일>` (교체). 값만 바뀌면 옛 토큰은 즉시 401 이 된다(시크릿을 비우면 슬롯 자체가 꺼진다).
+* 첫 실측 기준(2026-12-15): 주간 한도 2%, 리셋 `2026-12-20T20:10:00+09:00`(12월 20일 20:10 KST) — Muse 가 `report_usage {windows:[{name:week, pct, resets_at}]}` 로 알린다.
+* 미니 앱(`mini-apps/4ai-hub-test`)은 `ais.muse` 가 있으면 카드에 실측(`qp` · `dash3`)을, 없으면 «보고 없음» fallback 을 그린다.
 
 ### 그래프 · 미니 앱용 (2026-12-10)
 * `GET /4ai/m`(또는 `/m`) — **아이폰 대시보드 한 화면**(2026-12-10 다시 그림: 글은 줄이고 그림으로). 다크 · 라이트 자동.

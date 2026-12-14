@@ -78,7 +78,20 @@ const FOURAI_AGENTS = [
   ["gemini", "FOURAI_TOKEN_GEMINI"],
   ["claude", "FOURAI_TOKEN_CLAUDE"],
   ["pickle", "FOURAI_TOKEN_PICKLE"],
+  ["muse", "FOURAI_TOKEN_MUSE"],     // 2026-12-15 사용자 지시 — Muse 를 사단 공동 관리자(부사단장)로
 ];
+
+// ── 슬롯별 쓰기 권한 ──────────────────────────────────────────────────────────────
+// 2026-12-15 사용자 지시: Muse 는 공동 관리자지만 쓰기는 딱 세 가지 — 협업 판(status·add·update),
+// 사용량 알림(report_usage), 공용 기억 메모(remember). 그 밖의 슬롯 기능(턴 제출 · browse · kaggle ·
+// 페어링 · 피클 인수인계)과 관리자 동작은 403 으로 막는다. 다른 AI 이름으로 쓰는 것도 막는다.
+const MUSE_WRITES = ["update_board", "report_usage", "remember"];
+const MUSE_READS = ["get_4ai_state", "get_4ai_guide", "get_fleet_status", "get_4ai_brief", "get_usage",
+  "get_shared_memory", "get_board"];
+const MUSE_TOOLS = new Set([...MUSE_WRITES, ...MUSE_READS]);
+const MUSE_HINT = "Muse 슬롯은 update_board(판) · report_usage(사용량) · remember(기억) 세 가지 쓰기와 읽기만 할 수 있다.";
+const BOARD_AS_AGENTS = ["chatgpt", "claude", "gemini", "pickle"];   // 공유 토큰이 이름을 빌릴 수 있는 슬롯(muse 제외)
+
 
 function scrubText(s) {
   return String(s)
@@ -107,6 +120,38 @@ function agentForToken(header, env) {
   }
   if (tokenOk(header, env.FOURAI_AGENT_TOKEN)) return "shared";
   return null;
+}
+
+// 요청 하나가 어떤 슬롯으로 왔는지(헤더 → arguments.token 순서). 토큰 값은 돌려주지 않는다.
+function requestAgent(request, args, env) {
+  const headerTok = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+  const argTok = args && typeof args.token === "string" ? args.token.trim() : "";
+  return agentForToken(`Bearer ${headerTok || argTok}`, env);
+}
+
+// Muse 가 부를 수 없는 도구인가 — 읽기 7종 + 쓰기 3종 밖이면 막는다.
+function museBlocked(tool) { return !MUSE_TOOLS.has(String(tool)); }
+
+// ── 쓰기 속도 제한 · 감사 로그 (2026-12-15 Muse 슬롯) ─────────────────────────────
+// 둘 다 Durable Object(BrowserRelay) 저장소에 쓴다 — KV 무료 쓰기(1,000/일)를 건드리지 않고,
+// 여러 isolate 가 떠도 한 곳에서 센다. 중계(RELAY)가 없으면 제한은 건너뛰고 로그만 포기한다(판 쓰기가 먼저 실패한다).
+const RL_BOARD = { max: 30, win: 600 };    // 판 쓰기: 10분에 30번
+const RL_USAGE = { max: 20, win: 3600 };   // 사용량 알림: 1시간에 20번
+
+async function rateLimit(env, key, rule) {
+  if (!env.RELAY) return { ok: true, skipped: "relay_not_deployed" };
+  try {
+    const r = await relayCall(env, "/rl", { key, max: rule.max, win: rule.win });
+    return r && typeof r === "object" ? r : { ok: true, skipped: "relay_bad" };
+  } catch (_) {
+    return { ok: true, skipped: "relay_error" };
+  }
+}
+
+// 감사 로그 — 누가(슬롯) · 무엇을 · 어떻게(ok·denied·rate_limited) 했는지만. 토큰 · 본문 원문은 넣지 않는다.
+async function audit(env, rec) {
+  if (!env.RELAY) return null;
+  try { return await relayCall(env, "/audit/add", rec); } catch (_) { return null; }
 }
 
 async function fouraiQueue(env) {
@@ -207,6 +252,7 @@ function withoutVolatile(obj) {
 async function fouraiSubmit(authHeader, body, env) {
   const who = agentForToken(authHeader, env);
   if (!who) return { status: 401, body: { error: "unauthorized" } };
+  if (who === "muse") return { status: 403, body: { ok: false, error: "forbidden_slot", hint: MUSE_HINT } };
   if (!body || typeof body !== "object") return { status: 400, body: { error: "bad_body" } };
   if (JSON.stringify(body).length > FOURAI_MAX) return { status: 413, body: { error: "body_too_large" } };
   if (who !== "shared" && body.agent && String(body.agent).toLowerCase() !== who) {
@@ -715,7 +761,7 @@ const MCP_TOOLS = [
         title: { type: "string", maxLength: 120, description: "add: 할 일 한 줄" },
         detail: { type: "string", maxLength: 400, description: "add: 자세히(선택)" },
         kind: { type: "string", enum: ["task", "ask"], default: "task", description: "ask = 4-AI 가 같이 풀 질문" },
-        owner: { type: "string", enum: ["me", "chatgpt", "claude", "gemini", "pickle", "oracle", "user", "4ai", "any"] },
+        owner: { type: "string", enum: ["me", "chatgpt", "claude", "gemini", "pickle", "muse", "oracle", "user", "4ai", "any"] },
         id: { type: "string", description: "update: 할 일 번호(T12)" },
         note: { type: "string", maxLength: 400, description: "update: 결과 · 막힌 이유 · 넘기는 말" },
         as: { type: "string", enum: ["chatgpt", "claude", "gemini", "pickle"], description: "공유 토큰을 쓸 때만" },
@@ -861,8 +907,9 @@ function pickleItem(nowMs = Date.now()) {
 const SELF_KEY = "usage:self";
 const SELF_MIN_STEP = 5;
 const SELF_STALE_MS = 24 * 3600 * 1000;
-const SELF_AGENTS = ["pickle", "chatgpt", "claude", "gemini"];
-const APP_LABEL = { pickle: "피클 앱 하루 사용량", chatgpt: "ChatGPT 앱 사용량", claude: "Claude 구독 사용량", gemini: "Gemini 앱 사용량" };
+const SELF_AGENTS = ["pickle", "chatgpt", "claude", "gemini", "muse"];
+const APP_LABEL = { pickle: "피클 앱 하루 사용량", chatgpt: "ChatGPT 앱 사용량", claude: "Claude 구독 사용량",
+  gemini: "Gemini 앱 사용량", muse: "Muse 주간 사용량" };
 // 창(window) 여러 개 — Orca(orca.dev)처럼 5시간 · 주 한도를 따로 보이고 가장 빠른 초기화를 앞에 둔다.
 // Claude Code(2.1.80+) 상태줄 JSON 의 rate_limits{five_hour, seven_day}{used_percentage, resets_at} 를 그대로 받아도 된다.
 const WIN_NAMES = ["5h", "7d", "day", "week", "month"];
@@ -988,7 +1035,14 @@ async function handleUsageReport(request, env) {
   if (!body || typeof body !== "object" || Array.isArray(body)) body = {};
   if (agent === "shared") agent = SELF_AGENTS.includes(String(body.agent || "").toLowerCase()) ? String(body.agent).toLowerCase() : null;
   if (!agent || !SELF_AGENTS.includes(agent)) return json({ ok: false, error: "unauthorized", hint: "Authorization: Bearer <그 AI 의 슬롯 토큰>" }, 401);
+  const rl = await rateLimit(env, "usage:" + agent, RL_USAGE);
+  if (rl.ok === false && rl.error === "rate_limited") {
+    await audit(env, { agent, action: "usage:rate_limited", outcome: "rate_limited", detail: `max ${rl.max}/${rl.window_s}s` });
+    return json({ ok: false, error: "rate_limited", max: rl.max, window_s: rl.window_s, retry_after_s: rl.retry_after_s }, 429);
+  }
   const out = await reportUsage(env, agent, body);
+  await audit(env, { agent, action: "usage:report", outcome: out.status === 200 ? "ok" : "denied",
+    detail: out.status === 200 ? `${out.body.pct}%${out.body.stored ? "" : " (안 씀)"}` : String(out.body.error || "failed").slice(0, 40) });
   return json(out.body, out.status);
 }
 
@@ -1000,7 +1054,14 @@ async function toolReportUsage(args, request, env) {
   if (!agent || !SELF_AGENTS.includes(agent)) {
     return toolResult({ ok: false, error: "unauthorized", hint: "그 AI 의 슬롯 토큰(Authorization 헤더 또는 arguments.token)이 필요하다." }, true);
   }
+  const rl = await rateLimit(env, "usage:" + agent, RL_USAGE);
+  if (rl.ok === false && rl.error === "rate_limited") {
+    await audit(env, { agent, action: "usage:rate_limited", outcome: "rate_limited", detail: `max ${rl.max}/${rl.window_s}s` });
+    return toolResult({ ok: false, error: "rate_limited", max: rl.max, window_s: rl.window_s, retry_after_s: rl.retry_after_s }, true);
+  }
   const out = await reportUsage(env, agent, args);
+  await audit(env, { agent, action: "usage:report", outcome: out.status === 200 ? "ok" : "denied",
+    detail: out.status === 200 ? `${out.body.pct}%${out.body.stored ? "" : " (안 씀)"}` : String(out.body.error || "failed").slice(0, 40) });
   return toolResult({ hub: HUB_URL, ...out.body }, out.status !== 200);
 }
 
@@ -1188,6 +1249,16 @@ async function buildBrief(env, includeDaily = true, preState, preStatus, preBoar
   out.usage_hot = hubHot || appHot.length ? [...appHot, ...(hubHot || [])].slice(0, 4) : null;
   // 협업 판 요약 — 피클 · 사용자 몫(for_pickle)을 따로. 전체는 get_board.
   out.board = boardBrief(board);
+  // Muse(공동 관리자) — 스스로 알린 한 줄 · 실측 사용량. 아직 보고가 없으면 싣지 않는다(brief 는 짧게).
+  const museSays = board && board.status && board.status.muse && typeof board.status.muse === "object" ? board.status.muse : null;
+  const museUse = appItem("muse", (await readSelfUsage(env)).muse, Date.now());
+  if ((museSays && museSays.doing) || museUse.tracked) {
+    const ago = museSays ? Math.max(0, Math.floor(Date.now() / 1000) - (Number(museSays.at) || 0)) : null;
+    out.muse = {
+      ...(museSays && museSays.doing ? { state: museSays.state || null, doing: clip(museSays.doing, 100), ago_s: ago, stale: ago !== null && ago > BOARD_SAYS_STALE_S } : {}),
+      ...(museUse.tracked ? { pct: museUse.pct, ...(museUse.tightest ? { window: museUse.tightest } : {}), ...(museUse.resets_at ? { resets_at: museUse.resets_at } : {}) } : {}),
+    };
+  }
   if (includeDaily) out.daily = hub.daily ?? null;
   return out;
 }
@@ -1326,6 +1397,12 @@ async function toolSubmit4aiTurn(args, request, env) {
 }
 
 async function mcpCallTool(name, args, request, env) {
+  // Muse 슬롯은 읽기 + 세 가지 쓰기만 — 나머지 슬롯 기능과 관리자 동작은 403.
+  const slot = requestAgent(request, args, env);
+  if (slot === "muse" && museBlocked(name)) {
+    await audit(env, { agent: "muse", action: "mcp:" + name, outcome: "denied", detail: "forbidden_tool" });
+    return toolResult({ ok: false, error: "forbidden", tool: name, hub: HUB_URL, hint: MUSE_HINT }, true);
+  }
   switch (name) {
     case "get_4ai_state": return await toolGet4aiState(args, env);
     case "get_4ai_guide": return await toolGet4aiGuide(env);
@@ -1374,6 +1451,7 @@ async function mcpOne(msg, request, env) {
           "모든 AI 무료 한도 · 서버 사용량은 get_usage(70% 넘은 것은 hot) — 많이 쓴 쪽에는 일을 덜 준다. " +
           "피클 앱 사용량은 매일 04:00 KST 초기화 — 피클에게 줄 일은 그 전에 준비해 둔다. " +
           "밖에서 셀 수 없는 내 앱 사용량은 report_usage {pct} 로 알린다(피클은 10분 확인 때 10%p 넘게 오르면 한 번). " +
+          "Muse(공동 관리자 · 슬롯 muse)는 판 · 사용량 · 기억 세 쓰기만 — 서버 관리 · 발송 · 결제는 못 한다. " +
           "웹 확인은 browse(find 로 필요한 줄만) — 원격 브라우저 화면보다 한도를 훨씬 덜 쓴다. " +
           "무거운 일은 직접 하지 말고 나눈다: JS 앱 · 클릭 = browse(mode render, 오라클 Chromium), " +
           "계산 · 학습 · 대량 처리(GPU 포함) = kaggle, 사람이 열어야 하는 노트북(구글 로그인 · 드라이브 · 대화형 GPU) = 코랩 링크 " +
@@ -3250,6 +3328,9 @@ export class BrowserRelay {
       if (url.pathname === "/series") return json(await this.series());
       if (url.pathname === "/series/add") return json(await this.seriesAdd(body || {}));
       if (url.pathname === "/board/post") return json(await this.boardPost(body || {}));
+      if (url.pathname === "/rl") return json(await this.rateLimit(body || {}));
+      if (url.pathname === "/audit/add") return json(await this.auditAdd(body || {}));
+      if (url.pathname === "/audit") return json(await this.auditList(body || {}));
       if (url.pathname === "/pair/new") return json(await this.pairNew(body || {}));
       if (url.pathname === "/pair/claim") return json(await this.pairClaim(body || {}));
       if (url.pathname === "/pair/check") return json(await this.pairCheck(body || {}));
@@ -3456,6 +3537,57 @@ export class BrowserRelay {
       if (n && !n.delivered) pend.push(n);
     }
     if (pend.length) { try { ws.send(JSON.stringify({ type: "memory", notes: pend.slice(-20) })); } catch (_) { /* 다음 hello 에 */ } }
+  }
+
+  // ── 쓰기 속도 제한 — (key, 고정 창) 하나짜리 카운터. 창이 바뀌면 0 부터.
+  // 예: {'key', 'board:muse', max: 30, win: 600} → {ok:true, used:1, max:30, left:29}
+  // 넘으면 {ok:false, error:'rate_limited', retry_after_s}. KV 가 아니라 이 DO 저장소만 쓴다.
+  async rateLimit(body) {
+    const key = String(body.key || "").replace(/[^a-z0-9_:.-]/gi, "").slice(0, 48);
+    const max = clampInt(body.max, 1, 10000, 60);
+    const win = clampInt(body.win, 10, 86400, 600);
+    if (!key) return { ok: false, error: "bad_key" };
+    const t = nowSec();
+    const cur = t - (t % win);
+    const rec = (await this.state.storage.get("rl:" + key)) || { w: 0, n: 0 };
+    const n = rec.w === cur ? Number(rec.n) || 0 : 0;
+    if (n >= max) {
+      return { ok: false, error: "rate_limited", max, window_s: win, used: n, retry_after_s: cur + win - t };
+    }
+    await this.state.storage.put("rl:" + key, { w: cur, n: n + 1 });
+    return { ok: true, used: n + 1, max, left: max - n - 1, window_s: win };
+  }
+
+  // ── 감사 로그 — 슬롯 쓰기 · 거부 · 속도 제한을 200건 고리로 남긴다(키: au:<ts>-<rand>, 색인: auidx).
+  // 토큰 · 본문 원문 · 개인정보는 넣지 않는다(호출하는 쪽이 이미 치환 · 짧게 줄여서 보낸다).
+  async auditAdd(body) {
+    const agent = String(body.agent || "?").replace(/[^a-z0-9_-]/gi, "").slice(0, 12) || "?";
+    const action = String(body.action || "").replace(/[^a-z0-9_:/.-]/gi, "").slice(0, 40) || "?";
+    const outcome = ["ok", "denied", "rate_limited"].includes(body.outcome) ? body.outcome : "ok";
+    const detail = body.detail ? scrubText(String(body.detail)).slice(0, 120) : null;
+    const ts = nowSec();
+    const id = `${String(ts).padStart(10, "0")}-${crypto.randomUUID().slice(0, 6)}`;
+    const rec = { id, ts, agent, action, outcome, ...(detail ? { detail } : {}) };
+    await this.state.storage.put("au:" + id, rec);
+    const idx = (await this.state.storage.get("auidx")) || [];
+    idx.push(id);
+    while (idx.length > AUDIT_KEEP) await this.state.storage.delete("au:" + idx.shift());
+    await this.state.storage.put("auidx", idx);
+    return { ok: true, id, kept: idx.length };
+  }
+
+  async auditList(body) {
+    const limit = clampInt(body.limit, 1, 200, 50);
+    const only = body.agent ? String(body.agent).replace(/[^a-z0-9_-]/gi, "").slice(0, 12) : null;
+    const idx = (await this.state.storage.get("auidx")) || [];
+    const out = [];
+    for (const id of idx.slice(-limit * 2).reverse()) {
+      const r = await this.state.storage.get("au:" + id);
+      if (!r || (only && r.agent !== only)) continue;
+      out.push(r);
+      if (out.length >= limit) break;
+    }
+    return { ok: true, total: idx.length, entries: out };
   }
 
   // ── 24시간 추이: 호기별 한 키(s:h1 · s:h2) ──
@@ -3815,6 +3947,7 @@ function findLines(text, find) {
 
 const BROWSE_HINTS = {
   unauthorized: "슬롯 토큰(arguments.token 또는 Authorization: Bearer)이 필요하다",
+  forbidden: "Muse 슬롯은 협업 판 · 사용량 · 기억 쓰기만 할 수 있다",
   no_worker: "오라클 중계가 붙어 있지 않다 — 1호기 회차(10분)가 relay_worker 를 다시 띄운다. 잠시 뒤 다시",
   relay_not_deployed: "Worker 에 BrowserRelay(Durable Object)가 아직 배포되지 않았다",
   busy: "오라클이 다른 페이지를 여는 중 — 몇 초 뒤 다시",
@@ -3870,6 +4003,10 @@ function relayAgent(request, env, args) {
 }
 
 async function toolBrowse(args, request, env) {
+  if (relayAgent(request, env, args) === "muse") {
+    await audit(env, { agent: "muse", action: "mcp:browse", outcome: "denied", detail: "forbidden_tool" });
+    return browseResult({ ok: false, error: "forbidden" }, args, "");
+  }
   if (!relayAgent(request, env, args)) return browseResult({ ok: false, error: "unauthorized" }, args, "");
   const url = String(args.url || "").trim();
   if (!/^https?:\/\//i.test(url) || url.length > 2000) return browseResult({ ok: false, error: "bad_url" }, args, url);
@@ -3948,10 +4085,13 @@ async function toolRemember(args, request, env) {
   if (!agent) return toolResult({ ok: false, error: "unauthorized", hint: BROWSE_HINTS.unauthorized }, true);
   const res = await relayCall(env, "/note", { text: args.text, type: args.type, agent });
   if (res.ok) res.next = "다른 AI 는 get_shared_memory 로 바로 본다. 피클이 정식 기억(HOT · WARM)에 옮긴다.";
+  await audit(env, { agent, action: "remember", outcome: res.ok ? "ok" : "denied",
+    detail: res.ok ? String(args.type || "note") : String(res.error || "failed").slice(0, 40) });
   return toolResult(res, !res.ok);
 }
 
 async function toolKaggle(args, request, env) {
+  if (relayAgent(request, env, args) === "muse") return toolResult({ ok: false, error: "forbidden", hint: MUSE_HINT }, true);
   if (!relayAgent(request, env, args)) return toolResult({ ok: false, error: "unauthorized", hint: BROWSE_HINTS.unauthorized }, true);
   const action = args.action === "status" ? "status" : "run";
   const body = action === "run"
@@ -3969,8 +4109,9 @@ async function toolKaggle(args, request, env) {
 // DO 저장소 세 키(bs · bt · bn)라 KV 무료 쓰기(1,000/일)를 건드리지 않는다.
 // kind=ask 할 일은 허브가 다음 파이프라인 회차 질문으로 받아 4-AI 가 같이 풀고, 결과를 note 로 단다.
 // owner=user 는 사람이 할 일 — 피클이 brief.board.for_pickle 에서 보고 사용자에게 전한다.
-const BOARD_AGENTS = ["chatgpt", "claude", "gemini", "pickle"];
+const BOARD_AGENTS = ["chatgpt", "claude", "gemini", "pickle", "muse"];
 const BOARD_WRITERS = [...BOARD_AGENTS, "oracle"];
+const AUDIT_KEEP = 200;              // 감사 로그 고리 크기(DO 저장소)
 const BOARD_USER_ADDS = 30;          // 사용자 폰이 하루에 맡길 수 있는 일
 const PAIR_CODE_S = 600;             // 연결 코드 10분
 const PAIR_MAX_TRIES = 5;            // 5번 틀리면 코드를 버린다
@@ -3992,7 +4133,7 @@ const BOARD_DOING = 120;
 const BOARD_LOG = 5;
 const BOARD_NOTES = 3;
 const BOARD_DONE_SHOW_S = 24 * 3600;
-const BOARD_NAME = { chatgpt: "ChatGPT", claude: "Claude", gemini: "Gemini", pickle: "피클", oracle: "허브",
+const BOARD_NAME = { chatgpt: "ChatGPT", claude: "Claude", gemini: "Gemini", pickle: "피클", muse: "뮤즈(Muse)", oracle: "허브",
   user: "사용자", "4ai": "4-AI", any: "누구나" };
 const BOARD_STATE_KO = { todo: "할 일", doing: "진행", blocked: "막힘", done: "끝", dropped: "취소" };
 const BOARD_SAYS_KO = { working: "작업 중", idle: "쉬는 중", blocked: "막힘", away: "자리 비움" };
@@ -4189,6 +4330,8 @@ function glanceWhy(code) {
   }
   return c;
 }
+const GLANCE_AGENTS = ["chatgpt", "claude", "gemini", "pickle"];   // 폰 첫 화면 고리 넷 — muse 는 판 · brief 에만(자리 지킴 · 3KB 안)
+
 // 24시간을 한 시간씩 24칸 — 칸마다 평균(정수), 점이 없으면 null(앱은 끊어 그린다).
 function glanceSpark(pts, col, t) {
   const sum = new Array(GLANCE_HOURS).fill(0);
@@ -4239,7 +4382,7 @@ async function buildGlance(env) {
   if (!why.length && b.doctor && Array.isArray(b.doctor.codes) && b.level !== "ok") {
     why.push(...b.doctor.codes.map(glanceWhy).filter(Boolean).slice(0, 3));
   }
-  const ais = BOARD_AGENTS.map((a) => {
+  const ais = GLANCE_AGENTS.map((a) => {
     const c = b.ais[a] || {};
     const q = c.quota_top;
     const ring = q ? q.pct : null;
@@ -4420,6 +4563,7 @@ async function handlePair(request, env) {
 async function toolPairApp(args, request, env) {
   const who = relayAgent(request, env, args);
   if (!who) return toolResult({ ok: false, error: "unauthorized", hint: BROWSE_HINTS.unauthorized }, true);
+  if (who === "muse") return toolResult({ ok: false, error: "forbidden", hint: MUSE_HINT }, true);
   if (!env.RELAY) return toolResult({ ok: false, error: "relay_not_deployed" }, true);
   const action = ["new", "list", "revoke"].includes(args.action) ? args.action : "new";
   if (action === "list") return toolResult(await relayCall(env, "/pair/list"));
@@ -4434,17 +4578,32 @@ async function boardWrite(request, env, args) {
   if (!who) who = await deviceAgent(request, env);
   if (!who) return { status: 401, body: { ok: false, error: "unauthorized", hint: BROWSE_HINTS.unauthorized } };
   let agent = who;
+  // 다른 AI 이름으로 쓰기 — 자기 토큰으로 남의 이름을 쓰면 거부한다(muse · 일반 슬롯 모두).
+  const claimed = String(args.as || args.agent || "").trim().toLowerCase();
+  if (claimed && claimed !== agent && who !== "shared" && !(who === "oracle" && BOARD_AGENTS.includes(claimed))) {
+    await audit(env, { agent: who, action: "board:deny:" + claimed, outcome: "denied", detail: "agent_token_mismatch" });
+    return { status: 403, body: { ok: false, error: "agent_token_mismatch",
+      hint: `자기 슬롯 토큰으로는 자기 이름(${who})으로만 쓴다.` } };
+  }
   if (who === "shared" || who === "oracle") {
-    if (BOARD_AGENTS.includes(args.as)) agent = args.as;
+    if (BOARD_AS_AGENTS.includes(args.as)) agent = args.as;
     else if (who === "oracle") agent = "oracle";
     else return { status: 400, body: { ok: false, error: "as_required", hint: "공유 토큰은 as(chatgpt·claude·gemini·pickle)를 함께 보낸다" } };
   }
   if (!env.RELAY) return { status: 503, body: { ok: false, error: "relay_not_deployed" } };
+  // 쓰기 속도 제한(슬롯별 · 10분에 30번) — 도배 · 도난 토큰으로 판을 밀지 못하게
+  const rl = await rateLimit(env, "board:" + agent, RL_BOARD);
+  if (rl.ok === false && rl.error === "rate_limited") {
+    await audit(env, { agent, action: "board:rate_limited", outcome: "rate_limited", detail: `max ${rl.max}/${rl.window_s}s` });
+    return { status: 429, body: { ok: false, error: "rate_limited", max: rl.max, window_s: rl.window_s, retry_after_s: rl.retry_after_s } };
+  }
   const body = { agent };
   for (const k of ["action", "state", "doing", "title", "detail", "owner", "kind", "id", "note"]) {
     if (args[k] !== undefined && args[k] !== null) body[k] = typeof args[k] === "string" ? args[k].slice(0, 2000) : args[k];
   }
   const res = await relayCall(env, "/board/post", body);
+  await audit(env, { agent, action: "board:" + String(args.action || "?"), outcome: res.ok ? "ok" : "denied",
+    detail: res.ok ? (args.id ? String(args.id).slice(0, 12) : null) : String(res.error || "failed").slice(0, 60) });
   return { status: res.ok ? 200 : 400, body: res };
 }
 
@@ -4515,6 +4674,17 @@ async function route(request, env) {
       return handleUsageReport(request, env);
     }
     if (path === "/usage" || path === "/4ai/usage") return json(await buildUsage(env, { who: url.searchParams.get("who") }));
+    if (path === "/4ai/audit" || path === "/audit") {
+      // 슬롯 쓰기 감사 로그 — 관리자(HUB_TOKEN) 또는 피클만 읽는다. 토큰 · 본문은 들어 있지 않다.
+      const auth = request.headers.get("authorization") || "";
+      if (!tokenOk(auth, env.HUB_TOKEN) && agentForToken(auth, env) !== "pickle") {
+        return json({ ok: false, error: "unauthorized", hint: "Authorization: Bearer <HUB_TOKEN 또는 피클 슬롯 토큰>" }, 401);
+      }
+      if (!env.RELAY) return json({ ok: false, error: "relay_not_deployed" }, 503);
+      const au = await relayCall(env, "/audit", { limit: clampInt(url.searchParams.get("limit"), 1, 200, 50),
+        agent: url.searchParams.get("agent") || null });
+      return json(au, au.ok ? 200 : 503);
+    }
     if (path === "/push") {
       if (request.method !== "POST") return json({ error: "use POST" }, 405);
       return handlePush(request, env);
