@@ -4227,10 +4227,11 @@ function glanceResult(state, t, hist) {
   };
 }
 
-async function buildGlance(env) {
+async function buildGlance(env, opts = {}) {
+  const light = opts.light === true;   // /4ai/glance/rev — 그래프 · 중계 상태 · 결론 추이는 안 읽는다(10초 폴링용)
   const relayStat = async () => { if (!env.RELAY) return null; try { const r = await relayCall(env, "/status"); return r && r.ok ? r : null; } catch (_) { return null; } };
-  const [state, st, board, series, rst, hist] = await Promise.all([readState(env), buildStatus(env), readBoard(env), readSeries(env), relayStat(),
-    fouraiHistory(env)]);
+  const [state, st, board, series, rst, hist] = await Promise.all([readState(env), buildStatus(env), readBoard(env),
+    light ? Promise.resolve(null) : readSeries(env), light ? Promise.resolve(null) : relayStat(), light ? Promise.resolve(null) : fouraiHistory(env)]);
   const b = await buildBoard(env, { state, status: st, board });
   const t = Math.floor(Date.now() / 1000);
   const pl = state && state.pipeline && typeof state.pipeline === "object" ? state.pipeline : {};
@@ -4293,7 +4294,7 @@ async function buildGlance(env) {
   const user = open.filter((x) => x.owner === "user");
   if (user.length) alerts.push(`사용자 할 일 ${user.length}`);
   const color = GLANCE_COLOR[b.level] || "yellow";
-  return {
+  const out = {
     ok: true, at: b.at, level: b.level, color,
     why: why.length ? why.slice(0, 3).join(" · ") : "모두 정상",
     ais, servers,
@@ -4314,6 +4315,56 @@ async function buildGlance(env) {
     board_ok: b.board_ok, series_ok: !!series,
     more: "/4ai/dash.json",
   };
+  out.rev = await glanceRev(out);
+  return out;
+}
+
+// ── 의미 서명(rev) — 10초 · 1분 폴링이 board 전체 대신 이것만 읽는다(T33·T35 합의안) ──
+// 나이(ago_s) · CPU · 메모리 수치 · 초기화까지 남은 초 · 오늘 몇 번 같은 "흔들리는 값"은 빼고,
+// 알고 있는 상태 · 한 줄 말 · 하는 일 · 차례 · 할 일 · 알림처럼 뜻이 바뀔 때만 값이 변한다.
+// 그래서 ① 같은 뜻이면 304(본문 없음) ② 서버 수치만 움직여도 rev 그대로 ③ 말 · 상태 · 할 일이 바뀌면 새 rev.
+function glanceSemantic(g) {
+  const dots = (g.round && Array.isArray(g.round.dots) ? g.round.dots : []).map((d) => [d.id, d.s, d.why || ""]);
+  return JSON.stringify({
+    level: g.level, color: g.color, why: g.why,
+    ais: (g.ais || []).map((a) => [a.id, a.st, a.ring, a.color, a.current ? 1 : 0, a.line, a.work, a.tasks, a.reset]),
+    round: g.round ? [g.round.progress, g.round.current, g.round.done, g.round.total, g.round.q, g.round.running ? 1 : 0,
+      (g.round.ask || {}).n, dots] : null,
+    tasks: g.tasks ? [g.tasks.open, g.tasks.blocked, g.tasks.user, g.tasks.top] : null,
+    alerts: g.alerts || [],
+    servers: (g.servers || []).map((n) => [n.id, n.ok ? 1 : 0, n.color, n.tests]),
+    board_ok: g.board_ok,
+  });
+}
+
+async function glanceRev(g) {
+  if (!g) return null;
+  const raw = glanceSemantic(g);
+  try {
+    const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw));
+    return Array.from(new Uint8Array(d)).slice(0, 8).map((v) => v.toString(16).padStart(2, "0")).join("");
+  } catch (_) {
+    // crypto 없는 환경 대비 — 같은 입력이면 같은 값(FNV-1a 32bit)
+    let h = 0x811c9dc5;
+    for (let i = 0; i < raw.length; i++) { h ^= raw.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+    return h.toString(16).padStart(8, "0");
+  }
+}
+
+function etagMatches(request, etag, rev) {
+  const inm = request && request.headers ? request.headers.get("if-none-match") : null;
+  if (!inm) return false;
+  return inm.split(",").map((s) => s.trim()).some((s) => s === "*" || s === etag || s === `"${rev}"` || s === rev);
+}
+
+// 같은 뜻이면 304 · ETag 는 `W/"<rev>"` 하나로 통일(중간 캐시 · 폰 앱이 그대로 되돌려 보낸다).
+function jsonEtag(obj, request, rev) {
+  const etag = `W/"${rev}"`;
+  const headers = { etag, "cache-control": "no-store" };
+  if (etagMatches(request, etag, rev)) return new Response(null, { status: 304, headers });
+  const res = json(obj);
+  res.headers.set("etag", etag);
+  return res;
 }
 
 function turnKo(s) {
@@ -4485,7 +4536,16 @@ async function route(request, env) {
       const b = await buildBrief(env, url.searchParams.get("daily") !== "0");
       return json(url.searchParams.get("full") === "1" ? b : compactBrief(b));
     }
-    if (path === "/4ai/glance") return json(await buildGlance(env));
+    if (path === "/4ai/glance") {
+      const g = await buildGlance(env);
+      return jsonEtag(g, request, g.rev);
+    }
+    // 가벼운 의미 서명 — {rev, ts, level} 만. If-None-Match 가 맞으면 304(본문 0).
+    if (path === "/4ai/glance/rev" || path === "/4ai/rev") {
+      const g = await buildGlance(env, { light: true });
+      return jsonEtag({ ok: true, rev: g.rev, ts: Math.floor(Date.now() / 1000), level: g.level, color: g.color,
+        why: g.why, alerts: (g.alerts || []).slice(0, 3) }, request, g.rev);
+    }
     if (path === "/4ai/pair") {
       if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
       return handlePair(request, env);
@@ -4722,7 +4782,7 @@ async function route(request, env) {
 
 // 인증 없는 읽기 끝점 — 다른 주소의 앱(피클 미니 앱 · 아이폰 홈 화면 웹앱)이 브라우저에서 바로 읽게 CORS 를 연다.
 // 쿠키 · 인증 헤더는 쓰지 않으므로 * 로 충분하다(쓰기 · 인증 끝점은 그대로).
-const PUBLIC_READ = new Set(["/status", "/4ai/brief", "/4ai/board", "/board", "/4ai/glance", "/4ai/series", "/4ai/dash.json", "/usage", "/4ai/usage",
+const PUBLIC_READ = new Set(["/status", "/4ai/brief", "/4ai/board", "/board", "/4ai/glance", "/4ai/glance/rev", "/4ai/rev", "/4ai/series", "/4ai/dash.json", "/usage", "/4ai/usage",
   "/4ai/state", "/4ai/history", "/4ai/health", "/memory", "/relay/status", "/last-tick",
   "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource", "/.well-known/openid-configuration"]);
 
