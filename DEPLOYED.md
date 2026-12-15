@@ -121,3 +121,15 @@ JSON-RPC 2.0 Streamable HTTP, **세션·SSE 없는 매 요청 완결형**(Worker
 | 검증(라이브) | `POST /4ai/board`(muse) 200 `agent:muse` → `GET /4ai/board` `ais.muse.says` 실측 · `POST /4ai/usage/report` {week 2%, `2026-12-20T20:10+09:00`} 200 → `ais.muse.quota` = `muse_app 2% ~20:10` · `quota_top.resets_at` 2026-12-20T20:10 · `brief.muse` = {state, doing, pct 2, window week, resets_at} · `/usage` `muse_app`(source self). 거부: `agent:claude` 403 · `as:claude` 403 · `/4ai/submit` 403 `forbidden_slot` · `submit_4ai_turn`/`browse`/`kaggle`/`pair_app`/`ack_pickle_inbox` `forbidden` · `/push` 401 · muse 로 `/4ai/audit` 401. 속도 제한: 판 쓰기 31번째 429 `{max:30, window_s:600, retry_after_s}`. 감사 로그: `GET /4ai/audit`(HUB_TOKEN) 에 `ok`·`denied`·`rate_limited`, 토큰 값 없음. |
 | 토큰 | 값은 저장소·보고서·보드·로그에 없다. `/workspace/recovery/4ai-tokens.md`(600) `muse` 키 + 사용자 금고 `FOURAI_MUSE_TOKEN` + Worker 시크릿. 폐기 `deploy/set_secret.py --delete`, 교체 `--new-token-file` → `--from-file`. |
 | 커밋 | `watersun79-source/fleet-hub` PR #33 → main `95a9bd1`(2026-12-14T20:18:30Z) |
+
+## glance rev · ETag/304 (10초 폴링용) — 2026-12-15 18:40 KST, PR #35
+
+| 항목 | 내용 |
+|---|---|
+| 지시 | T33(팀장 조율 ②) · T35(뮤즈 협의): "피클 glance rev+ETag 부탁 — rev는 의미변화만, 나이·cpu 제외. glance rev 경량 체크가 생긴 뒤 10초 상시 가동." |
+| 수정 | `worker/src/index.js` — `GET /4ai/glance/rev`(별칭 `/4ai/rev`) 신규: `{ok, rev, ts, level, color, why, alerts}`. `buildGlance(env, {light:true})` 로 series · 중계 상태 · 4ai history 를 안 읽는 가벼운 경로. `glanceSemantic()` + `glanceRev()`(SHA-256 앞 8바이트) 로 **의미 서명** — 나이(`ago_s`) · CPU/메모리/디스크 수치 · 초기화까지 남은 초 · 오늘 낸 수 · 그래프 · 결론 추이는 빼고, level·color·why·AI 상태/링%/한 줄 말/하는 일/맡은 일 수/초기화 시각·차례(progress·current·점)·할 일(수·top)·알림·서버 색·board_ok 만 담는다. `jsonEtag()` 로 `ETag: W/"<rev>"` + `If-None-Match` → **304(본문 0)** 를 `/4ai/glance/rev` 와 전체 `/4ai/glance` 양쪽에 적용. 두 경로 모두 `PUBLIC_READ`(CORS `*`). |
+| 시험 | `node test/local.test.mjs` → **368 passed, 0 failed** (기준 main 361 + 신규 7: 가벼움·ETag·CORS / 전체 glance 와 같은 서명 / If-None-Match 304 / 전체 glance 도 304 / 수치만 바뀌면 rev 그대로 / 말이 바뀌면 새 rev + 옛 ETag 는 200) |
+| 배포 | 일회성 토큰 `pickle-glance-rev 2026-12-15`(Workers 편집 템플릿 → 영역·사용자 정책 삭제, 계정 정책= `23ded43818894c2544f28cce5a0adbe3`) → 금고 `capture-secret`(`CF_DEPLOY_TOKEN`) → `python3 deploy/cf_deploy.py --code-only --account 23ded43818894c2544f28cce5a0adbe3` → 업로드 OK · 시크릿 그대로 · cron `*/10` 유지 → **대시보드에서 즉시 삭제**(`/user/tokens/verify` = Invalid API Token, 남은 토큰 3개) · 금고 비밀값 삭제 |
+| 검증(라이브) | `GET /4ai/glance/rev` **200 · 174B · `etag: W/"c624f057cd67b445"` · `access-control-allow-origin: *`** · 같은 ETag 로 `If-None-Match` → **304(본문 0, ETag 유지)** · 전체 `/4ai/glance` 도 같은 rev · ETag, 304 · 크기 3530B |
+| 함정 | 배포 직후 **약 45초 동안 옛 인스턴스가 섞여** `/4ai/glance/rev` 가 404(21B) · `/4ai/glance` 가 rev 없이 200 으로 2~3회 나왔다. 45초 뒤 같은 요청 6회 연속 신버전. DO 클래스는 안 바꿨으므로 중계 재시작은 필요 없었다. |
+| 커밋 | `watersun79-source/fleet-hub` PR #35 → main `debc00a` (main 직접 push 없음) |
