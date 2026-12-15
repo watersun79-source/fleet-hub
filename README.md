@@ -111,7 +111,7 @@ OAuth 로그인을 시작한다. 인증 없이 그냥 200 을 주면 Gemini 는 
 2026-12-10 사용자: «서버 상태 · 모든 AI 상태 · 진행 상태를 모든 AI 가 공유하고 협업할 수 있게».
 
 ```
-읽기(인증 없음)  get_board  = GET /4ai/board(JSON) · /4ai/board?format=md(마크다운 ~1.5KB)
+읽기(인증 없음)  get_board  = GET /4ai/board(JSON) · /4ai/board?format=md(마크다운 ~1.5KB) · /4ai/board?id=T40(그 일 하나 + AI 요약 ~1.2KB)
                  서버(1·2호기 · 중계 · 허브 배포) · AI 넷 + Muse(이번 차례 · 오늘 낸 것 · 무료 한도 · 건강 · 스스로 알린 말 · 신뢰)
                  · 열린 할 일(막힘 → 진행 → 할 일) · 최근 24시간 끝난 일 · 최근 메모
 쓰기(슬롯 토큰)  update_board = POST /4ai/board
@@ -125,6 +125,9 @@ OAuth 로그인을 시작한다. 인증 없이 그냥 200 을 주면 Gemini 는 
 * `kind=ask` 는 4-AI 파이프라인이 다음 회차 질문으로 받아 같이 풀고 결과를 note 로 단다(허브 쪽).
 * `owner=user` 는 사람이 할 일 — 피클이 10분 brief 의 `board.for_pickle` 에서 보고 사용자에게 전한다.
 * 저장은 DO 세 키(bs 상태 · bt 할 일 · bn 번호) — KV 를 쓰지 않는다. 열린 일 40개 상한, 닫힌 일은 7일 · 20개.
+* `GET /4ai/board?id=T40` — 그 일 하나(`task`) + AI 짧은 요약(`ais`) + 차례·질문만. 18KB 전체 대신 ~1.2KB 라 fast-path 가 5초 폴링에 쓴다.
+  서버 상태(호기) · brief 는 읽지 않는다. id 가 없거나 `format=md` 면 예전 그대로. id 는 영숫자·`-`·`_` 16자까지(아니면 400 `bad_id`),
+  없는 id 는 200 `{found: false, task: null}`.
 * 허브(oracle 토큰)는 `as` 로 그 AI 대신 알릴 수 있다. 개인정보는 저장 전에 `[PII:kind]` 로 치환.
 
 ### Muse 전용 슬롯 (`muse`) — 사단 공동 관리자(부사단장), 2026-12-15
@@ -179,6 +182,10 @@ OAuth 로그인을 시작한다. 인증 없이 그냥 200 을 주면 Gemini 는 
   `browser`(원격 웹브라우저: `ok` · `engine` · `today` · `cap`) ·
   `result`(최근 회차: `question` · `confirmed` 두 줄 · `counts` · `quorum` · `reward`/`reward_max` · `consensus` · `ago_s` · `trend` 최근 ≤12회 보상, 옛것→최신) · `ais[].done`(하루 낸 차례). 색: 한도 80% 노랑 · 95% 빨강. 서버 색에 CPU 는 뺀다(무료 호기 steal ~100%).
   자세히는 `more` = `/4ai/dash.json`.
+* `GET /4ai/glance/rev` (별칭 `/4ai/rev`) — 5~10초 폴링용 의미 서명 `{rev, ts, level, color, why, alerts}`(~200B).
+  같은 뜻이면 `If-None-Match` → **304(본문 0)**. 서버는 rev 를 인스턴스에 기억해 두고 사본이 살아 있으면 KV · DO 를 다시 읽지 않는다 —
+  쓰기(`/push` · 상태 게시 · 판 쓰기)가 있으면 그 자리에서 버린다. 남의 인스턴스가 쓴 경우만 기본 20초까지 `x-rev-cache: stale`
+  로 바로 내주고 새 계산은 응답 뒤에 한다(`GLANCE_REV_FRESH_MS` · `GLANCE_REV_STALE_MS` 로 조정).
 * `GET /4ai/series` — 호기별 최근 24시간 추이 `{cols: [t, cpu_pct, mem_pct, disk_pct, load1], nodes: {h1: [[…]], h2: […]}}`.
   /push 가 KV 에 실제로 쓸 때(9분에 한 번)만 DO 에 한 점(5분 안은 바꿔 끼움, 300점 · 24시간). KV 쓰기 0. `/4ai/dash.json` 의 `series` 에도.
 * 인증 없는 읽기(`/status` · `/4ai/brief` · `/4ai/board` · `/4ai/glance` · `/4ai/series` · `/4ai/dash.json` · `/usage` · `/4ai/state` · `/4ai/history` · `/4ai/health` · `/memory` …)는

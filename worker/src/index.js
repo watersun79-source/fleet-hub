@@ -221,6 +221,7 @@ async function kvWrite(env, op, key, value, opts) {
     if (op === "delete") await env.FLEET_KV.delete(key);
     else if (opts) await env.FLEET_KV.put(key, value, opts);
     else await env.FLEET_KV.put(key, value);
+    bustGlanceRev();   // 뜻이 바뀔 수 있는 쓰기 — 이 인스턴스의 rev 사본은 버린다(다음 폴링이 새로 계산)
   } catch (e) {
     const detail = scrubText(String((e && e.message) || e)).slice(0, 200);
     lastKvError = { ts: nowSec(), op, key: String(key).split(":")[0], detail, quota: kvQuotaError(detail) };
@@ -4500,6 +4501,58 @@ function etagMatches(request, etag, rev) {
   return inm.split(",").map((s) => s.trim()).some((s) => s === "*" || s === etag || s === `"${rev}"` || s === rev);
 }
 
+// ── rev 캐시 — 10초 · 5초 폴링이 매번 KV · DO 를 다시 읽고 SHA-256 을 다시 뜨지 않게(T36 실측 평균 325ms → 즉답) ──
+// 쓰기(kvWrite · 판 쓰기)가 있으면 그 자리에서 무효화 → 뜻이 바뀐 다음 폴링은 새로 계산한다.
+// 남의 인스턴스가 쓴 경우까지 막지는 못하므로 오래된 사본은 GLANCE_REV_STALE_MS 까지만 내주고,
+// 내주는 즉시 뒤에서 새로 계산해 둔다(stale-while-revalidate). 시험은 env 로 두 값을 바꾼다.
+const GLANCE_REV_FRESH_MS = 5000;
+const GLANCE_REV_STALE_MS = 20000;
+let glanceRevCache = null;      // { at, rev, body }
+let glanceRevGen = 0;           // 무효화 세대 — 버리기 전에 시작한 계산이 새 사본을 덮어쓰지 않게
+let glanceRevRefreshing = null;
+function bustGlanceRev() { glanceRevCache = null; glanceRevGen += 1; }
+function revMs(env, name, dflt) {
+  const v = Number(env && env[name]);
+  return Number.isFinite(v) && v >= 0 ? Math.min(v, 300000) : dflt;
+}
+async function refreshGlanceRev(env, now, gen) {
+  const g = await buildGlance(env, { light: true });
+  const entry = { at: now, rev: g.rev, body: { ok: true, rev: g.rev, ts: Math.floor(Date.now() / 1000), level: g.level, color: g.color,
+    why: g.why, alerts: (g.alerts || []).slice(0, 3) } };
+  // 버리기(쓰기)가 계산 중에 있었으면 옛 사본을 되살리지 않는다 — 다음 폴링이 다시 계산한다.
+  if (gen === undefined || gen === glanceRevGen) glanceRevCache = entry;
+  return entry;
+}
+// /4ai/glance/rev — 사본이 살아 있으면 KV · DO 를 안 읽는다. 200 과 304 의 모양은 예전 그대로.
+async function glanceRevResponse(request, env, ctx) {
+  const now = Date.now();
+  const fresh = revMs(env, "GLANCE_REV_FRESH_MS", GLANCE_REV_FRESH_MS);
+  const stale = Math.max(fresh, revMs(env, "GLANCE_REV_STALE_MS", GLANCE_REV_STALE_MS));
+  const c = glanceRevCache;
+  const age = c ? Math.max(0, now - c.at) : Infinity;
+  const serve = (kind) => {
+    const res = jsonEtag({ ...c.body, ts: Math.floor(now / 1000) }, request, c.rev);
+    res.headers.set("x-rev-cache", kind);
+    res.headers.set("x-rev-age-ms", String(Math.round(age)));
+    return res;
+  };
+  if (c && age <= fresh) return serve("fresh");
+  if (c && age <= stale && ctx && typeof ctx.waitUntil === "function") {
+    // 오래된 사본은 바로 내주고, 새 계산은 응답 뒤에 한다. 한 번에 하나만(폴링이 몰려도 계산은 하나).
+    if (!glanceRevRefreshing) {
+      const gen = glanceRevGen;
+      glanceRevRefreshing = refreshGlanceRev(env, Date.now(), gen)
+        .catch(() => null).finally(() => { glanceRevRefreshing = null; });
+    }
+    ctx.waitUntil(glanceRevRefreshing);
+    return serve("stale");
+  }
+  const made = await refreshGlanceRev(env, Date.now(), glanceRevGen);
+  const res = jsonEtag({ ...made.body, ts: Math.floor(Date.now() / 1000) }, request, made.rev);
+  res.headers.set("x-rev-cache", "miss");
+  return res;
+}
+
 // 같은 뜻이면 304 · ETag 는 `W/"<rev>"` 하나로 통일(중간 캐시 · 폰 앱이 그대로 되돌려 보낸다).
 function jsonEtag(obj, request, rev) {
   const etag = `W/"${rev}"`;
@@ -4653,9 +4706,35 @@ async function boardWrite(request, env, args) {
     if (args[k] !== undefined && args[k] !== null) body[k] = typeof args[k] === "string" ? args[k].slice(0, 2000) : args[k];
   }
   const res = await relayCall(env, "/board/post", body);
+  if (res && res.ok) bustGlanceRev();   // 판이 바뀌면 rev 도 바뀐다 — 캐시를 즉시 버린다
   await audit(env, { agent, action: "board:" + String(args.action || "?"), outcome: res.ok ? "ok" : "denied",
     detail: res.ok ? (args.id ? String(args.id).slice(0, 12) : null) : String(res.error || "failed").slice(0, 60) });
   return { status: res.ok ? 200 : 400, body: res };
+}
+
+// 판 한 건 조회 — 그 일 하나 + AI 짧은 요약. 서버 상태(buildStatus) · brief 는 읽지 않는다(일 하나 보는 데 필요 없다).
+async function buildBoardTask(env, id) {
+  const [state, board, self] = await Promise.all([readState(env), readBoard(env), readSelfUsage(env)]);
+  const nowMs = Date.now();
+  const t = Math.floor(nowMs / 1000);
+  const tasks = board && Array.isArray(board.tasks) ? board.tasks : [];
+  const key = String(id).toUpperCase();
+  const hit = tasks.find((x) => String(x && x.id).toUpperCase() === key) || null;
+  const ais = {};
+  for (const [a, c] of Object.entries(boardAis(state, self, board, nowMs))) {
+    ais[a] = { doing: c.says && !c.says.stale && c.says.doing ? clip(c.says.doing, 60) : null,
+      state: c.says ? c.says.state : null, turn: c.turn,
+      pct: c.quota_top ? c.quota_top.pct : null, tasks: c.open_tasks };
+  }
+  const task = hit ? slimTask(hit, t) : null;
+  if (task && typeof task.note === "string") task.note = clip(task.note, 800);
+  if (task && typeof task.detail === "string") task.detail = clip(task.detail, 800);
+  const pl = state && state.pipeline && typeof state.pipeline === "object" ? state.pipeline : {};
+  return { ok: true, at: new Date(nowMs).toISOString(), id: key, found: !!task, task,
+    owner: task ? task.owner : null,
+    pipeline: { current: pl.current ?? null, progress: pl.progress ?? null,
+      question: pl.question ? clip(scrubText(String(pl.question)), 80) : null },
+    ais, board_ok: !!board, more: "/4ai/board" };
 }
 
 async function toolGetBoard(args, env) {
@@ -4684,7 +4763,7 @@ MCP: ${HUB_URL}/mcp  — get_shared_memory · remember · get_board · update_bo
 개인정보(전화 · 주민번호 · 카드 · 이메일 · 주소)는 기억에 쓰지 않는다.
 `;
 
-async function route(request, env) {
+async function route(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
 
@@ -4699,12 +4778,8 @@ async function route(request, env) {
       const g = await buildGlance(env);
       return jsonEtag(g, request, g.rev);
     }
-    // 가벼운 의미 서명 — {rev, ts, level} 만. If-None-Match 가 맞으면 304(본문 0).
-    if (path === "/4ai/glance/rev" || path === "/4ai/rev") {
-      const g = await buildGlance(env, { light: true });
-      return jsonEtag({ ok: true, rev: g.rev, ts: Math.floor(Date.now() / 1000), level: g.level, color: g.color,
-        why: g.why, alerts: (g.alerts || []).slice(0, 3) }, request, g.rev);
-    }
+    // 가벼운 의미 서명 — {rev, ts, level} 만. If-None-Match 가 맞으면 304(본문 0). 사본이 있으면 계산을 건너뛴다.
+    if (path === "/4ai/glance/rev" || path === "/4ai/rev") return glanceRevResponse(request, env, ctx);
     if (path === "/4ai/pair") {
       if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
       return handlePair(request, env);
@@ -4721,6 +4796,12 @@ async function route(request, env) {
         try { body = JSON.parse(raw) || {}; } catch (_) { return json({ ok: false, error: "bad_json" }, 400); }
         const out = await boardWrite(request, env, typeof body === "object" ? body : {});
         return json(out.body, out.status);
+      }
+      // 판 한 건만 — 폴링 · fast-path 가 18KB 전체 대신 Txx 하나를 받는다(2026-12-16 T40). id 없으면 예전 그대로.
+      const wantId = String(url.searchParams.get("id") || "").trim();
+      if (wantId && url.searchParams.get("format") !== "md") {
+        if (!/^[A-Za-z0-9_-]{1,16}$/.test(wantId)) return json({ ok: false, error: "bad_id" }, 400);
+        return json(await buildBoardTask(env, wantId));
       }
       const b = await buildBoard(env);
       if (url.searchParams.get("format") === "md") {
@@ -4957,9 +5038,9 @@ const PUBLIC_READ = new Set(["/status", "/4ai/brief", "/4ai/board", "/board", "/
   "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource", "/.well-known/openid-configuration"]);
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     try {
-      const res = await route(request, env);
+      const res = await route(request, env, ctx);
       if (request.method === "GET") {
         const path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
         if (PUBLIC_READ.has(path)) { try { res.headers.set("access-control-allow-origin", "*"); } catch (_) { /* 불변 헤더 */ } }

@@ -1386,6 +1386,94 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     r = await worker.fetch(new Request(base + "/4ai/glance/rev", { headers: { "if-none-match": rvEt } }), renv);
     check("옛 ETag 는 새 rev 앞에서 200(본문 있음)", r.status === 200 && (await r.text()).length > 0, `${r.status}`);
 
+    // rev 캐시(T40) — 5~20초 폴링이 매번 KV · DO 를 다시 읽고 SHA-256 을 다시 뜨지 않게.
+    // 쓰기는 그 자리에서 무효화 · 남의 인스턴스가 쓴 경우만 짧은 stale 사본 + 뒤 계산(stale-while-revalidate).
+    {
+      const kv = renv.FLEET_KV;
+      let gets = 0;
+      const kvGet = kv.get.bind(kv);
+      kv.get = async (k) => { gets++; return kvGet(k); };
+      const raw0 = kv._m.get("4ai:state");
+      const postState = (q) => {
+        const st = JSON.parse(raw0);
+        st.pipeline = { ...(st.pipeline || {}), question: q };
+        return worker.fetch(new Request(base + "/4ai/state", { method: "POST", headers: { authorization: "Bearer oracle-token-456" },
+          body: JSON.stringify({ state: st }) }), renv);
+      };
+      // 뜻이 바뀌는 쓰기 직후 — 사본을 버리고 새로 계산한다
+      await postState("rev 캐시 1차");
+      r = await worker.fetch(new Request(base + "/4ai/glance/rev"), renv);
+      const c0 = await r.json();
+      check("rev 캐시: 쓰기 직후 첫 요청은 계산(miss)", r.headers.get("x-rev-cache") === "miss" && /^[0-9a-f]{8,16}$/.test(c0.rev),
+        `${r.headers.get("x-rev-cache")} ${JSON.stringify(c0).slice(0, 120)}`);
+      const g0 = gets;
+      r = await worker.fetch(new Request(base + "/4ai/glance/rev"), renv);
+      const c1 = await r.json();
+      check("rev 캐시: 사본이 살아 있으면 KV 를 안 읽는다", r.headers.get("x-rev-cache") === "fresh" && c1.rev === c0.rev && gets === g0,
+        `${r.headers.get("x-rev-cache")} reads=${gets - g0}`);
+      r = await worker.fetch(new Request(base + "/4ai/glance/rev", { headers: { "if-none-match": `W/"${c0.rev}"` } }), renv);
+      check("rev 캐시: 304 도 계산 없이", r.status === 304 && (await r.text()) === "" && r.headers.get("etag") === `W/"${c0.rev}"` && gets === g0,
+        `${r.status} reads=${gets - g0}`);
+      // 또 쓰면 또 버리고 새 rev — 5초 안에 또 물어도 옛 rev 를 붙들지 않는다
+      await postState("rev 캐시 2차");
+      r = await worker.fetch(new Request(base + "/4ai/glance/rev"), renv);
+      const c2 = await r.json();
+      check("rev 캐시: 또 쓰면 버리고 새 rev", r.headers.get("x-rev-cache") === "miss" && c2.rev !== c0.rev, `${r.headers.get("x-rev-cache")} ${c0.rev} ${c2.rev}`);
+      // 판 쓰기도 같은 방식으로 버린다
+      out = await call("update_board", { action: "status", doing: "rev 캐시 확인 중", token: "agent-claude-1" });
+      r = await worker.fetch(new Request(base + "/4ai/glance/rev"), renv);
+      const c3 = await r.json();
+      check("rev 캐시: 판 쓰기 뒤 새 rev", !out.isError && r.headers.get("x-rev-cache") === "miss" && c3.rev !== c2.rev,
+        `${r.headers.get("x-rev-cache")} ${c2.rev} ${c3.rev}`);
+      // 남의 인스턴스가 KV 를 직접 바꾼 것과 같은 상황 — 오래된 사본은 바로 내주고 새 계산은 응답 뒤에(waitUntil)
+      const senv = { ...renv, GLANCE_REV_FRESH_MS: "0", GLANCE_REV_STALE_MS: "60000" };
+      const s0 = await (await worker.fetch(new Request(base + "/4ai/glance/rev"), senv)).json();
+      const stx = JSON.parse(raw0);
+      stx.pipeline = { ...(stx.pipeline || {}), question: "남의 인스턴스가 바꾼 질문" };
+      kv._m.set("4ai:state", JSON.stringify(stx));
+      const pending = [];
+      r = await worker.fetch(new Request(base + "/4ai/glance/rev"), senv, { waitUntil: (p) => { pending.push(p); } });
+      const s1 = await r.json();
+      check("rev 캐시: 오래된 사본은 즉답(stale) · 새 계산은 뒤에서 하나",
+        r.headers.get("x-rev-cache") === "stale" && s1.rev === s0.rev && pending.length === 1,
+        `${r.headers.get("x-rev-cache")} ${s0.rev} ${s1.rev} pending=${pending.length}`);
+      await Promise.all(pending);
+      const s2 = await (await worker.fetch(new Request(base + "/4ai/glance/rev"), senv)).json();
+      check("rev 캐시: 뒤 계산이 끝나면 새 뜻이 반영", s2.rev !== s0.rev, `${s0.rev} ${s2.rev}`);
+      kv.get = kvGet;
+      await postState(JSON.parse(raw0).pipeline.question);   // 원래 상태로 되돌린다(사본도 버린다)
+    }
+
+    // /4ai/board?id=Txx — 일 하나만(18KB 전체 대신). id 가 없으면 예전 그대로.
+    {
+      r = await worker.fetch(new Request(base + "/4ai/board?id=T2"), renv);
+      const btx = await r.text();
+      const one = JSON.parse(btx);
+      check("/4ai/board?id= 200 · 그 일 하나", r.status === 200 && one.ok === true && one.found === true && one.id === "T2" &&
+        one.task && one.task.id === "T2" && one.task.owner === "user" && one.owner === "user" && !("tasks" in one), btx.slice(0, 200));
+      check("/4ai/board?id= 가볍다(2KB 안) · AI 요약 다섯", new TextEncoder().encode(btx).length < 2048 &&
+        Object.keys(one.ais).join() === "chatgpt,claude,gemini,pickle,muse" &&
+        one.ais.pickle && typeof one.ais.pickle.tasks === "number" && "doing" in one.ais.pickle,
+        `${btx.length} ${Object.keys(one.ais)}`);
+      check("/4ai/board?id= 차례 · 질문", one.pipeline && one.pipeline.progress === "2/4" && one.pipeline.current === "gemini", JSON.stringify(one.pipeline));
+      r = await worker.fetch(new Request(base + "/4ai/board?id=t2"), renv);
+      const low = await r.json();
+      check("/4ai/board?id= 소문자도 같은 일", low.found === true && low.task.id === "T2", JSON.stringify(low).slice(0, 160));
+      r = await worker.fetch(new Request(base + "/4ai/board?id=T999"), renv);
+      const none = await r.json();
+      check("/4ai/board?id= 없는 일은 found false · task null · 200", r.status === 200 && none.found === false && none.task === null,
+        JSON.stringify(none).slice(0, 160));
+      r = await worker.fetch(new Request(base + "/4ai/board?id=T2%3Bdrop"), renv);
+      check("/4ai/board?id= 이상한 id 400", r.status === 400 && (await r.json()).error === "bad_id", `${r.status}`);
+      r = await worker.fetch(new Request(base + "/4ai/board"), renv);
+      const whole = await r.json();
+      check("/4ai/board(id 없음) 은 예전 그대로 — tasks · done · ais · write", r.status === 200 && Array.isArray(whole.tasks) &&
+        Array.isArray(whole.done) && !!whole.ais && !!whole.write && whole.ais.muse !== undefined, Object.keys(whole).join());
+      r = await worker.fetch(new Request(base + "/4ai/board?format=md&id=T2"), renv);
+      check("/4ai/board?format=md&id= 는 마크다운 그대로", r.status === 200 &&
+        String(r.headers.get("content-type")).includes("text/markdown") && (await r.text()).startsWith("# 협업 판"), `${r.status}`);
+    }
+
     // 폰 연결 — AI 가 6자리 코드를 만들고, 폰이 그 코드로 기기 토큰을 받아 /m 에서 일을 맡긴다
     const pairPost = (b) => worker.fetch(new Request(base + "/4ai/pair", { method: "POST", body: JSON.stringify(b) }), renv);
     r = await pairPost({ code: "123456" });
