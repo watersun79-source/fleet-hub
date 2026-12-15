@@ -175,3 +175,15 @@ JSON-RPC 2.0 Streamable HTTP, **세션·SSE 없는 매 요청 완결형**(Worker
 | 검증(실시간) | 앞의 82ms(판 쓰기→이벤트)보다 한 겹 더: 감시 슬롯 06을 띄워 두고 T17 에 `oracle` 토큰으로 시험 줄을 쓰자 **0.5초 만에 깨어나** `URGENT: T17(claude/todo) …` 를 찍고 exit 0. 같은 시험 줄로 폴링하던 예전 경로는 최대 3초(샘플 간격)+왕복이었다. |
 | 남은 과제 | ① 뮤즈 5초 폴링 → SSE 전환(T49 등록). ② DO 연결 수·duration 관측(무료 한도 400k GB-s 추정 사용 2만 안쪽). ③ `event: update` 에 `board_stamp` 를 실을지(지금은 rev 로 충분). ④ 판 전체(`/4ai/board`) 대신 `?id=` 단건 + SSE 조합으로 뮤즈 왕복 더 줄이기. |
 | 커밋 | `watersun79-source/fleet-hub` PR #39 → main `fb8f850` (main 직접 push 없음) |
+
+### 덧 — 응답 CORS 누락 수정과 재배포 (2026-12-16 07:1x KST, PR #41)
+
+| 항목 | 내용 |
+|---|---|
+| 증상 | 배포 뒤 라이브 응답에 `access-control-allow-origin` 이 **없었다**(로컬 시험은 통과). |
+| 원인 | DO(`stub.fetch`)가 돌려준 `Response` 의 머리글은 Worker 에서 **불변**이라 `PUBLIC_READ` 경로의 `res.headers.set(...)` 이 예외를 던지고 `catch` 로 조용히 넘어갔다. 시험은 같은 프로세스에서 만든 가변 머리글 `Response` 를 써서 이 차이를 못 봤다. |
+| 수정 | `eventsResponse` 가 DO 응답을 새 `Response` 로 한 겹 감싸 머리글을 붙인다(본문은 그대로 스트리밍). |
+| 시험 | `node test/local.test.mjs` → **438 passed, 0 failed** |
+| 배포 | 일회성 토큰 `pickle-sse-cors 2026-12-16`(같은 템플릿·계정 정책만·7일) → `cf_deploy.py --code-only` → 업로드 OK · 이주 이미 적용 → **즉시 삭제**(verify 401, 남은 토큰 3개) · 금고 임시값 삭제. |
+| 검증(라이브) | `GET /4ai/events` **200 · text/event-stream · `access-control-allow-origin: *`** · `/4ai/brief` `/4ai/board` `/4ai/glance/rev` `/memory` `/relay/status` 모두 200 · `: ping` 10.2s·20.2s·30.2s(30초 관찰) |
+| 커밋 | `watersun79-source/fleet-hub` PR #41 → main `3130653` |
