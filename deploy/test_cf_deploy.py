@@ -157,16 +157,25 @@ class CfDeployVars(unittest.TestCase):
         self.deploy(api)
         b = api.uploaded()
         self.assertEqual(b["RELAY"], {"type": "durable_object_namespace", "name": "RELAY", "class_name": "BrowserRelay"})
-        self.assertEqual(api.metadata()["migrations"], {"new_tag": "v1-relay", "new_sqlite_classes": ["BrowserRelay"]})
+        self.assertEqual(b["EVENTS"], {"type": "durable_object_namespace", "name": "EVENTS", "class_name": "FleetEventHub"})
+        # T29 — 첫 배포면 두 클래스를 한 이주로 만든다
+        self.assertEqual(api.metadata()["migrations"],
+                         {"new_tag": "v2-events", "new_sqlite_classes": ["BrowserRelay", "FleetEventHub"]})
 
     def test_relay_migration_only_once_and_chains_old_tag(self):
-        api = FakeApi([], tag="v1-relay")
+        api = FakeApi([], tag="v1-relay")   # 중계 DO 는 있고 실시간 DO 는 아직
+        self.deploy(api)
+        self.assertEqual(api.metadata()["migrations"],
+                         {"new_tag": "v2-events", "old_tag": "v1-relay", "new_sqlite_classes": ["FleetEventHub"]})
+        self.assertIn("RELAY", api.uploaded())
+        self.assertIn("EVENTS", api.uploaded())
+        api = FakeApi([], tag="v2-events")  # 둘 다 적용됨 — 이주 없음
         self.deploy(api)
         self.assertNotIn("migrations", api.metadata())
-        self.assertIn("RELAY", api.uploaded())
         api = FakeApi([], tag="v0")
         self.deploy(api)
         self.assertEqual(api.metadata()["migrations"]["old_tag"], "v0")
+        self.assertEqual(api.metadata()["migrations"]["new_sqlite_classes"], ["FleetEventHub"])
 
     def test_no_relay_flag(self):
         api = FakeApi([])
