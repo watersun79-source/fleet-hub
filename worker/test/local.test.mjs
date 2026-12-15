@@ -1385,6 +1385,21 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     check("말이 바뀌면 새 rev", !out.isError && rv3.rev !== rv.rev && /^[0-9a-f]{8,16}$/.test(String(rv3.rev)), `${rv.rev} ${rv3.rev}`);
     r = await worker.fetch(new Request(base + "/4ai/glance/rev", { headers: { "if-none-match": rvEt } }), renv);
     check("옛 ETag 는 새 rev 앞에서 200(본문 있음)", r.status === 200 && (await r.text()).length > 0, `${r.status}`);
+    // 판 노트만 달아도 새 rev (2026-12-16 실측: 이게 빠져 있어서 뮤즈 5초 감시가 노트를 못 봤다 — T40 115초 지연)
+    {
+      const q0 = await (await worker.fetch(new Request(base + "/4ai/glance/rev"), renv)).json();
+      const q1 = await (await worker.fetch(new Request(base + "/4ai/glance/rev"), renv)).json();
+      check("쓰기 없으면 rev 그대로(조용한 폴링)", q1.rev === q0.rev, `${q0.rev} ${q1.rev}`);
+      const bd = await (await worker.fetch(new Request(base + "/4ai/board"), renv)).json();
+      const tid = bd.tasks[0].id;
+      const q2 = await (await worker.fetch(new Request(base + "/4ai/glance/rev"), renv)).json();
+      const upd = await (await worker.fetch(new Request(base + "/4ai/board", { method: "POST", headers: { authorization: "Bearer oracle-token-456" },
+        body: JSON.stringify({ action: "update", id: tid, note: "노트만 바꿈 — rev 시험" }) }), renv)).json();
+      const q3 = await (await worker.fetch(new Request(base + "/4ai/glance/rev"), renv)).json();
+      check("판 노트만 바뀌어도 새 rev", upd.ok === true && q3.rev !== q2.rev, `${tid} ${upd.ok} ${q2.rev} ${q3.rev}`);
+      const gs = await (await worker.fetch(new Request(base + "/4ai/glance"), renv)).json();
+      check("glance 에 판 변경 지표(해시)가 실린다", Number.isFinite(gs.board_stamp) && gs.board_stamp > 0, JSON.stringify(gs.board_stamp));
+    }
 
     // rev 캐시(T40) — 5~20초 폴링이 매번 KV · DO 를 다시 읽고 SHA-256 을 다시 뜨지 않게.
     // 쓰기는 그 자리에서 무효화 · 남의 인스턴스가 쓴 경우만 짧은 stale 사본 + 뒤 계산(stale-while-revalidate).

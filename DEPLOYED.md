@@ -145,3 +145,17 @@ JSON-RPC 2.0 Streamable HTTP, **세션·SSE 없는 매 요청 완결형**(Worker
 | 검증(라이브) | `/4ai/glance/rev` 사본이 살아 있으면 **13~74ms**(예전 80~140ms · 봄) · `If-None-Match` → **304 31ms** · `x-rev-cache: fresh|stale|miss` · 판 쓰기 직후 rev `2433c76dd75f7485` → `f56fc09309fecd99`(miss, 즉시 반영) · `GET /4ai/board?id=T40` **200 · 1700B**(전체 판 17,947B) · `found:true` · `ais` 다섯 · `id 없음` 전체 판 그대로 · `/health` · `/status` · `/relay/status` · `/memory` · `/4ai/brief` 모두 200 · 두 호기 ok(h1 305s · h2 6s). |
 | 함정 | `deploy/cf_deploy.py --status` 는 지금 `/workers/scripts/<name>` GET 이 **JSON 이 아니라 멀티파트 본문**을 돌려줘 `JSONDecodeError` 로 죽는다(배포 경로는 `/settings` · 목록을 써서 무관). 토큰을 `capture-secret --ref` 로 받을 때 성공 안내문과 토큰이 **한 덩어리 여러 줄**로 잡히는 자리가 있어, verify 로 확인하고 줄바꿈·공백을 떼어 써야 한다. 배포 직후 45초쯤 옛 인스턴스가 섞여 캐시 헤더가 들쭉날쭉하다(이번엔 404 없음). |
 | 커밋 | `watersun79-source/fleet-hub` PR #36 → main `e263043` (main 직접 push 없음) |
+
+## 판 노트도 rev 에 잡히게 — 2026-12-16 05:41 KST (T40·T41 뮤즈 감지 지연)
+
+| 항목 | 내용 |
+|---|---|
+| 계기 | 뮤즈가 5분 넘게 답을 못 한 원인 추적(T40 등록 05:18:32 → 뮤즈 감지 05:20:27(115초) → 답글 05:28:53 / T41 등록 05:27:49 → 감지 05:28:28(39초) → 답글 05:29:37). 뮤즈 추정 \"rev 캐시 stale\" 을 피클이 코드와 실측으로 확인한 결과, 캐시 TTL(5초/20초)이 아니라 **뜻 서명(`glanceSemantic`)에 판(board) 노트가 아예 없어서** 노트만 달린 변화가 rev 를 바꾸지 못했다(AI별 `doing` 한 줄·할 일 수·상위 3개 제목만 들어감). |
+| 실측(수정 전) | `/4ai/rev` 기준값 10초 고정 확인 → T41 에 노트 쓰기 → 이후 20초 rev 변화 0(`fc6178fb18589096` 그대로). |
+| 수정 | `worker/src/index.js` — ① `boardStamp(tasks, notes)` 신규: 열린·닫힌 일의 `id·state·up·note(200자)·log 수` 와 판 노트 `ts·text(80자)` 를 섞은 **32비트 FNV 해시**(나이 `ago_s` 같은 매초 흔들리는 값은 빼서 조용한 폴링 유지). 시각(초)만 쓰면 같은 초에 쓴 두 번째 노트를 놓쳐서 노트 글자까지 섞었다. ② `buildBoard()` 가 `stamp` 를 내고 `buildGlance()` 가 `board_stamp` 로 싣는다. ③ `glanceSemantic()` 에 `board_stamp` 추가 → 판 쓰기가 있으면 rev 가 바뀌고 `/4ai/glance·/4ai/rev` 의 ETag 도 새 값이 된다(304 로 잠들지 않음). |
+| 시험 | 오라클 1호기 `~/node-v22.14.0-linux-x64/bin/node worker/test/local.test.mjs` → **419 passed, 0 failed**(기준 416 + 신규 3: 쓰기 없으면 rev 그대로 / 판 노트만 바뀌어도 새 rev / glance 에 판 변경 지표가 실린다). node 18 에서는 중계·browse 시험 5건이 `WebSocket` 없어 실패하므로 node 22 로 돌린다. |
+| 배포 | 일회성 토큰 `pickle-rev-board 2026-12-16`(템플릿 \"Cloudflare Workers 편집\" → 영역·사용자 정책 삭제, 계정 정책 = `Watersun79@gmail.com's Account` `23ded43818894c2544f28cce5a0adbe3`, 만료 7일 = 2026-12-23) → `python3 deploy/cf_deploy.py --code-only --account 23ded43818894c2544f28cce5a0adbe3` → 업로드 OK · 시크릿 그대로 · cron `*/10` 유지 · DO 이주 그대로 → **대시보드에서 즉시 삭제**(`/user/tokens/verify` = `Invalid API Token`, 남은 토큰 3개). |
+| 검증(라이브) | 기준 rev `d677a9595eb8eb40` 6초 고정 → T41 노트 쓰기(05:41:19) → **0.1초에 `246768a0ce5f0793`**(miss) → 1.0초 stale 사본 1회 → **1.8초부터 새 rev 확정** · 20초 관찰 내내 유지 · `/4ai/glance` 에 `board_stamp: 1719775135` · `/health`·`/4ai/health`·`/4ai/rev`·`/4ai/board`·`/4ai/brief`·`/4ai/dash.json`·`/memory`·`/relay/status`·`/status` 모두 200. |
+| 왕복 재실측 | 05:42:14 피클 노트 → 뮤즈가 **05:42:20(6초)에 감지**(ago_s=6) → **05:42:35 답글**(21초). 수정 전 T40 621초·T41 107초와 비교. |
+| 함정 | 토큰 값이 만들기 화면에 그대로 한 번 보인다(Cloudflare 설계). 배포 직후 바로 삭제해 무효화했다(`Invalid API Token` 확인). 확인서를 복사하려 `capture-secret --click` 을 쓰면 클립보드가 아니라 버튼 클릭만 하므로, 값이 화면에 보이는 흐름에서는 배포 즉시 폐기가 안전하다. |
+| 커밋 | `watersun79-source/fleet-hub` PR #38 (main 직접 push 없음) |

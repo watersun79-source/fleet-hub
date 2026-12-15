@@ -4290,8 +4290,27 @@ async function buildBoard(env, opts = {}) {
       .sort((a, b) => b.up - a.up).slice(0, 5).map((x) => slimTask(x, t)),
     notes: board && Array.isArray(board.notes) ? board.notes : [],
     board_ok: !!board,
+    stamp: boardStamp(tasks, board && board.notes),
     write: "update_board {action: status|add|update} · POST /4ai/board — 슬롯 토큰",
   };
+}
+
+// ── 판 변경 지표(stamp) — 2026-12-16 실측: 판 노트만 쓰면 뜻 서명(rev)이 그대로여서
+// 뮤즈의 5초 감시(/4ai/rev)가 잠들어 있었다(T40 노트 05:18:32 → 감지 05:20:27, 115초).
+// 나이(ago_s)처럼 매초 흔들리는 값은 빼고, 일의 상태 · 갱신 시각 · 노트 글만 섞은 32비트 해시를 쓴다.
+// 시각(초)만 쓰면 같은 초에 쓴 두 번째 노트를 놓치므로 노트 글자까지 섞는다(값은 여전히 작다).
+function boardStamp(tasks, notes) {
+  let h = 0x811c9dc5;
+  const mix = (s) => { for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; } };
+  for (const x of Array.isArray(tasks) ? tasks : []) {
+    if (!x) continue;
+    mix(`${x.id}|${x.state}|${Number(x.up) || 0}|${String(x.note || "").slice(0, 200)}|${(Array.isArray(x.log) ? x.log.length : 0)}`);
+  }
+  for (const n of Array.isArray(notes) ? notes : []) {
+    if (!n) continue;
+    mix(`${Number(n.ts) || 0}|${String(n.text || "").slice(0, 80)}`);
+  }
+  return h >>> 0;
 }
 
 // ── 한눈에(/4ai/glance) — 아이폰 첫 화면용 ~2KB. 링 % · 색 · 차례 점 · 24칸 그래프를 미리 계산해 앱은 그리기만 한다 ──
@@ -4456,7 +4475,7 @@ async function buildGlance(env, opts = {}) {
     browser: b.relay ? { ok: b.relay.connected === true && (b.relay.lightpanda === "ready" || b.relay.browser === "ready"),
       engine: b.relay.lightpanda === "ready" ? "lightpanda" : b.relay.browser === "ready" ? "chromium" : null,
       today: rst && rst.today ? Number(rst.today.browse) || 0 : null, cap: rst && rst.caps ? Number(rst.caps.browse) || null : null } : null,
-    board_ok: b.board_ok, series_ok: !!series,
+    board_ok: b.board_ok, board_stamp: b.stamp || 0, series_ok: !!series,
     more: "/4ai/dash.json",
   };
   out.rev = await glanceRev(out);
@@ -4475,6 +4494,8 @@ function glanceSemantic(g) {
     round: g.round ? [g.round.progress, g.round.current, g.round.done, g.round.total, g.round.q, g.round.running ? 1 : 0,
       (g.round.ask || {}).n, dots] : null,
     tasks: g.tasks ? [g.tasks.open, g.tasks.blocked, g.tasks.user, g.tasks.top] : null,
+    // 판 노트 · 갱신 시각 해시 — 이게 빠져 있어서 "노트만 달린 판 변화"가 rev 에 안 잡혔다(2026-12-16).
+    board_stamp: g.board_stamp || 0,
     alerts: g.alerts || [],
     servers: (g.servers || []).map((n) => [n.id, n.ok ? 1 : 0, n.color, n.tests]),
     board_ok: g.board_ok,
