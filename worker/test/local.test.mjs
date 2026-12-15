@@ -1354,6 +1354,38 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     check("glance 보상 추이 · 하루 낸 차례", Array.isArray(g.result.trend) && g.result.trend.length >= 1 && g.result.trend.length <= 12 &&
       g.result.trend.every((v) => Number.isFinite(v)) && g.result.trend[g.result.trend.length - 1] === Number(hk[0].reward) &&
       g.ais.every((x) => "done" in x), JSON.stringify([g.result.trend, g.ais.map((x) => x.done)]));
+    // glance rev — 10초 폴링용 의미 서명(T33·T35): 나이 · CPU 가 아니라 뜻이 바뀔 때만 값이 변한다
+    r = await worker.fetch(new Request(base + "/4ai/glance/rev"), renv);
+    const rvt = await r.text();
+    const rv = JSON.parse(rvt);
+    let rvEt = r.headers.get("etag");
+    check("/4ai/glance/rev 200 · 가볍다(400B 안) · ETag", r.status === 200 && rv.ok === true && /^[0-9a-f]{8,16}$/.test(String(rv.rev)) &&
+      typeof rv.ts === "number" && typeof rv.level === "string" && new TextEncoder().encode(rvt).length < 400 &&
+      rvEt === `W/"${rv.rev}"` && (await worker.fetch(new Request(base + "/4ai/glance/rev"), renv)).headers.get("access-control-allow-origin") === "*",
+      `${r.status} ${rvt.length} ${rvEt} ${rvt.slice(0, 200)}`);
+    {
+      const g2 = await (await worker.fetch(new Request(base + "/4ai/glance"), renv)).json();
+      check("glance 전체와 rev 가 같은 서명", g2.rev === rv.rev && g.rev === rv.rev, `${g.rev} ${g2.rev} ${rv.rev}`);
+    }
+    r = await worker.fetch(new Request(base + "/4ai/glance/rev", { headers: { "if-none-match": rvEt } }), renv);
+    check("glance rev: If-None-Match 맞으면 304 · 본문 없음 · ETag 유지", r.status === 304 && (await r.text()) === "" &&
+      r.headers.get("etag") === rvEt, `${r.status} ${r.headers.get("etag")}`);
+    r = await worker.fetch(new Request(base + "/4ai/glance", { headers: { "if-none-match": rvEt } }), renv);
+    check("전체 glance 도 If-None-Match 면 304", r.status === 304 && (await r.text()) === "", `${r.status}`);
+    // 서버 수치(CPU·메모리·나이)만 움직이면 rev 그대로 — 그래야 10초 폴링이 조용하다
+    await worker.fetch(new Request(base + "/push", { method: "POST", headers: { authorization: "Bearer test-token-123" },
+      body: JSON.stringify({ id: "h7", cpu_pct: 41.5, steal_pct: 3.3, mem_used_mb: 480, mem_total_mb: 960, disk_pct: 18.9 }) }), renv);
+    r = await worker.fetch(new Request(base + "/4ai/glance/rev"), renv);
+    const rv2 = await r.json();
+    check("수치(CPU·메모리·나이)만 바뀌면 rev 그대로", rv2.rev === rv.rev, `${rv.rev} ${rv2.rev}`);
+    // 뜻이 바뀌면(알린 일) 새 rev — 옛 ETag 는 더 이상 304 가 아니다
+    out = await call("update_board", { action: "status", doing: "glance rev 배포 확인", token: "agent-claude-1" });
+    r = await worker.fetch(new Request(base + "/4ai/glance/rev"), renv);
+    const rv3 = await r.json();
+    check("말이 바뀌면 새 rev", !out.isError && rv3.rev !== rv.rev && /^[0-9a-f]{8,16}$/.test(String(rv3.rev)), `${rv.rev} ${rv3.rev}`);
+    r = await worker.fetch(new Request(base + "/4ai/glance/rev", { headers: { "if-none-match": rvEt } }), renv);
+    check("옛 ETag 는 새 rev 앞에서 200(본문 있음)", r.status === 200 && (await r.text()).length > 0, `${r.status}`);
+
     // 폰 연결 — AI 가 6자리 코드를 만들고, 폰이 그 코드로 기기 토큰을 받아 /m 에서 일을 맡긴다
     const pairPost = (b) => worker.fetch(new Request(base + "/4ai/pair", { method: "POST", body: JSON.stringify(b) }), renv);
     r = await pairPost({ code: "123456" });
