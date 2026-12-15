@@ -303,7 +303,7 @@ async function readSeries(env) {
   }
 }
 
-async function handlePush(request, env) {
+async function handlePush(request, env, ctx) {
   if (!tokenOk(request.headers.get("authorization"), env.HUB_TOKEN)) {
     return json({ error: "unauthorized" }, 401);
   }
@@ -328,6 +328,9 @@ async function handlePush(request, env) {
   }
   await kvPut(env, `node:${id}`, JSON.stringify(record));
   await seriesAdd(env, id, record);
+  // T29 — 호기 상태가 실제로 바뀌면(9분 절약에 걸리지 않은 쓰기) 바로 민다.
+  await publishEvent(env, ctx, { type: "node", node: id, ok: record.workers_ok ?? null, tests_ok: record.tests_ok ?? null,
+    turn: record["4ai_turn"] ?? null, round: record["4ai_round"] ?? null });
 
   const ids = await nodeIds(env);
   if (!ids.includes(id)) {
@@ -1029,7 +1032,7 @@ async function reportUsage(env, agent, args) {
 }
 
 // POST /usage/report — MCP 없이 사용량을 알린다(Claude Code 상태줄 스크립트 등). 슬롯 토큰은 Authorization 헤더로만.
-async function handleUsageReport(request, env) {
+async function handleUsageReport(request, env, ctx) {
   let agent = agentForToken(request.headers.get("authorization") || "", env);
   let body = {};
   try { body = await request.json(); } catch { body = {}; }
@@ -1042,6 +1045,9 @@ async function handleUsageReport(request, env) {
     return json({ ok: false, error: "rate_limited", max: rl.max, window_s: rl.window_s, retry_after_s: rl.retry_after_s }, 429);
   }
   const out = await reportUsage(env, agent, body);
+  if (out.status === 200 && out.body && out.body.stored !== false) {
+    await publishEvent(env, ctx, { type: "usage", agent, pct: out.body.pct ?? null, window: out.body.window || null });
+  }
   await audit(env, { agent, action: "usage:report", outcome: out.status === 200 ? "ok" : "denied",
     detail: out.status === 200 ? `${out.body.pct}%${out.body.stored ? "" : " (안 씀)"}` : String(out.body.error || "failed").slice(0, 40) });
   return json(out.body, out.status);
@@ -4538,7 +4544,7 @@ function revMs(env, name, dflt) {
 }
 async function refreshGlanceRev(env, now, gen) {
   const g = await buildGlance(env, { light: true });
-  const entry = { at: now, rev: g.rev, body: { ok: true, rev: g.rev, ts: Math.floor(Date.now() / 1000), level: g.level, color: g.color,
+  const entry = { at: now, rev: g.rev, gen: gen === undefined ? glanceRevGen : gen, body: { ok: true, rev: g.rev, ts: Math.floor(Date.now() / 1000), level: g.level, color: g.color,
     why: g.why, alerts: (g.alerts || []).slice(0, 3) } };
   // 버리기(쓰기)가 계산 중에 있었으면 옛 사본을 되살리지 않는다 — 다음 폴링이 다시 계산한다.
   if (gen === undefined || gen === glanceRevGen) glanceRevCache = entry;
@@ -4582,6 +4588,214 @@ function jsonEtag(obj, request, rev) {
   const res = json(obj);
   res.headers.set("etag", etag);
   return res;
+}
+
+// ── T29 실시간 푸시(SSE) — 쓰기가 있으면 폴링을 기다리지 않고 그 자리에서 밀어 준다 ──────────────
+// GET /4ai/events → text/event-stream. 첫 마디 `event: hello` 에 지금 rev(폴링과 같은 값), 이어서
+// 쓰기마다 `event: update` {rev, type, id, owner, state, note}. 10초마다 `: ping` 주석.
+// 연결은 Durable Object(FleetEventHub) 하나가 들고, 쓰기 경로가 그 DO 로 publish 한다.
+// rev 는 /4ai/glance/rev 와 같은 함수(glanceSemantic + glanceRev)로 만든다 — 사본 캐시와 어긋나지 않게.
+const EVENTS_MAX_STREAM_S = 300;     // 스트림 수명 상한 — 넘으면 닫고 클라이언트가 다시 붙는다
+const EVENTS_PING_MS = 10000;        // keepalive 주석 간격
+const EVENTS_KEEP = 32;              // 재접속(Last-Event-ID) 메꾸기용 최근 이벤트
+const EVENTS_MAX_CLIENTS = 64;       // 감시 슬롯 30 + 여유
+const SSE_HEADERS = {
+  "content-type": "text/event-stream; charset=utf-8",
+  "cache-control": "no-store, no-cache, must-revalidate",
+  "x-accel-buffering": "no",
+};
+
+// 쓰기 직후의 rev — 같은 세대의 계산이 이미 진행 중이면 그 결과를 같이 쓴다(쓰기 폭주에도 계산은 하나).
+let revEventJob = null, revEventGen = -1;
+function revForEvent(env) {
+  const gen = glanceRevGen;
+  if (glanceRevCache && glanceRevCache.gen === gen) return Promise.resolve(glanceRevCache.rev);
+  if (revEventJob && revEventGen === gen) return revEventJob;
+  revEventGen = gen;
+  revEventJob = refreshGlanceRev(env, Date.now(), gen).then((e) => e.rev).catch(() => null)
+    .finally(() => { if (revEventGen === gen) { revEventJob = null; revEventGen = -1; } });
+  return revEventJob;
+}
+
+// 접속 첫 마디용 — 사본이 살아 있으면 KV · DO 를 다시 읽지 않는다(폴링과 같은 규칙).
+async function revSnapshot(env) {
+  const now = Date.now();
+  const fresh = revMs(env, "GLANCE_REV_FRESH_MS", GLANCE_REV_FRESH_MS);
+  const c = glanceRevCache;
+  if (c && now - c.at <= fresh) return c;
+  try { return await refreshGlanceRev(env, now, glanceRevGen); }
+  catch (_) { return { at: now, rev: null, body: { ok: false, rev: null, level: "warn", color: "yellow", why: "rev 없음", alerts: [] } }; }
+}
+
+function eventsStub(env) {
+  if (!env || !env.EVENTS) return null;
+  try { return env.EVENTS.get(env.EVENTS.idFromName("main")); } catch (_) { return null; }
+}
+
+// 쓰기 경로가 부르는 푸시. ctx 가 있으면 응답을 막지 않고(waitUntil), 없으면 그 자리에서 기다린다(MCP).
+// 실시간 푸시는 덤이다 — 실패해도 쓰기는 그대로 성공한다.
+function publishEvent(env, ctx, ev) {
+  const stub = eventsStub(env);
+  if (!stub) return null;
+  const p = (async () => {
+    try {
+      const rev = await revForEvent(env);
+      const body = { ...ev, rev, ts: nowSec(), at: new Date().toISOString() };
+      const r = await stub.fetch(new Request("https://events/publish", { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
+      return await r.json().catch(() => null);
+    } catch (_) { return null; }
+  })();
+  if (ctx && typeof ctx.waitUntil === "function") { try { ctx.waitUntil(p); } catch (_) { /* 없는 런타임 */ }
+    return { ok: true, scheduled: true }; }
+  return p;
+}
+
+async function eventsResponse(request, env, ctx) {
+  if (request.method !== "GET") return json({ ok: false, error: "use GET" }, 405);
+  const stub = eventsStub(env);
+  if (!stub) return json({ ok: false, error: "events_not_deployed",
+    hint: "Durable Object EVENTS 바인딩이 없다 — 쓰기 폴링(/4ai/glance/rev)으로 돌아간다" }, 503);
+  const url = new URL(request.url);
+  if (url.searchParams.get("stats") === "1") {
+    try {
+      const r = await stub.fetch(new Request("https://events/stats"));
+      return json({ ...(await r.json()), ok: true });
+    } catch (e) { return json({ ok: false, error: "events_unreachable", detail: scrubText(String((e && e.message) || e)).slice(0, 120) }, 503); }
+  }
+  let snap = null;
+  try { snap = await revSnapshot(env); } catch (_) { snap = null; }
+  const b = (snap && snap.body) || {};
+  const hello = JSON.stringify({ ok: true, rev: (snap && snap.rev) || null, ts: nowSec(), level: b.level || null,
+    why: b.why || null, alerts: (b.alerts || []).slice(0, 3), hub: HUB_URL });
+  const q = new URLSearchParams({ hello });
+  const slot = String(url.searchParams.get("slot") || "").replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 24);
+  if (slot) q.set("slot", slot);
+  const last = String(request.headers.get("last-event-id") || url.searchParams.get("last_id") || "").slice(0, 24);
+  const r = await stub.fetch(new Request("https://events/stream?" + q.toString(),
+    { headers: last ? { "last-event-id": last } : {} }));
+  return r;
+}
+
+// ── FleetEventHub — 연결을 들고 있는 Durable Object 하나(이름 "main") ──
+export class FleetEventHub {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env || {};
+    this.clients = new Map();
+    this.cid = 0;
+    this.n = 0;            // 이벤트 번호(밀리초 기준 증가) — Last-Event-ID 메꾸기에 쓴다
+    this.recent = [];
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    try {
+      if (url.pathname === "/stream") return this.stream(request, url);
+      if (url.pathname === "/publish") {
+        if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
+        const raw = await request.text();
+        if (raw.length > 8192) return json({ ok: false, error: "too_large" }, 413);
+        let body = null;
+        try { body = JSON.parse(raw); } catch (_) { return json({ ok: false, error: "bad_json" }, 400); }
+        if (!body || typeof body !== "object") return json({ ok: false, error: "bad_body" }, 400);
+        return json(this.publish(body));
+      }
+      if (url.pathname === "/stats") {
+        return json({ ok: true, clients: this.clients.size, recent: this.recent.length,
+          last_id: this.recent.length ? this.recent[this.recent.length - 1].n : null,
+          labels: [...this.clients.values()].map((c) => c.label).filter(Boolean).slice(0, 64) });
+      }
+    } catch (e) {
+      return json({ ok: false, error: "events_exception", detail: scrubText(String((e && e.message) || e)).slice(0, 160) }, 500);
+    }
+    return json({ ok: false, error: "not_found" }, 404);
+  }
+
+  nextId() {
+    const t = Date.now();
+    this.n = t > this.n ? t : this.n + 1;
+    return this.n;
+  }
+
+  // 한 연결 — 응답을 막지 않게 첫 마디 · 메꾸기는 큐에 넣고 바로 돌려준다.
+  stream(request, url) {
+    const hello = (url.searchParams.get("hello") || "").slice(0, 700);
+    const label = (url.searchParams.get("slot") || "").slice(0, 24);
+    const lastId = Number(request.headers.get("last-event-id") || url.searchParams.get("last_id") || 0) || 0;
+    if (this.clients.size >= EVENTS_MAX_CLIENTS) {
+      const oldest = [...this.clients.values()].sort((a, b) => a.since - b.since)[0];
+      if (oldest) this.drop(oldest.id, "replaced");
+    }
+    const { readable, writable } = new TransformStream();
+    const writer = writable.getWriter();
+    const enc = new TextEncoder();
+    const client = { id: ++this.cid, writer, since: Date.now(), label, dead: false, chain: Promise.resolve(), life: null };
+    client.send = (text) => {
+      client.chain = client.chain.then(async () => {
+        if (client.dead) return;
+        try { await writer.write(enc.encode(text)); } catch (_) { this.drop(client.id, "gone"); }
+      }).catch(() => {});
+      return client.chain;
+    };
+    this.clients.set(client.id, client);
+    client.send("retry: 3000\n\n");
+    if (hello) client.send(`event: hello\ndata: ${hello}\n\n`);
+    if (lastId) for (const e of this.recent) if (e.n > lastId) client.send(renderSse(e));
+    this.startTimer();
+    try {
+      client.life = setTimeout(() => {
+        client.send(`event: bye\ndata: {"reason":"life","max_s":${EVENTS_MAX_STREAM_S}}\n\n`);
+        client.send("").then(() => this.drop(client.id, "expired"));
+      }, EVENTS_MAX_STREAM_S * 1000);
+    } catch (_) { client.life = null; }
+    return new Response(readable, { status: 200, headers: SSE_HEADERS });
+  }
+
+  drop(id, why) {
+    const c = this.clients.get(id);
+    if (!c) return;
+    c.dead = true;
+    this.clients.delete(id);
+    try { if (c.life) clearTimeout(c.life); } catch (_) { /* 없음 */ }
+    try { c.writer.close(); } catch (_) { /* 이미 닫힘 */ }
+    if (!this.clients.size) this.stopTimer();
+    return why;
+  }
+
+  startTimer() {
+    if (this.timer) return;
+    const ms = clampInt(this.env && this.env.EVENTS_PING_MS, 1000, 60000, EVENTS_PING_MS);
+    this.timer = setInterval(() => {
+      const line = `: ping ${nowSec()}\n\n`;
+      for (const c of [...this.clients.values()]) c.send(line);
+    }, ms);
+    try { if (this.timer && typeof this.timer.unref === "function") this.timer.unref(); } catch (_) { /* DO 타이머 */ }
+  }
+
+  stopTimer() {
+    if (!this.timer) return;
+    try { clearInterval(this.timer); } catch (_) { /* 없음 */ }
+    this.timer = null;
+  }
+
+  publish(ev) {
+    const n = this.nextId();
+    const e = { ...ev, n };
+    this.recent.push(e);
+    while (this.recent.length > EVENTS_KEEP) this.recent.shift();
+    const text = renderSse(e);
+    for (const c of [...this.clients.values()]) c.send(text);
+    return { ok: true, id: n, clients: this.clients.size };
+  }
+}
+
+// SSE 한 덩이 — id 는 이벤트 번호, event 는 update(첫 마디는 hello 는 stream 이 직접 쓴다).
+function renderSse(e) {
+  const data = {};
+  for (const [k, v] of Object.entries(e)) if (k !== "n" && v !== undefined) data[k] = v;
+  const name = e.event === "hello" || e.event === "bye" ? e.event : "update";
+  return `id: ${e.n}\nevent: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
 function turnKo(s) {
@@ -4698,7 +4912,7 @@ async function toolPairApp(args, request, env) {
     say: `아이폰에서 ${HUB_URL}/m 을 열고 '일 맡기기'를 누른 뒤 이 6자리를 넣는다(10분 · 한 번).` });
 }
 
-async function boardWrite(request, env, args) {
+async function boardWrite(request, env, args, ctx) {
   let who = relayAgent(request, env, args);
   if (!who) who = await deviceAgent(request, env);
   if (!who) return { status: 401, body: { ok: false, error: "unauthorized", hint: BROWSE_HINTS.unauthorized } };
@@ -4727,7 +4941,18 @@ async function boardWrite(request, env, args) {
     if (args[k] !== undefined && args[k] !== null) body[k] = typeof args[k] === "string" ? args[k].slice(0, 2000) : args[k];
   }
   const res = await relayCall(env, "/board/post", body);
-  if (res && res.ok) bustGlanceRev();   // 판이 바뀌면 rev 도 바뀐다 — 캐시를 즉시 버린다
+  if (res && res.ok) {
+    bustGlanceRev();   // 판이 바뀌면 rev 도 바뀐다 — 캐시를 즉시 버린다
+    // T29 — 판 쓰기를 기다리는 폴링 없이 바로 민다. 응답은 막지 않는다(ctx.waitUntil).
+    const t = res.task && typeof res.task === "object" ? res.task : null;
+    const s = res.status && typeof res.status === "object" ? res.status : null;
+    await publishEvent(env, ctx, { type: "board", action: String(args.action || ""), agent,
+      id: t && t.id ? String(t.id) : (args.id ? String(args.id).toUpperCase().slice(0, 12) : null),
+      owner: t && t.owner ? t.owner : null, state: t && t.state ? t.state : (s && s.state ? s.state : null),
+      kind: t && t.kind ? t.kind : null, title: t && t.title ? clip(t.title, 80) : null,
+      note: t && t.note ? clip(t.note, 140) : (args.note ? clip(String(args.note), 140)
+        : (s && s.doing ? clip(s.doing, 140) : null)), duplicate: res.duplicate === true || res.stored === false });
+  }
   await audit(env, { agent, action: "board:" + String(args.action || "?"), outcome: res.ok ? "ok" : "denied",
     detail: res.ok ? (args.id ? String(args.id).slice(0, 12) : null) : String(res.error || "failed").slice(0, 60) });
   return { status: res.ok ? 200 : 400, body: res };
@@ -4764,8 +4989,8 @@ async function toolGetBoard(args, env) {
   return { content: [{ type: "text", text: boardMd(b) }] };
 }
 
-async function toolUpdateBoard(args, request, env) {
-  const out = await boardWrite(request, env, args);
+async function toolUpdateBoard(args, request, env, ctx) {
+  const out = await boardWrite(request, env, args, ctx);
   return toolResult(out.body, out.status !== 200);
 }
 
@@ -4801,6 +5026,8 @@ async function route(request, env, ctx) {
     }
     // 가벼운 의미 서명 — {rev, ts, level} 만. If-None-Match 가 맞으면 304(본문 0). 사본이 있으면 계산을 건너뛴다.
     if (path === "/4ai/glance/rev" || path === "/4ai/rev") return glanceRevResponse(request, env, ctx);
+    // T29 실시간 푸시 — text/event-stream. 첫 마디에 지금 rev, 쓰기마다 event: update.
+    if (path === "/4ai/events" || path === "/events") return eventsResponse(request, env, ctx);
     if (path === "/4ai/pair") {
       if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
       return handlePair(request, env);
@@ -4815,7 +5042,7 @@ async function route(request, env, ctx) {
         if (raw.length > 4096) return json({ ok: false, error: "too_large" }, 413);
         let body = {};
         try { body = JSON.parse(raw) || {}; } catch (_) { return json({ ok: false, error: "bad_json" }, 400); }
-        const out = await boardWrite(request, env, typeof body === "object" ? body : {});
+        const out = await boardWrite(request, env, typeof body === "object" ? body : {}, ctx);
         return json(out.body, out.status);
       }
       // 판 한 건만 — 폴링 · fast-path 가 18KB 전체 대신 Txx 하나를 받는다(2026-12-16 T40). id 없으면 예전 그대로.
@@ -4833,7 +5060,7 @@ async function route(request, env, ctx) {
     }
     if (path === "/usage/report" || path === "/4ai/usage/report") {
       if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
-      return handleUsageReport(request, env);
+      return handleUsageReport(request, env, ctx);
     }
     if (path === "/usage" || path === "/4ai/usage") return json(await buildUsage(env, { who: url.searchParams.get("who") }));
     if (path === "/4ai/audit" || path === "/audit") {
@@ -4849,7 +5076,7 @@ async function route(request, env, ctx) {
     }
     if (path === "/push") {
       if (request.method !== "POST") return json({ error: "use POST" }, 405);
-      return handlePush(request, env);
+      return handlePush(request, env, ctx);
     }
     if (path === "/keepalive") return json({ ts: nowSec(), render: await pingRender(env) });
 
@@ -4892,6 +5119,7 @@ async function route(request, env, ctx) {
       const agent = relayAgent(request, env, {});
       if (!agent) return json({ error: "unauthorized" }, 401);
       const res = await relayCall(env, "/note", { text: body.text, type: body.type, agent });
+      if (res && res.ok) await publishEvent(env, ctx, { type: "note", agent, kind: String(body.type || "note").slice(0, 16) });
       return json(res, res.ok ? 200 : (res.error === "relay_not_deployed" ? 503 : 400));
     }
 
@@ -4962,6 +5190,8 @@ async function route(request, env, ctx) {
         if (!(prevState && recent && sameJson(withoutVolatile(prevState), withoutVolatile(state)))) {
           await kvPut(env, "4ai:state", JSON.stringify(state).slice(0, FOURAI_STATE_MAX));
           stored = true;
+          await publishEvent(env, ctx, { type: "state", round_id: state.round_id || null,
+            progress: (state.pipeline && state.pipeline.progress) || null, agent: "oracle" });
         }
         const hist = await fouraiHistory(env);
         const entry = {
@@ -5054,7 +5284,7 @@ async function route(request, env, ctx) {
 
 // 인증 없는 읽기 끝점 — 다른 주소의 앱(피클 미니 앱 · 아이폰 홈 화면 웹앱)이 브라우저에서 바로 읽게 CORS 를 연다.
 // 쿠키 · 인증 헤더는 쓰지 않으므로 * 로 충분하다(쓰기 · 인증 끝점은 그대로).
-const PUBLIC_READ = new Set(["/status", "/4ai/brief", "/4ai/board", "/board", "/4ai/glance", "/4ai/glance/rev", "/4ai/rev", "/4ai/series", "/4ai/dash.json", "/usage", "/4ai/usage",
+const PUBLIC_READ = new Set(["/status", "/4ai/brief", "/4ai/board", "/board", "/4ai/glance", "/4ai/glance/rev", "/4ai/rev", "/4ai/events", "/events", "/4ai/series", "/4ai/dash.json", "/usage", "/4ai/usage",
   "/4ai/state", "/4ai/history", "/4ai/health", "/memory", "/relay/status", "/last-tick",
   "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource", "/.well-known/openid-configuration"]);
 

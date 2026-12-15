@@ -1,6 +1,6 @@
 // 로컬 검증: KV/DB 를 흉내 내고 워커의 fetch/scheduled 를 그대로 돌린다.
 // 실행: node test/local.test.mjs
-import worker, { BrowserRelay } from "../src/index.js";
+import worker, { BrowserRelay, FleetEventHub } from "../src/index.js";
 
 function makeKV() {
   const m = new Map();
@@ -1443,6 +1443,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       // 남의 인스턴스가 KV 를 직접 바꾼 것과 같은 상황 — 오래된 사본은 바로 내주고 새 계산은 응답 뒤에(waitUntil)
       const senv = { ...renv, GLANCE_REV_FRESH_MS: "0", GLANCE_REV_STALE_MS: "60000" };
       const s0 = await (await worker.fetch(new Request(base + "/4ai/glance/rev"), senv)).json();
+      await new Promise((r) => setTimeout(r, 3));   // 사본 나이 > 0 — 같은 밀리초에 다시 읽으면 "fresh" 가 될 수 있다(2026-12-16)
       const stx = JSON.parse(raw0);
       stx.pipeline = { ...(stx.pipeline || {}), question: "남의 인스턴스가 바꾼 질문" };
       kv._m.set("4ai:state", JSON.stringify(stx));
@@ -1818,6 +1819,135 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   // 15-10) KV 를 아껴 쓴다 — 판 쓰기 · 속도 제한 · 감사 로그는 DO 저장소만
   check("판 쓰기 · 속도 제한 · 감사 로그는 KV 를 쓰지 않는다", menv.FLEET_KV._m.get("usage:self") !== undefined &&
     [...menv.FLEET_KV._m.keys()].every((k) => k === "usage:self"), JSON.stringify([...menv.FLEET_KV._m.keys()]));
+}
+
+// 16) T29 실시간 푸시(SSE) — GET /4ai/events · 쓰기 즉시 event: update · keepalive · 폴링 rev 와 같은 값
+{
+  function sseState() {
+    const m = new Map();
+    return {
+      _m: m,
+      storage: {
+        async get(k) { return m.has(k) ? m.get(k) : undefined; },
+        async put(k, v) { m.set(k, v); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+      },
+      acceptWebSocket() {}, getWebSockets() { return []; }, setWebSocketAutoResponse() {},
+    };
+  }
+  const relay2 = new BrowserRelay(sseState(), {});
+  const hub = new FleetEventHub({}, { EVENTS_PING_MS: "1000" });
+  const senv = { ...fenv, FLEET_KV: makeKV(),
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => relay2.fetch(new Request(i, init)) }) },
+    EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hub.fetch(new Request(i, init)) }) } };
+  const pending = [];
+  const sctx = { waitUntil: (p) => { pending.push(p); } };
+  const drain = async () => { const all = pending.splice(0); await Promise.all(all.map((p) => p.catch(() => null))); };
+  const dec = new TextDecoder();
+  // 읽기는 한 줄기(background pump)로만 — 읽기를 버리면 그 덩이를 잃는다.
+  function pump(reader) {
+    const box = { buf: "", done: false };
+    box.ready = (async () => {
+      try {
+        for (;;) {
+          const s = await reader.read();
+          if (s.done) { box.done = true; break; }
+          box.buf += dec.decode(s.value, { stream: true });
+        }
+      } catch (_) { box.done = true; }
+    })();
+    return box;
+  }
+  async function waitFor(box, needle, from = 0, ms = 3000) {
+    const t0 = Date.now();
+    while (!box.buf.slice(from).includes(needle) && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 20));
+    return box.buf.slice(from);
+  }
+  const dataOf = (text, ev) => {
+    const m = new RegExp(`event: ${ev}\\ndata: (.+)\\n`).exec(text);
+    try { return m ? JSON.parse(m[1]) : null; } catch (_) { return null; }
+  };
+
+  // 16-1) 바인딩이 없으면 503 — 클라이언트는 기존 폴링으로 돌아간다
+  r = await worker.fetch(new Request(base + "/4ai/events"), fenv, sctx);
+  j = await r.json();
+  check("SSE: EVENTS 바인딩 없으면 503 events_not_deployed", r.status === 503 && j.error === "events_not_deployed", `${r.status} ${JSON.stringify(j)}`);
+
+  // 16-2) 스트림 열기 — text/event-stream · retry · 첫 마디 hello(지금 rev)
+  let res = await worker.fetch(new Request(base + "/4ai/events?slot=test"), senv, sctx);
+  check("SSE: 200 text/event-stream", res.status === 200 && String(res.headers.get("content-type")).startsWith("text/event-stream"),
+    `${res.status} ${res.headers.get("content-type")}`);
+  check("SSE: CORS 열림", res.headers.get("access-control-allow-origin") === "*", String(res.headers.get("access-control-allow-origin")));
+  const box = pump(res.body.getReader());
+  let got = await waitFor(box, "event: hello");
+  check("SSE: retry 힌트", got.includes("retry: 3000"), got.slice(0, 60));
+  const hello = dataOf(got, "hello");
+  check("SSE: hello 에 rev", !!hello && typeof hello.rev === "string" && hello.rev.length >= 8, JSON.stringify(hello));
+  const revJson = await (await worker.fetch(new Request(base + "/4ai/glance/rev"), senv, sctx)).json();
+  check("SSE: hello rev = /4ai/glance/rev rev (캐시 호환)", hello && hello.rev === revJson.rev, `${hello && hello.rev} vs ${revJson.rev}`);
+
+  // 16-3) 판 쓰기 → 폴링 없이 바로 event: update (id · owner · state · note · rev)
+  const mark = box.buf.length;
+  const t0 = Date.now();
+  r = await worker.fetch(new Request(base + "/4ai/board", { method: "POST", headers: { authorization: "Bearer " + fenv.FOURAI_TOKEN_PICKLE },
+    body: JSON.stringify({ action: "add", title: "T29 SSE 실측", owner: "pickle", state: "doing" }) }), senv, sctx);
+  j = await r.json();
+  check("SSE: 판 쓰기 200", r.status === 200 && j.ok === true, JSON.stringify(j));
+  await drain();
+  let ev = await waitFor(box, "event: update", mark);
+  const ms = Date.now() - t0;
+  const upd = dataOf(ev, "update");
+  check("SSE: 판 쓰기 → event: update 도착", !!upd, ev.slice(0, 200));
+  check("SSE: update 에 판 · 일 · 주인 · 상태 · rev", !!upd && upd.type === "board" && upd.id === j.id && upd.owner === "pickle" &&
+    upd.state === "doing" && typeof upd.rev === "string" && upd.agent === "pickle", JSON.stringify(upd));
+  check("SSE: update 가 1초 안", ms < 1500, `${ms}ms`);
+  const rev2 = await (await worker.fetch(new Request(base + "/4ai/glance/rev"), senv, sctx)).json();
+  check("SSE: update rev = 폴링 rev (같은 함수)", upd && upd.rev === rev2.rev, `${upd && upd.rev} vs ${rev2.rev}`);
+  const evId = Number((/id: (\d+)\nevent: update/.exec(ev) || [])[1] || 0);
+  check("SSE: 이벤트 id 가 숫자", evId > 0, String(evId));
+
+  // 16-4) 노트 · /push 도 같은 문으로
+  let mark2 = box.buf.length;
+  r = await worker.fetch(new Request(base + "/memory/note", { method: "POST", headers: { authorization: "Bearer " + fenv.FOURAI_TOKEN_PICKLE },
+    body: JSON.stringify({ text: "T29 SSE 실시간 확인", type: "note" }) }), senv, sctx);
+  await drain();
+  let ev2 = await waitFor(box, "event: update", mark2);
+  const nt = dataOf(ev2, "update");
+  check("SSE: /memory/note → note event", !!nt && nt.type === "note" && nt.agent === "pickle", JSON.stringify(nt));
+  mark2 = box.buf.length;
+  r = await worker.fetch(new Request(base + "/push", { method: "POST", headers: { authorization: "Bearer " + fenv.HUB_TOKEN },
+    body: JSON.stringify({ id: "h1", workers_ok: true, tests_ok: true, cpu_pct: 12.5 }) }), senv, sctx);
+  await drain();
+  ev2 = await waitFor(box, "event: update", mark2);
+  const nd = dataOf(ev2, "update");
+  check("SSE: /push → node event", !!nd && nd.type === "node" && nd.node === "h1", JSON.stringify(nd));
+
+  // 16-5) keepalive 주석
+  const mark3 = box.buf.length;
+  const pings = await waitFor(box, ": ping", mark3, 2500);
+  check("SSE: : ping keepalive", pings.includes(": ping"), pings.slice(0, 120));
+
+  // 16-6) 연결 수 · 라벨
+  r = await worker.fetch(new Request(base + "/4ai/events?stats=1"), senv, sctx);
+  j = await r.json();
+  check("SSE: stats 연결 1 · 라벨", j.ok === true && j.clients === 1 && (j.labels || []).includes("test"), JSON.stringify(j));
+
+  // 16-7) Last-Event-ID 메꾸기 — 끊긴 사이 이벤트를 다시 준다
+  const res2 = await worker.fetch(new Request(base + "/4ai/events?slot=resume", { headers: { "last-event-id": String(evId - 100000) } }), senv, sctx);
+  const box2 = pump(res2.body.getReader());
+  const got2 = await waitFor(box2, "event: update");
+  check("SSE: 끊긴 사이 이벤트를 메꾼다", got2.includes("event: update") && got2.includes('"type":"board"'), got2.slice(-200));
+
+  // 16-8) 잘못된 publish 는 거절(DO 직접)
+  const bad = await hub.fetch(new Request("https://events/publish", { method: "POST", body: "not json" }));
+  check("SSE: 깨진 publish 400", bad.status === 400, String(bad.status));
+  const stats = await (await hub.fetch(new Request("https://events/stats"))).json();
+  check("SSE: DO stats 두 연결", stats.clients === 2, JSON.stringify(stats));
+
+  // 정리 — 열린 연결·타이머가 남지 않게
+  for (const id of [...hub.clients.keys()]) hub.drop(id, "test");
+  hub.stopTimer();
 }
 
 // 11) 없는 경로

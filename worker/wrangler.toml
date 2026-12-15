@@ -35,6 +35,16 @@ binding = "AI"
 name = "RELAY"
 class_name = "BrowserRelay"
 
+# T29 실시간 푸시(SSE) — GET /4ai/events 연결을 들고 있는 DO. 무료 플랜이라 SQLite 저장소 클래스.
+[[durable_objects.bindings]]
+name = "EVENTS"
+class_name = "FleetEventHub"
+
 [[migrations]]
 tag = "v1-relay"
 new_sqlite_classes = ["BrowserRelay"]
+
+[[migrations]]
+tag = "v2-events"
+old_tag = "v1-relay"
+new_sqlite_classes = ["FleetEventHub"]

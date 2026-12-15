@@ -36,6 +36,9 @@ _OFF = ("off", "none", "-")
 # 원격 브라우저 · 공용 기억 메모 중계(Durable Object). 무료 플랜은 SQLite 저장소 클래스만 — 처음 한 번 이주가 필요하다.
 RELAY_CLASS = "BrowserRelay"
 RELAY_TAG = "v1-relay"
+# T29 실시간 푸시(SSE) — 연결을 들고 있는 두 번째 DO 클래스. 이주 태그로 한 번만 만든다.
+EVENTS_CLASS = "FleetEventHub"
+EVENTS_TAG = "v2-events"
 
 
 def call(method: str, path: str, token: str, body=None, ctype="application/json", raw: bytes | None = None):
@@ -114,6 +117,24 @@ def relay_metadata(tag) -> dict | None:
     mig = {"new_tag": RELAY_TAG, "new_sqlite_classes": [RELAY_CLASS]}
     if tag:
         mig["old_tag"] = tag
+    return mig
+
+
+def events_metadata(tag) -> dict | None:
+    """이주 태그가 EVENTS_TAG 가 아니면 FleetEventHub 만들기 이주를 붙인다(한 번만).
+
+    아직 DO 가 하나도 없는 스크립트(tag == "")면 두 클래스를 한 이주로 만든다.
+    태그를 못 읽었으면(None) 이미 적용됐을 수 있어 이주를 붙이지 않는다(올리기가 거부하면
+    부르는 쪽이 이주 없이 한 번 더 올린다).
+    """
+    if tag == EVENTS_TAG or tag is None:
+        return None
+    mig = {"new_tag": EVENTS_TAG}
+    if tag:
+        mig["old_tag"] = tag
+        mig["new_sqlite_classes"] = [EVENTS_CLASS]
+    else:
+        mig["new_sqlite_classes"] = [RELAY_CLASS, EVENTS_CLASS]
     return mig
 
 
@@ -221,10 +242,12 @@ def main() -> int:
     }
     if not args.no_relay:
         metadata["bindings"].append({"type": "durable_object_namespace", "name": "RELAY", "class_name": RELAY_CLASS})
-        mig = relay_metadata(live_migration_tag(acct, token))
+        metadata["bindings"].append({"type": "durable_object_namespace", "name": "EVENTS", "class_name": EVENTS_CLASS})
+        tag = live_migration_tag(acct, token)
+        mig = events_metadata(tag)   # v2-events 가 v1-relay 를 이어받는다(old_tag)
         if mig:
             metadata["migrations"] = mig
-        print(f"중계 DO: {RELAY_CLASS} (이주 {'추가 ' + mig['new_tag'] if mig else '이미 적용'})")
+        print(f"중계 DO: {RELAY_CLASS} · 실시간 DO: {EVENTS_CLASS} (이주 {'추가 ' + mig['new_tag'] if mig else '이미 적용'})")
 
     def upload(meta):
         body, ctype = multipart(
