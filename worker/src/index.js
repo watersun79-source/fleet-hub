@@ -4674,7 +4674,11 @@ async function eventsResponse(request, env, ctx) {
   const last = String(request.headers.get("last-event-id") || url.searchParams.get("last_id") || "").slice(0, 24);
   const r = await stub.fetch(new Request("https://events/stream?" + q.toString(),
     { headers: last ? { "last-event-id": last } : {} }));
-  return r;
+  // DO 가 돌려준 응답의 머리글은 그 자리에서 못 바꿔서, PUBLIC_READ 의 CORS 설정이 조용히 실패한다.
+  // 브라우저(EventSource)도 읽을 수 있게 여기서 한 겹 새 Response 로 감싸 머리글을 붙인다.
+  const out = new Response(r.body, { status: r.status, headers: r.headers });
+  out.headers.set("access-control-allow-origin", "*");
+  return out;
 }
 
 // ── FleetEventHub — 연결을 들고 있는 Durable Object 하나(이름 "main") ──
