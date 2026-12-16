@@ -3677,8 +3677,12 @@ export class BrowserRelay {
       }
       const n = ((await this.state.storage.get("bn")) || 0) + 1;
       const state = ["todo", "doing", "blocked"].includes(body.state) ? body.state : "todo";
+      // add 에 실린 note 를 버리면, 올리는 쪽이 add 1방으로 지시(예: [즉시] 문구)를 못 싣고
+      // add→update 2방을 써야 한다(2026-12-16 T50 에서 실제로 note 가 비어 있었다).
+      const addNote = boardText(body.note, BOARD_NOTE);
       const task = { id: "T" + n, kind, title, detail: boardText(body.detail, BOARD_DETAIL) || null,
-        owner: owner(body.owner, kind === "ask" ? "4ai" : "any"), state, by: agent, at: t, up: t, note: null, log: [] };
+        owner: owner(body.owner, kind === "ask" ? "4ai" : "any"), state, by: agent, at: t, up: t,
+        note: addNote || null, log: addNote ? [{ at: t, by: agent, note: clip(addNote, 80) }] : [] };
       tasks.push(task);
       await this.state.storage.put("bn", n);
       await this.state.storage.put("bt", boardPrune(tasks, t));

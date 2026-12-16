@@ -1182,8 +1182,11 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     out = await call("update_board", { action: "add", title: "Copilot 켤지 결정 — 연락 010-1234-5678", owner: "user", token: tok });
     check("사람 몫 · 개인정보 치환", out.structuredContent.id === "T2" && out.structuredContent.task.title.includes("[PII:phone]") &&
       !out.structuredContent.task.title.includes("1234-5678"), JSON.stringify(out.structuredContent));
-    out = await call("update_board", { action: "add", kind: "ask", title: "gpt-oss 하루 30회를 어디에 먼저 쓸까", token: "agent-gemini-1" });
+    out = await call("update_board", { action: "add", kind: "ask", title: "gpt-oss 하루 30회를 어디에 먼저 쓸까", note: "[즉시] note 실림 확인", token: "agent-gemini-1" });
     check("질문(ask)은 4-AI 몫", out.structuredContent.id === "T3" && out.structuredContent.task.owner === "4ai" && out.structuredContent.task.kind === "ask");
+    check("add 도 note·기록을 남긴다(예전엔 버려서 add→update 2방 필요)",
+      out.structuredContent.task.note === "[즉시] note 실림 확인" && out.structuredContent.task.log[0].by === "gemini",
+      JSON.stringify(out.structuredContent.task));
     out = await call("update_board", { action: "add", title: "x", token: tok });
     check("제목 너무 짧으면 거절", out.isError && out.structuredContent.error === "title_required");
     out = await call("update_board", { action: "update", id: "t1", state: "doing", note: "h1 에서 재는 중", token: "agent-claude-1" });
