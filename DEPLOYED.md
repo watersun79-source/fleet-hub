@@ -200,3 +200,16 @@ JSON-RPC 2.0 Streamable HTTP, **세션·SSE 없는 매 요청 완결형**(Worker
 | 함정 | BrowserRelay 클래스를 고쳤으므로 **DO 인스턴스가 옛 코드로 계속 돈다**(오라클 중계 WebSocket 이 붙어 축출 안 됨). 두 호기의 `relay_worker` 를 내렸다 다시 띄워 소켓을 끊고 새 클래스를 실었다 — `pkill -f "relay_worker.py --node h1"` 은 SSH 명령줄 자체가 패턴에 걸려 세션이 함께 죽으니(`RC -1`) 결과는 따로 확인하고 `nohup python3 -B relay_worker.py --node hN` 으로 다시 띄운다. |
 | 검증(라이브) | `/4ai/brief` **200 · 0.13s · 3.1KB** · `/4ai/glance/rev` **200 · 0.04s** · `/4ai/board` **200 · 0.08s · 16.6KB** · `/status` 200 · `/relay/status` 200. `relay/status.kv_cache` = `{keys:12, hits:768, kvReads:0, misses:0}` (18회 연속 읽기 뒤). 두 호기 중계 재접속 `{h1,h2}` caps `fetch·memory·render·kaggle`, busy false. `brief.level` `critical(worker_down)` → `ok` — 06:5x KV 장애 동안 오라클이 `/status` 를 못 읽어 doctor 판정이 굳어 있던 것을 `4ai.py doctor --node h1` 로 다시 재게 해 풀었다(그 뒤 `info:quota_resting`·`info:heal_recurring` 만). |
 | 커밋 | `watersun79-source/fleet-hub` PR #44 → main `d8b57fa` (main 직접 push 없음) |
+
+## SSE board 이벤트에 Muse sig·muse_changed — 피클–뮤즈 거의 실시간화 — 2026-12-17 12:0x KST, PR #46
+
+| 항목 | 내용 |
+|---|---|
+| 배경 | T68·T70 — 뮤즈가 board 를 다시 조회하지 않고 SSE 이벤트만으로 fast-path 판정을 하게 해 달라는 요청(T70 합의 모양). |
+| 이벤트 추가 | board 이벤트에 `sig`: `{level, h1:[ok,tests_ok], h2:[ok,tests_ok], doctor:[codes], open, blocked, tasks:["T68:doing:muse"], muse:[{id,state,by,note}], stalled_doing:[id(>1200s)], alerts:[...]}` · `muse_changed:[{id,state,by,title,detail,note,at,up}]`(원문, 140자 clip 아님) · top-level `detail`. `sig.muse.note`는 본인 글(`by=muse` 또는 `[뮤즈` 접두사)이면 `"self"`. |
+| 구현 | `buildGlance` 끝에서 비열거 속성 `__sseSig` 생성(기존 `/4ai/glance` JSON 모양 불변) → `refreshGlanceRev` 캐시 엔트리에 `sig` 저장 → `revForEvent`가 엔트리 반환 → `publishEvent`가 board 이벤트에 `sig` 첨부. `/4ai/board` 쓰기 `publishEvent`에 `detail`·`muse_changed` 추가. |
+| 시험 | 오라클 1호기 `~/node20/bin/node test/local.test.mjs` → **454 passed / 0 failed** (451 + 신규 3) |
+| 배포 | PR #46 → main `a7df657` 머지 → 일회성 토큰 `pickle-sse-muse-sig 2026-12-17`(Workers 편집 템플릿, 영역 정책 삭제·계정 정책만, 7일) → 금고 `capture-secret` → `cf_deploy.py --code-only --account 23ded43818894c2544f28cce5a0adbe3` → 업로드 OK · 시크릿 유지 · cron `*/10` 유지 → 대시보드에서 **즉시 삭제** · 금고 `delete-secret CF_DEPLOY_TOKEN`. |
+| 검증(라이브) | T73·T75·T78·T82 의 SSE update 에 `sig` · `muse_changed` 도착 확인(`has_sig:true, has_muse_changed:true`) · `/4ai/glance` 응답에 `__sseSig` 미노출 · `/4ai/brief` level ok. |
+| 함정 | 이 토큰은 **계정 API 토큰**이라 `/user/tokens/verify` 는 `Invalid API Token` 을 준다(실제로는 `GET /accounts/.../workers/scripts` 가 200 — 그 엔드포인트로 확인). Durable Object 클래스는 안 건드렸으므로 relay_worker 재시작 불필요. |
+| 커밋 | `watersun79-source/fleet-hub` PR #46 → main `a7df657` (main 직접 push 없음) |
