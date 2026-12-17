@@ -1449,7 +1449,9 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       await new Promise((r) => setTimeout(r, 3));   // 사본 나이 > 0 — 같은 밀리초에 다시 읽으면 "fresh" 가 될 수 있다(2026-12-16)
       const stx = JSON.parse(raw0);
       stx.pipeline = { ...(stx.pipeline || {}), question: "남의 인스턴스가 바꾼 질문" };
+      // 다른 isolate 의 kvPut 과 같은 효과 — KV 에 쓰고 DO 메모리 사본에도 알린다(2026-12-17 DO KV 캐시).
       kv._m.set("4ai:state", JSON.stringify(stx));
+      await relay.kvSetMany({ key: "4ai:state", v: JSON.stringify(stx) });
       const pending = [];
       r = await worker.fetch(new Request(base + "/4ai/glance/rev"), senv, { waitUntil: (p) => { pending.push(p); } });
       const s1 = await r.json();
@@ -1566,6 +1568,87 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   } finally {
     globalThis.fetch = realFetch;
   }
+}
+
+// 14-2) DO 메모리 KV 캐시 — 2026-12-17 KV 읽기 하루 한도(10만) 초과 500 뒤 근본 수정.
+// 읽기는 Durable Object 메모리(콜드 스타트에만 KV · 그다음엔 DO SQLite)에서, 쓰기는 그 자리에서 사본을 고친다.
+{
+  function cacheDoState() {
+    const m = new Map();
+    return {
+      _m: m,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list({ prefix = "" } = {}) { return new Map([...m.entries()].filter(([k]) => k.startsWith(prefix)).sort()); },
+      },
+      acceptWebSocket() {}, getWebSockets() { return []; }, setWebSocketAutoResponse() {},
+    };
+  }
+  const kvc = makeKV();
+  let gets = 0;
+  const kvGet0 = kvc.get.bind(kvc);
+  kvc.get = async (k) => { gets++; return kvGet0(k); };
+  await kvc.put("4ai:state", JSON.stringify({ round_id: "r-cache", pipeline_at: new Date().toISOString(),
+    hub: { build: "abc", in_sync: true }, pipeline: { progress: "1/4", current: "claude" } }));
+  await kvc.put("nodes", JSON.stringify(["h1"]));
+  await kvc.put("node:h1", JSON.stringify({ id: "h1", recv_ts: Math.floor(Date.now() / 1000), cpu_pct: 12, tests_ok: true }));
+  const cst = cacheDoState();
+  let relayCalls = 0;
+  const crelay = new BrowserRelay(cst, { FLEET_KV: kvc });
+  const cenv = { FLEET_KV: kvc, HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456", RENDER_URL: "",
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (input, init) => { relayCalls++; return crelay.fetch(new Request(input, init)); } }) } };
+
+  gets = 0;
+  r = await worker.fetch(new Request(base + "/4ai/brief"), cenv);
+  j = await r.json();
+  check("KV 캐시: 첫 읽기(콜드 스타트)는 KV 에서 · brief 200", r.status === 200 && j.pipeline.round_id === "r-cache" && gets > 0, `gets=${gets}`);
+  const firstGets = gets;
+  // 두 번째 읽기 — KV 를 한 번도 안 읽는다(DO 메모리 · 게시 판도 같은 묶음)
+  gets = 0;
+  relayCalls = 0;
+  r = await worker.fetch(new Request(base + "/4ai/brief"), cenv);
+  j = await r.json();
+  check("KV 캐시: 두 번째 brief 는 KV 읽기 0", r.status === 200 && j.pipeline.round_id === "r-cache" && gets === 0, `gets=${gets}`);
+  check("KV 캐시: 한 요청의 중계(DO) 호출은 묶음 1번", relayCalls <= 2, `relay=${relayCalls} first=${firstGets}`);
+  gets = 0;
+  r = await worker.fetch(new Request(base + "/4ai/board"), cenv);
+  j = await r.json();
+  check("KV 캐시: /4ai/board 도 KV 읽기 0", r.status === 200 && j.ok === true && gets === 0, `gets=${gets}`);
+  r = await worker.fetch(new Request(base + "/status"), cenv);
+  j = await r.json();
+  check("KV 캐시: /status 도 KV 읽기 0", r.status === 200 && gets === 0 && j.nodes.h1.cpu_pct === 12, `gets=${gets}`);
+  // 쓰기는 그 자리에서 사본을 고친다 — 다음 읽기가 KV 를 안 읽고 새 값을 본다
+  r = await worker.fetch(new Request(base + "/4ai/state", { method: "POST",
+    headers: { authorization: "Bearer oracle-token-456", "content-type": "application/json" },
+    body: JSON.stringify({ state: { round_id: "r-new", pipeline_at: new Date().toISOString(), hub: {} } }) }), cenv);
+  check("KV 캐시: 상태 게시 200", r.status === 200, String(r.status));
+  gets = 0;
+  r = await worker.fetch(new Request(base + "/4ai/brief"), cenv);
+  j = await r.json();
+  check("KV 캐시: 쓰기 뒤 새 값(추가 KV 읽기 0)", j.pipeline.round_id === "r-new" && gets === 0, `gets=${gets} ${j.pipeline.round_id}`);
+  r = await worker.fetch(new Request(base + "/push", { method: "POST", headers: { authorization: "Bearer test-token-123" },
+    body: JSON.stringify({ id: "h1", cpu_pct: 55 }) }), cenv);
+  gets = 0;
+  j = await (await worker.fetch(new Request(base + "/status"), cenv)).json();
+  check("KV 캐시: /push 뒤 노드 값도 새 것(추가 KV 읽기 0)", j.nodes.h1.cpu_pct === 55 && gets === 0, `gets=${gets} ${j.nodes.h1.cpu_pct}`);
+  // DO 가 잠들었다 깬 것과 같은 상황 — 같은 저장소로 새 인스턴스. KV 를 다시 읽지 않고 SQLite(kvc:*)에서 되살린다.
+  const awake = new BrowserRelay(cst, { FLEET_KV: kvc });
+  const aenv = { ...cenv, RELAY: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => awake.fetch(new Request(i, init)) }) } };
+  gets = 0;
+  j = await (await worker.fetch(new Request(base + "/4ai/brief"), aenv)).json();
+  check("KV 캐시: DO 재기동 뒤에도 KV 0(디스크 사본에서)", j.pipeline.round_id === "r-new" && gets === 0, `gets=${gets}`);
+  r = await worker.fetch(new Request(base + "/relay/status"), cenv);
+  j = await r.json();
+  check("/relay/status 에 KV 캐시 통계", j.ok === true && j.kv_cache && typeof j.kv_cache.keys === "number" && j.kv_cache.keys > 0, JSON.stringify(j.kv_cache));
+  // 묶음 실패(DO 가 KV 를 못 봄) 때는 워커가 KV 로 내려가 값이 비지 않는다
+  const blind = new BrowserRelay(cacheDoState(), {});
+  const benv = { ...cenv, RELAY: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => blind.fetch(new Request(i, init)) }) } };
+  j = await (await worker.fetch(new Request(base + "/4ai/brief"), benv)).json();
+  check("KV 캐시: DO 가 KV 를 못 봐도 워커가 채워 brief 정상", j.pipeline.round_id === "r-new", JSON.stringify(j.pipeline));
+  j = await (await worker.fetch(new Request(base + "/4ai/brief"), benv)).json();
+  check("KV 캐시: 채운 뒤에는 같은 DO 사본으로 답한다", j.pipeline.round_id === "r-new");
 }
 
 // 11) MCP OAuth (Gemini 맞춤 앱 연결) — discovery · authorize(PKCE) · token · /mcp 401 안내

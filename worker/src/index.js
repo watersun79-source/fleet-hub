@@ -231,6 +231,99 @@ async function kvWrite(env, op, key, value, opts) {
 function kvPut(env, key, value, opts) { return kvWrite(env, "put", key, value, opts); }
 function kvDel(env, key) { return kvWrite(env, "delete", key); }
 
+// ── DO 메모리 캐시(BrowserRelay) — 2026-12-17 KV 읽기 하루 10만 회 초과(500) 뒤 근본 수정 ──────────────
+// /4ai/brief · glance · glance/rev · board · events 같은 읽기가 매 요청마다 KV get() 을 때리지 않게,
+// BrowserRelay DO 가 KV 값(상태 · 이력 · 노드 · usage:self · pickle_ack …)을 메모리에 들고 첫 요청(콜드 스타트)에만
+// KV 를 읽는다. 쓰기(kvPut/kvDel)는 DO 캐시도 그 자리에서 바꾼다. DO 가 잠들었다 깨면 SQLite 저장소(kvc:*)에서
+// 되살리고, 그것도 없을 때만 KV 로 내려간다. 한 요청의 KV 읽기는 DO 한 번 호출(묶음)로 끝낸다(DO 요청 한도 10만/일도 아낀다).
+const KV_CACHE_PREFIX = "kvc:";             // DO SQLite 저장소 사본 키 접두사
+const KV_CACHE_TTL_MS = 10 * 60 * 1000;     // 쓰기 알림이 빠졌을 때를 위한 안전 수명(평소엔 쓰기가 바로 바꾼다)
+const KV_CACHE_TTL_MAX_MS = 24 * 3600 * 1000;
+const KV_CACHE_MAX = 256;
+const KV_HOT_KEYS = ["4ai:state", "4ai:history", "4ai:guide", "4ai:queue", "nodes", "node:h1", "node:h2",
+  "render:last_ok", "usage:self", "4ai:pickle_ack", "last_tick", "4ai:mcp:probe"];
+
+function kvCacheTtl(env) {
+  const v = Number(env && env.KV_CACHE_TTL_MS);
+  return Number.isFinite(v) && v >= 0 ? Math.min(v, KV_CACHE_TTL_MAX_MS) : KV_CACHE_TTL_MS;
+}
+
+// 한 요청 동안 env.FLEET_KV 를 감싼다 — 첫 get 에서 DO 캐시를 묶음 하나로 받아 오고(게시 판까지 같이),
+// 이 요청의 나머지 get 은 메모리에서 답한다. put/delete 는 KV 에 쓴 뒤 DO 캐시도 그 자리에서 고친다.
+// RELAY 가 없는 환경(로컬 시험 일부)에서는 감싸지 않고 예전 그대로 env.FLEET_KV 를 쓴다.
+function kvCacheEnv(env) {
+  if (!env || !env.RELAY || !env.FLEET_KV) return env;
+  const real = env.FLEET_KV;
+  if (real.__cached) return env;
+  const ttl = kvCacheTtl(env);
+  const memo = new Map();
+  const shared = { boardValue: undefined };
+  let loaded = false, loading = null;
+
+  const remember = (values) => {
+    for (const [k, v] of Object.entries(values || {})) memo.set(k, v === undefined ? null : v);
+  };
+  const load = async (keys, withBoard) => {
+    try {
+      const r = await relayCall(env, "/kv/get", { keys, ttl_ms: ttl, board: !!withBoard });
+      if (r && r.ok && r.values && typeof r.values === "object") {
+        remember(r.values);
+        if (withBoard && r.board !== undefined) shared.boardValue = r.board;
+        const missed = Array.isArray(r.missed) ? r.missed.filter((k) => typeof k === "string") : [];
+        if (missed.length) {
+          // DO 에 KV 바인딩이 없거나(시험) 콜드 스타트로 비었을 때만 여기로 — 워커가 KV 를 한 번 읽어 DO 에 채운다.
+          const got = await Promise.all(missed.map(async (k) => [k, await real.get(k)]));
+          const vals = Object.fromEntries(got.map(([k, v]) => [k, v === undefined ? null : v]));
+          remember(vals);
+          relayCall(env, "/kv/set", { values: vals, ttl_ms: ttl }).catch(() => null);
+        }
+        return;
+      }
+    } catch (_) { /* DO 에 닿지 못하면 KV 를 직접 읽는다 */ }
+    try {
+      const got = await Promise.all(keys.map(async (k) => [k, await real.get(k)]));
+      remember(Object.fromEntries(got.map(([k, v]) => [k, v === undefined ? null : v])));
+    } catch (_) { /* 읽기 실패는 부르는 쪽이 예전처럼 처리 */ }
+  };
+  const ensureLoaded = () => {
+    if (loaded) return Promise.resolve();
+    if (!loading) loading = load(KV_HOT_KEYS, true).then(() => { loaded = true; }).finally(() => { loading = null; });
+    return loading;
+  };
+  // 판을 같은 요청에서 먼저 읽었더라도, 판을 쓴 뒤에는 묶음 사본을 버리고 다시 받는다.
+  shared.board = async () => { await ensureLoaded(); return shared.boardValue; };
+  shared.invalidateBoard = () => { shared.boardValue = undefined; };
+
+  const facet = {
+    __cached: true,
+    __kv: real,          // 요청 사이 재사용 캐시(selfCache)가 같은 KV 를 알아보게
+    async get(key) {
+      const k = String(key);
+      if (memo.has(k)) return memo.get(k);
+      await ensureLoaded();
+      if (memo.has(k)) return memo.get(k);
+      await load([k], false);
+      return memo.has(k) ? memo.get(k) : null;
+    },
+    async put(key, value, opts) {
+      await real.put(key, value, opts);
+      const k = String(key);
+      const v = typeof value === "string" ? value : String(value);
+      memo.set(k, v);
+      try { await relayCall(env, "/kv/set", { key: k, v, ttl_ms: ttl }); } catch (_) { /* 캐시 갱신 실패는 무시 */ }
+    },
+    async delete(key) {
+      await real.delete(key);
+      const k = String(key);
+      memo.set(k, null);
+      try { await relayCall(env, "/kv/set", { key: k, v: null, ttl_ms: ttl }); } catch (_) { /* 무시 */ }
+    },
+  };
+  return new Proxy(env, {
+    get(t, p) { if (p === "FLEET_KV") return facet; if (p === "__hubCache") return shared; return Reflect.get(t, p, t); },
+  });
+}
+
 function kvFailResponse(info) {
   const retry = info.quota ? secondsToUtcMidnight() : 60;
   const res = json({ ok: false, error: "kv_write_failed", op: info.op, key: info.key, detail: info.detail,
@@ -947,15 +1040,17 @@ function liveWindows(rec, nowMs) {
 }
 
 const selfCache = new WeakMap();   // KV 별 { v, at } — 한 isolate 안에서 60초 재사용(KV 읽기 아낌)
+// 캐시 환경(Proxy)은 요청마다 새로 만들므로, 알맹이 KV 객체를 열쇠로 삼아 요청 사이에도 재사용한다(2026-12-17).
+function kvKey(env) { const kv = env && env.FLEET_KV; return (kv && kv.__kv) || kv; }
 async function readSelfUsage(env) {
-  const c = selfCache.get(env.FLEET_KV);
+  const c = selfCache.get(kvKey(env));
   if (c && Math.abs(Date.now() - c.at) < 60 * 1000) return c.v;
   let v = {};
   try {
     const x = JSON.parse((await env.FLEET_KV.get(SELF_KEY)) || "null");
     if (x && typeof x === "object" && !Array.isArray(x)) v = x;
   } catch { /* 깨진 값은 비어 있는 것으로 */ }
-  selfCache.set(env.FLEET_KV, { v, at: Date.now() });
+  selfCache.set(kvKey(env), { v, at: Date.now() });
   return v;
 }
 
@@ -1014,7 +1109,7 @@ async function reportUsage(env, agent, args) {
       hint: "pct(앱이 보여 주는 오늘 사용량 %, 0~100) 또는 windows[{name: 5h·7d·day·week·month, pct, resets_at}]" } };
   }
   const nowMs = Date.now();
-  selfCache.delete(env.FLEET_KV);   // 쓰기 판단은 늘 KV 의 최신 값으로
+  selfCache.delete(kvKey(env));   // 쓰기 판단은 늘 KV 의 최신 값으로
   const cur = { ...(await readSelfUsage(env)) };
   const prev = cur[agent];
   if (selfFresh(prev, agent, nowMs) && Math.abs(Number(prev.pct) - pct) < SELF_MIN_STEP && !(pct >= 100 && Number(prev.pct) < 100) &&
@@ -1027,7 +1122,7 @@ async function reportUsage(env, agent, args) {
     ...(note ? { note } : {}) };
   for (const k of Object.keys(cur)) if (!SELF_AGENTS.includes(k)) delete cur[k];
   await kvPut(env, SELF_KEY, JSON.stringify(cur));
-  selfCache.set(env.FLEET_KV, { v: cur, at: Date.now() });
+  selfCache.set(kvKey(env), { v: cur, at: Date.now() });
   return { status: 200, body: { ok: true, agent, pct: cur[agent].pct, stored: true, ...(windows.length ? { windows: windows.length } : {}) } };
 }
 
@@ -3306,6 +3401,8 @@ export class BrowserRelay {
     this.env = env;
     this.waiters = new Map();
     this.busy = new Map();
+    this.kvMem = new Map();        // KV 메모리 사본: key → { v, at } — 2026-12-17 KV 읽기 한도 초과 대책
+    this.kvStats = { hits: 0, kvReads: 0, misses: 0, sets: 0 };
     try {
       if (typeof WebSocketRequestResponsePair !== "undefined") {
         state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -3344,6 +3441,8 @@ export class BrowserRelay {
       if (url.pathname === "/pair/list") return json(await this.pairList());
       if (url.pathname === "/pair/revoke") return json(await this.pairRevoke(body || {}));
       if (url.pathname === "/status") return json(await this.status());
+      if (url.pathname === "/kv/get") return json(await this.kvGetMany(body || {}));
+      if (url.pathname === "/kv/set") return json(await this.kvSetMany(body || {}));
     } catch (e) {
       return json({ ok: false, error: "relay_exception", detail: scrubText(String((e && e.message) || e)).slice(0, 160) }, 500);
     }
@@ -3770,6 +3869,66 @@ export class BrowserRelay {
     return { ok: true, revoked: gone.length, left: idx.length };
   }
 
+  // ── KV 메모리 캐시 — 읽기 우선 메모리 → DO SQLite(kvc:*) → KV(콜드 스타트에만). 쓰기는 /kv/set 으로 바로 반영 ──
+  async kvRemember(key, v, at) {
+    const entry = { v: v === undefined ? null : v, at: at || Date.now() };
+    if (!this.kvMem.has(key) && this.kvMem.size >= KV_CACHE_MAX) {
+      const first = this.kvMem.keys().next();
+      if (!first.done) this.kvMem.delete(first.value);
+    }
+    this.kvMem.set(key, entry);
+    try { await this.state.storage.put(KV_CACHE_PREFIX + key, entry); } catch (_) { /* 저장 실패해도 메모리에는 있다 */ }
+    return entry;
+  }
+
+  async kvGetMany(body) {
+    const reqKeys = Array.isArray(body && body.keys) ? body.keys : [];
+    const keys = reqKeys.map((k) => String(k)).filter(Boolean).slice(0, 64);
+    const ttl = clampInt(body && body.ttl_ms, 0, KV_CACHE_TTL_MAX_MS, KV_CACHE_TTL_MS);
+    const now = Date.now();
+    const values = {};
+    const missed = [];
+    const kv = this.env && this.env.FLEET_KV;
+    for (const key of keys) {
+      let e = this.kvMem.get(key);
+      if (!e) {
+        try {
+          const s = await this.state.storage.get(KV_CACHE_PREFIX + key);
+          if (s && typeof s === "object" && typeof s.at === "number") { e = s; this.kvMem.set(key, e); }
+        } catch (_) { /* 저장소 없음 */ }
+      }
+      if (e && now - Number(e.at || 0) < ttl) { values[key] = e.v === undefined ? null : e.v; this.kvStats.hits++; continue; }
+      if (kv) {
+        try {
+          const v = await kv.get(key);
+          await this.kvRemember(key, v, now);
+          values[key] = v === undefined ? null : v;
+          this.kvStats.kvReads++;
+          continue;
+        } catch (_) { /* KV 를 못 읽으면 옛 값이라도 */ }
+      }
+      if (e) values[key] = e.v === undefined ? null : e.v;
+      missed.push(key);
+      this.kvStats.misses++;
+    }
+    const out = { ok: true, values, missed };
+    if (body && body.board === true) {
+      try { out.board = await this.board(); } catch (_) { out.board = null; }
+    }
+    return out;
+  }
+
+  async kvSetMany(body) {
+    const now = Date.now();
+    const vals = {};
+    if (body && body.values && typeof body.values === "object") {
+      for (const [k, v] of Object.entries(body.values).slice(0, 64)) vals[k] = v;
+    } else if (body && body.key !== undefined) vals[String(body.key)] = body.v;
+    for (const [k, v] of Object.entries(vals)) await this.kvRemember(k, v, now);
+    this.kvStats.sets += Object.keys(vals).length;
+    return { ok: true, stored: Object.keys(vals).length };
+  }
+
   async status() {
     const counts = (await this.state.storage.get("d:" + dayUtc())) || {};
     const idx = (await this.state.storage.get("nidx")) || [];
@@ -3780,6 +3939,7 @@ export class BrowserRelay {
       nodes: this.nodes().map(({ a }) => ({ node: a.node, caps: a.caps || [], mem_mb: a.mem_mb ?? null, since: a.since ?? null,
         busy: (this.busy.get(a.node) || 0) > 0 })),
       today: counts, caps: RELAY_DAILY_CAPS, notes: idx.length, kaggle_gpu: kaggleGpu,
+      kv_cache: { keys: this.kvMem.size, ...this.kvStats },
     };
   }
 
@@ -4174,6 +4334,14 @@ function agoKo(sec) {
 
 async function readBoard(env) {
   if (!env.RELAY) return null;
+  // 한 요청의 KV 묶음(/kv/get)이 게시 판까지 같이 실어 왔다 — 같은 요청에서 판을 또 부르지 않는다.
+  const hc = env.__hubCache;
+  if (hc && typeof hc.board === "function") {
+    try {
+      const b = await hc.board();
+      if (b !== undefined) return b && b.ok && Array.isArray(b.tasks) ? b : null;
+    } catch (_) { /* 아래 직접 중계 호출로 */ }
+  }
   try {
     const b = await relayCall(env, "/board");
     return b && b.ok && Array.isArray(b.tasks) ? b : null;
@@ -4951,6 +5119,7 @@ async function boardWrite(request, env, args, ctx) {
   const res = await relayCall(env, "/board/post", body);
   if (res && res.ok) {
     bustGlanceRev();   // 판이 바뀌면 rev 도 바뀐다 — 캐시를 즉시 버린다
+    if (env.__hubCache && typeof env.__hubCache.invalidateBoard === "function") env.__hubCache.invalidateBoard();
     // T29 — 판 쓰기를 기다리는 폴링 없이 바로 민다. 응답은 막지 않는다(ctx.waitUntil).
     const t = res.task && typeof res.task === "object" ? res.task : null;
     const s = res.status && typeof res.status === "object" ? res.status : null;
@@ -5299,7 +5468,7 @@ const PUBLIC_READ = new Set(["/status", "/4ai/brief", "/4ai/board", "/board", "/
 export default {
   async fetch(request, env, ctx) {
     try {
-      const res = await route(request, env, ctx);
+      const res = await route(request, kvCacheEnv(env), ctx);
       if (request.method === "GET") {
         const path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
         if (PUBLIC_READ.has(path)) { try { res.headers.set("access-control-allow-origin", "*"); } catch (_) { /* 불변 헤더 */ } }
@@ -5314,7 +5483,7 @@ export default {
 
   async scheduled(event, env, ctx) {
     const slot = event && Number.isFinite(event.scheduledTime) ? Math.floor(event.scheduledTime / 1000) : undefined;
-    ctx.waitUntil(tick(env, slot).catch((e) => {
+    ctx.waitUntil(tick(kvCacheEnv(env), slot).catch((e) => {
       if (!(e instanceof KvWriteError)) console.log("tick error", String((e && e.message) || e).slice(0, 200));
     }));
   },
