@@ -5219,7 +5219,11 @@ MCP: ${HUB_URL}/mcp  — get_shared_memory · remember · get_board · update_bo
 
 async function route(request, env, ctx) {
     const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, "") || "/";
+    let path = url.pathname.replace(/\/+$/, "") || "/";
+    // AI-hub 이름 통일 별칭(2026-12-17): /ai/* → /4ai/*. 기존 /4ai/* 는 그대로 살아 있다.
+    //   경로만 바꿔 넘기므로 라우트·KV 키·응답은 한 글자도 달라지지 않는다.
+    if (path === "/ai") path = "/4ai";
+    else if (path.startsWith("/ai/")) path = "/4ai/" + path.slice(4);
 
     if (path === "/") return text("pickle-fleet-hub ok\n");
     if (path === "/health") return json({ ok: true, ts: nowSec(), kv_last_error: lastKvError });
@@ -5501,7 +5505,9 @@ export default {
     try {
       const res = await route(request, kvCacheEnv(env), ctx);
       if (request.method === "GET") {
-        const path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
+        let path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
+        if (path === "/ai") path = "/4ai";
+        else if (path.startsWith("/ai/")) path = "/4ai/" + path.slice(4);
         if (PUBLIC_READ.has(path)) { try { res.headers.set("access-control-allow-origin", "*"); } catch (_) { /* 불변 헤더 */ } }
       }
       return res;
