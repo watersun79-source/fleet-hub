@@ -213,3 +213,17 @@ JSON-RPC 2.0 Streamable HTTP, **세션·SSE 없는 매 요청 완결형**(Worker
 | 검증(라이브) | T73·T75·T78·T82 의 SSE update 에 `sig` · `muse_changed` 도착 확인(`has_sig:true, has_muse_changed:true`) · `/4ai/glance` 응답에 `__sseSig` 미노출 · `/4ai/brief` level ok. |
 | 함정 | 이 토큰은 **계정 API 토큰**이라 `/user/tokens/verify` 는 `Invalid API Token` 을 준다(실제로는 `GET /accounts/.../workers/scripts` 가 200 — 그 엔드포인트로 확인). Durable Object 클래스는 안 건드렸으므로 relay_worker 재시작 불필요. |
 | 커밋 | `watersun79-source/fleet-hub` PR #46 → main `a7df657` (main 직접 push 없음) |
+
+
+## Worker `/ai/*` 별칭 (AI-hub 이름 통일 2단계) — 2026-12-18 07:0x KST, PR #48
+
+| 항목 | 내용 |
+|---|---|
+| 지시 | 2026-12-17 AI-hub 이름 통일 2단계 — Worker `/ai/*` 별칭(기존 `/4ai/*` 유지). |
+| 수정 | `worker/src/index.js` `route()` 머리 + `fetch()` CORS 판정에서 `/ai` → `/4ai`, `/ai/…` → `/4ai/…` **경로만 치환**(라우트·KV 키·응답 불변). `worker/test/local.test.mjs` 에 별칭 시험 4건 추가 — `/ai/brief == /4ai/brief` · `/ai/health` 200 ok · `/ai/board == /4ai/board` CORS `*` · `/ai/brief` CORS `*`. |
+| 시험 | 오라클 1호기 `~/node-v22.14.0-linux-x64/bin/node worker/test/local.test.mjs` → **458 passed, 0 failed**(기준 main 454 + 신규 4). PR 이 처음 올린 시험은 `/ai/status`(없는 라우트 — `/4ai/status` 404)를 기대해 1건 실패(457 passed / 1 failed) → 실재 라우트 `/ai/board` 비교로 정정한 커밋 `3b91bae` 를 PR 브랜치에 추가 후 전수 통과. |
+| 머지 | PR #48 → main `81b3e8f`(squash, 2026-12-17T21:56:55Z). 머지 트리 == 시험 트리(`3b91bae`) diff 0. |
+| 배포 | 일회성 계정 토큰 `pickle-ai-alias 2026-12-18`(Workers 편집 템플릿, 영역 정책 삭제·계정 정책만 = `Watersun79@gmail.com's Account` `23ded43818894c2544f28cce5a0adbe3`, 만료 7일) → `vault capture-secret CF_DEPLOY_TOKEN --ref …` → `CF_API_TOKEN="$CF_DEPLOY_TOKEN" python3 deploy/cf_deploy.py --code-only --account 23ded43818894c2544f28cce5a0adbe3` → 업로드 OK · 시크릿 그대로 · cron `*/10` 유지 · DO 이주 그대로 → **대시보드에서 즉시 삭제**(`/user/tokens/verify` 401 `Invalid API Token` · workers scripts 401) → 금고 `delete-secret CF_DEPLOY_TOKEN`. |
+| 검증(라이브) | `/ai/health` **200**(198B) · `/4ai/health` **200**(198B) · `/ai/brief` == `/4ai/brief`(level·hub.build·nodes 동일) · `/ai/board` 200 · CORS `*`(`/ai/brief` `/ai/board` `/ai/health` `/4ai/health`) · `/health`·`/status`·`/ai/glance`·`/relay/status` 200 · `/4ai/status` 는 404(원래 없는 라우트). |
+| 함정 | DO 클래스 변경 없음 → relay_worker 재시작 불필요(같은 시각 1·2호기 relay 지킴이 크론 추가로 relay 가 한 번 재기동돼 연결은 정상 `connected: true`). |
+| 커밋 | `watersun79-source/fleet-hub` PR #48 → main `81b3e8f` (main 직접 push 없음) |
