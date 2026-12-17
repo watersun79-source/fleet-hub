@@ -4657,6 +4657,29 @@ async function buildGlance(env, opts = {}) {
     more: "/4ai/dash.json",
   };
   out.rev = await glanceRev(out);
+  // T70 — 피클–뮤즈 거의 실시간화: SSE board 이벤트에 실어 보낼 지금 상태 서명(sig).
+  //   뮤즈 스크립트가 board 재조회 없이 fast-path 판정을 할 수 있게 — 레벨 · 노드[ok,tests] · doctor 코드 · 열린 일 · 뮤즈 몫 · 멈춘 진행 · 알림.
+  //   기존 /4ai/glance JSON 응답 모양은 그대로 두려고 비열거 속성(__sseSig)으로 붙인다.
+  try {
+    const nodeSig = (id) => { const n = servers.find((s) => s && s.id === id); return n ? [n.ok === true, n.tests === true] : [false, false]; };
+    const codes = b && b.doctor && Array.isArray(b.doctor.codes) ? b.doctor.codes.map(String) : [];
+    const sigMuse = open.filter((x) => x && x.owner === "muse").slice(0, 10).map((x) => ({
+      id: x.id, state: x.state, by: x.by || null,
+      note: (x.by === "muse" || String(x.note || "").startsWith("[뮤즈")) ? "self" : clip(String(x.note || ""), 160),
+    }));
+    const sseSig = {
+      level: out.level,
+      h1: nodeSig("h1"), h2: nodeSig("h2"),
+      doctor: codes,
+      open: out.tasks ? out.tasks.open : open.length,
+      blocked: out.tasks ? out.tasks.blocked : 0,
+      tasks: open.map((x) => `${x.id}:${x.state}:${x.owner}`),
+      muse: sigMuse,
+      stalled_doing: open.filter((x) => x && x.state === "doing" && Number(x.ago_s) > 1200).map((x) => x.id),
+      alerts: out.alerts || [],
+    };
+    Object.defineProperty(out, "__sseSig", { value: sseSig, enumerable: false });
+  } catch (_) { /* sig 는 덤 — 실패해도 glance 는 그대로 */ }
   return out;
 }
 
@@ -4716,7 +4739,7 @@ function revMs(env, name, dflt) {
 }
 async function refreshGlanceRev(env, now, gen) {
   const g = await buildGlance(env, { light: true });
-  const entry = { at: now, rev: g.rev, gen: gen === undefined ? glanceRevGen : gen, body: { ok: true, rev: g.rev, ts: Math.floor(Date.now() / 1000), level: g.level, color: g.color,
+  const entry = { at: now, rev: g.rev, gen: gen === undefined ? glanceRevGen : gen, sig: g.__sseSig || null, body: { ok: true, rev: g.rev, ts: Math.floor(Date.now() / 1000), level: g.level, color: g.color,
     why: g.why, alerts: (g.alerts || []).slice(0, 3) } };
   // 버리기(쓰기)가 계산 중에 있었으면 옛 사본을 되살리지 않는다 — 다음 폴링이 다시 계산한다.
   if (gen === undefined || gen === glanceRevGen) glanceRevCache = entry;
@@ -4781,10 +4804,10 @@ const SSE_HEADERS = {
 let revEventJob = null, revEventGen = -1;
 function revForEvent(env) {
   const gen = glanceRevGen;
-  if (glanceRevCache && glanceRevCache.gen === gen) return Promise.resolve(glanceRevCache.rev);
+  if (glanceRevCache && glanceRevCache.gen === gen) return Promise.resolve(glanceRevCache);
   if (revEventJob && revEventGen === gen) return revEventJob;
   revEventGen = gen;
-  revEventJob = refreshGlanceRev(env, Date.now(), gen).then((e) => e.rev).catch(() => null)
+  revEventJob = refreshGlanceRev(env, Date.now(), gen).catch(() => null)
     .finally(() => { if (revEventGen === gen) { revEventJob = null; revEventGen = -1; } });
   return revEventJob;
 }
@@ -4811,8 +4834,11 @@ function publishEvent(env, ctx, ev) {
   if (!stub) return null;
   const p = (async () => {
     try {
-      const rev = await revForEvent(env);
-      const body = { ...ev, rev, ts: nowSec(), at: new Date().toISOString() };
+      const snap = await revForEvent(env);
+      const rev = snap && snap.rev || null;
+      // T70 — board 이벤트에는 지금 상태 서명(sig)도 같이 실어 뮤즈가 board 를 다시 조회하지 않게 한다.
+      const body = { ...ev, rev, ...(ev && ev.type === "board" && snap && snap.sig ? { sig: snap.sig } : {}),
+        ts: nowSec(), at: new Date().toISOString() };
       const r = await stub.fetch(new Request("https://events/publish", { method: "POST",
         headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
       return await r.json().catch(() => null);
@@ -5128,7 +5154,12 @@ async function boardWrite(request, env, args, ctx) {
       owner: t && t.owner ? t.owner : null, state: t && t.state ? t.state : (s && s.state ? s.state : null),
       kind: t && t.kind ? t.kind : null, title: t && t.title ? clip(t.title, 80) : null,
       note: t && t.note ? clip(t.note, 140) : (args.note ? clip(String(args.note), 140)
-        : (s && s.doing ? clip(s.doing, 140) : null)), duplicate: res.duplicate === true || res.stored === false });
+        : (s && s.doing ? clip(s.doing, 140) : null)),
+      // T70 — 바뀐 태스크의 detail · note 원문(뮤즈는 140자 clip 대신 원문이 필요) + at/up.
+      detail: t && t.detail ? clip(t.detail, 400) : null,
+      muse_changed: t ? [{ id: String(t.id || ""), state: t.state || null, by: t.by || null, title: t.title || "",
+        detail: t.detail || "", note: t.note || "", at: Number(t.at) || 0, up: Number(t.up) || 0 }] : [],
+      duplicate: res.duplicate === true || res.stored === false });
   }
   await audit(env, { agent, action: "board:" + String(args.action || "?"), outcome: res.ok ? "ok" : "denied",
     detail: res.ok ? (args.id ? String(args.id).slice(0, 12) : null) : String(res.error || "failed").slice(0, 60) });
