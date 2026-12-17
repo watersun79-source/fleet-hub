@@ -327,9 +327,10 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   const h = await worker.fetch(new Request(base + "/ai/health"), env);
   const hj = await h.json();
   check("별칭 /ai/health 200 ok", h.status === 200 && hj.ok === true);
-  const s1 = await worker.fetch(new Request(base + "/ai/status"), env);
+  const s0 = await worker.fetch(new Request(base + "/4ai/board"), env);
+  const s1 = await worker.fetch(new Request(base + "/ai/board"), env);
   const sj = await s1.json();
-  check("별칭 /ai/status 노드 포함", s1.status === 200 && !!sj.nodes && !!sj.nodes.h1);
+  check("별칭 /ai/board == /4ai/board · CORS", s1.status === s0.status && s1.status === 200 && sj.ok === true && s1.headers.get("access-control-allow-origin") === "*", `status ${s0.status}/${s1.status}`);
   const c = await worker.fetch(new Request(base + "/ai/brief"), env);
   check("별칭 /ai/brief CORS 허용", c.headers.get("access-control-allow-origin") === "*", String(c.headers.get("access-control-allow-origin")));
 }
