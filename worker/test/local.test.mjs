@@ -1990,6 +1990,18 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   check("SSE: update 가 1초 안", ms < 1500, `${ms}ms`);
   const rev2 = await (await worker.fetch(new Request(base + "/4ai/glance/rev"), senv, sctx)).json();
   check("SSE: update rev = 폴링 rev (같은 함수)", upd && upd.rev === rev2.rev, `${upd && upd.rev} vs ${rev2.rev}`);
+  // T70 — 뮤즈가 board 재조회 없이 fast-path 판정할 수 있게 sig · muse_changed 원문을 싣는다
+  check("SSE: update 에 sig (level·h1/h2·doctor·open/blocked·tasks·muse·stalled_doing·alerts)",
+    !!upd && !!upd.sig && typeof upd.sig.level === "string" && Array.isArray(upd.sig.h1) && upd.sig.h1.length === 2 &&
+    Array.isArray(upd.sig.h2) && upd.sig.h2.length === 2 && Array.isArray(upd.sig.doctor) && typeof upd.sig.open === "number" &&
+    typeof upd.sig.blocked === "number" && Array.isArray(upd.sig.tasks) && Array.isArray(upd.sig.muse) &&
+    Array.isArray(upd.sig.stalled_doing) && Array.isArray(upd.sig.alerts), JSON.stringify(upd && upd.sig));
+  check("SSE: sig.tasks 에 바뀐 일 id:state:owner", !!upd && !!upd.sig && upd.sig.tasks.includes(`${j.id}:doing:pickle`),
+    JSON.stringify(upd && upd.sig && upd.sig.tasks));
+  check("SSE: muse_changed 에 detail·note 원문 + at/up", !!upd && Array.isArray(upd.muse_changed) && !!upd.muse_changed[0] &&
+    upd.muse_changed[0].id === j.id && upd.muse_changed[0].by === "pickle" && typeof upd.muse_changed[0].note === "string" &&
+    typeof upd.muse_changed[0].detail === "string" && typeof upd.muse_changed[0].at === "number" && typeof upd.muse_changed[0].up === "number",
+    JSON.stringify(upd && upd.muse_changed));
   const evId = Number((/id: (\d+)\nevent: update/.exec(ev) || [])[1] || 0);
   check("SSE: 이벤트 id 가 숫자", evId > 0, String(evId));
 
