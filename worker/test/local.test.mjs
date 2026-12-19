@@ -1493,8 +1493,8 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       const one = JSON.parse(btx);
       check("/4ai/board?id= 200 · 그 일 하나", r.status === 200 && one.ok === true && one.found === true && one.id === "T2" &&
         one.task && one.task.id === "T2" && one.task.owner === "user" && one.owner === "user" && !("tasks" in one), btx.slice(0, 200));
-      check("/4ai/board?id= 가볍다(2KB 안) · AI 요약 다섯", new TextEncoder().encode(btx).length < 2048 &&
-        Object.keys(one.ais).join() === "chatgpt,claude,gemini,pickle,muse" &&
+      check("/4ai/board?id= 가볍다(2KB 안) · AI 요약 여섯", new TextEncoder().encode(btx).length < 2048 &&
+        Object.keys(one.ais).join() === "chatgpt,claude,gemini,pickle,muse,grok" &&
         one.ais.pickle && typeof one.ais.pickle.tasks === "number" && "doing" in one.ais.pickle,
         `${btx.length} ${Object.keys(one.ais)}`);
       check("/4ai/board?id= 차례 · 질문", one.pipeline && one.pipeline.progress === "2/4" && one.pipeline.current === "gemini", JSON.stringify(one.pipeline));
@@ -2168,6 +2168,88 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     Date.now = realNow2;
     globalThis.fetch = realFetch2;
   }
+}
+
+// 18) T243 — Grok 슬롯(ais.grok · report_usage · 판 쓰기) + 내부 허브 쿼터(kind:hub) vs 앱 사용량(app_top) 분리(2026-12-20)
+{
+  const gm = new Map();
+  const doState = {
+    _m: gm,
+    storage: {
+      async get(k) { return gm.has(k) ? JSON.parse(JSON.stringify(gm.get(k))) : undefined; },
+      async put(k, v) { gm.set(k, JSON.parse(JSON.stringify(v))); },
+      async delete(k) { return gm.delete(k); },
+      async list({ prefix = "" } = {}) { return new Map([...gm.entries()].filter(([k]) => k.startsWith(prefix)).sort()); },
+    },
+    getWebSockets() { return []; }, acceptWebSocket() {}, setWebSocketAutoResponse() {},
+  };
+  const grelay = new BrowserRelay(doState, {});
+  const GT = "grok-slot-token-2026-12-20-aaaaaaaaaaaaaaaa";
+  const CT = "agent-chatgpt-1";
+  const genv = { FLEET_KV: makeKV(), HUB_TOKEN: "test-token-123", RENDER_URL: "",
+    FOURAI_TOKEN_GROK: GT, FOURAI_TOKEN_CHATGPT: CT, FOURAI_TOKEN_PICKLE: "agent-pickle-1",
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (input, init) => grelay.fetch(new Request(input, init)) }) } };
+  await genv.FLEET_KV.put("nodes", JSON.stringify([]));
+  await genv.FLEET_KV.put("4ai:state", JSON.stringify({ round_id: "r-grok", pipeline_at: new Date().toISOString(),
+    usage: { at: new Date().toISOString(), ai: [
+      { id: "workers_ai_gpt_oss", who: "chatgpt", label: "워커스 gpt-oss", tracked: true, limit: 30, used: 8, pct: 27, state: "green", window: "day_utc", resets_at: "2026-12-20T09:00+09:00" },
+      { id: "gemini_flash", who: "gemini", label: "Gemini Flash", tracked: true, limit: 18, used: 15, pct: 83, state: "resting", window: "day_pt", resets_at: "2026-12-20T17:00+09:00" },
+      { id: "claude_routine_runs", who: "claude", label: "Claude 정기 실행", tracked: true, limit: 22, used: 15, pct: 68, state: "green", window: "day_kst", resets_at: "2026-12-21T00:00+09:00" },
+      { id: "pickle_app", who: "pickle", label: "피클 앱 하루 사용량", tracked: true, limit: 100, used: 19, pct: 19, state: "green", window: "day_kst_04", resets_at: "2026-12-21T04:00+09:00" },
+    ] } }));
+  await genv.FLEET_KV.put("usage:self", JSON.stringify({ pickle: { pct: 19, at: new Date().toISOString() },
+    muse: { pct: 47, at: new Date().toISOString(), windows: [{ name: "week", pct: 47, reset: null }] } }));
+
+  let res = await worker.fetch(new Request(base + "/4ai/board"), genv);
+  let jb = await res.json();
+  check("T243 board ais 에 grok 슬롯(여섯)", Object.keys(jb.ais).join() === "chatgpt,claude,gemini,pickle,muse,grok", Object.keys(jb.ais).join());
+  check("T243 내부 쿼터는 kind:hub — ChatGPT quota_top = 워커스 gpt-oss 27% · 앱 사용량 app_top 없음",
+    jb.ais.chatgpt.quota_top.id === "workers_ai_gpt_oss" && jb.ais.chatgpt.quota_top.kind === "hub" && jb.ais.chatgpt.app_top === null,
+    JSON.stringify({ top: jb.ais.chatgpt.quota_top, app: jb.ais.chatgpt.app_top }));
+  check("T243 Gemini·Claude 도 kind:hub · app_top null",
+    jb.ais.gemini.quota_top.kind === "hub" && jb.ais.gemini.app_top === null && jb.ais.claude.quota_top.kind === "hub" && jb.ais.claude.app_top === null);
+  check("T243 피클·뮤즈 앱 사용량은 kind:app · app_top", jb.ais.pickle.quota_top.kind === "app" && jb.ais.pickle.app_top.pct === 19 &&
+    jb.ais.muse.app_top.pct === 47 && jb.ais.muse.quota_top.kind === "app", JSON.stringify([jb.ais.pickle.app_top, jb.ais.muse.app_top]));
+  check("T243 Grok 은 아직 보고 없음 — app_top null · quota_top null · says null",
+    !!jb.ais.grok && jb.ais.grok.app_top === null && jb.ais.grok.quota_top === null && jb.ais.grok.says === null, JSON.stringify(jb.ais.grok));
+
+  res = await worker.fetch(new Request(base + "/4ai/board", { method: "POST", headers: { authorization: "Bearer " + GT },
+    body: JSON.stringify({ action: "status", doing: "Grok 원격 로그인 확인", state: "working" }) }), genv);
+  let gs = await res.json();
+  check("T243 grok board status 200", res.status === 200 && gs.ok === true && gs.agent === "grok", JSON.stringify(gs));
+  res = await worker.fetch(new Request(base + "/4ai/usage/report", { method: "POST", headers: { authorization: "Bearer " + GT },
+    body: JSON.stringify({ pct: 12 }) }), genv);
+  let gu = await res.json();
+  check("T243 grok POST /4ai/usage/report 저장", res.status === 200 && gu.ok === true && gu.agent === "grok" && gu.stored === true && gu.pct === 12, JSON.stringify(gu));
+  res = await worker.fetch(new Request(base + "/4ai/board"), genv);
+  jb = await res.json();
+  check("T243 ais.grok says · app_top 12% (kind:app)", jb.ais.grok.says && jb.ais.grok.says.doing === "Grok 원격 로그인 확인" &&
+    jb.ais.grok.app_top && jb.ais.grok.app_top.pct === 12 && jb.ais.grok.quota_top.kind === "app", JSON.stringify(jb.ais.grok));
+  res = await worker.fetch(new Request(base + "/usage?who=grok"), genv);
+  let gu2 = await res.json();
+  check("T243 /usage?who=grok — grok_app(source:self)", gu2.ai.some((x) => x.id === "grok_app" && x.who === "grok" && x.pct === 12 && x.source === "self"), JSON.stringify(gu2.ai));
+  res = await worker.fetch(new Request(base + "/4ai/board", { method: "POST", headers: { authorization: "Bearer " + GT },
+    body: JSON.stringify({ action: "status", doing: "남의 이름", agent: "claude" }) }), genv);
+  check("T243 grok 토큰으로 남의 이름 403", res.status === 403, `${res.status}`);
+  res = await worker.fetch(new Request(base + "/4ai/board", { method: "POST", headers: { authorization: "Bearer " + GT },
+    body: JSON.stringify({ action: "add", title: "Grok 이 확인할 일", owner: "me" }) }), genv);
+  let ga = await res.json();
+  check("T243 grok add(owner me → grok)", res.status === 200 && ga.task && ga.task.owner === "grok", JSON.stringify(ga).slice(0, 200));
+  // 앱 사용량을 보고하면 앱 카드 숫자가 따로 생긴다 — ChatGPT 앱 3%(허브 쿼터 27% 와 별개)
+  res = await worker.fetch(new Request(base + "/4ai/usage/report", { method: "POST", headers: { authorization: "Bearer " + CT },
+    body: JSON.stringify({ pct: 3, windows: [{ name: "7d", pct: 3, resets_at: "2026-12-27T00:00:00+09:00" }] }) }), genv);
+  check("T243 chatgpt 앱 사용량 보고 200", res.status === 200, `${res.status}`);
+  res = await worker.fetch(new Request(base + "/4ai/board"), genv);
+  jb = await res.json();
+  check("T243 ChatGPT app_top 3% · quota_top 은 여전히 허브 쿼터 27%(kind:hub)",
+    jb.ais.chatgpt.app_top && jb.ais.chatgpt.app_top.pct === 3 && jb.ais.chatgpt.quota_top.id === "workers_ai_gpt_oss" && jb.ais.chatgpt.quota_top.kind === "hub",
+    JSON.stringify({ app: jb.ais.chatgpt.app_top, top: jb.ais.chatgpt.quota_top }));
+  res = await worker.fetch(new Request(base + "/4ai/board?format=md"), genv);
+  const gmd = await res.text();
+  check("T243 board 마크다운에 Grok 줄", gmd.includes("- Grok:"), gmd.slice(0, 500));
+  res = await worker.fetch(new Request(base + "/4ai/board?id=" + ga.id), genv);
+  const one = await res.json();
+  check("T243 /4ai/board?id= ais 에 grok", one.ok === true && one.ais && one.ais.grok && typeof one.ais.grok.tasks === "number", JSON.stringify(one.ais));
 }
 
 // 11) 없는 경로

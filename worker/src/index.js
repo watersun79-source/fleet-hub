@@ -79,6 +79,7 @@ const FOURAI_AGENTS = [
   ["claude", "FOURAI_TOKEN_CLAUDE"],
   ["pickle", "FOURAI_TOKEN_PICKLE"],
   ["muse", "FOURAI_TOKEN_MUSE"],     // 2026-12-15 사용자 지시 — Muse 를 사단 공동 관리자(부사단장)로
+  ["grok", "FOURAI_TOKEN_GROK"],     // 2026-12-20 T243 — Grok 슬롯(사용량 · 상태 보고). 무료 웹 계정이라 한도 미제공이면 '모름'
 ];
 
 // ── 슬롯별 쓰기 권한 ──────────────────────────────────────────────────────────────
@@ -579,7 +580,7 @@ function toolResult(payload, isError = false) {
 }
 
 // get_usage · /usage 의 who 값(허브 usage.py LABELS 의 who 와 같다)
-const USAGE_WHO = ["chatgpt", "gemini", "claude", "pickle", "cloudflare", "github", "neon", "kaggle", "colab", "oracle", "other"];
+const USAGE_WHO = ["chatgpt", "gemini", "claude", "pickle", "grok", "cloudflare", "github", "neon", "kaggle", "colab", "oracle", "other"];
 
 const MCP_TOOLS = [
   {
@@ -874,7 +875,7 @@ const MCP_TOOLS = [
         title: { type: "string", maxLength: 120, description: "add: 할 일 한 줄" },
         detail: { type: "string", maxLength: 400, description: "add: 자세히(선택)" },
         kind: { type: "string", enum: ["task", "ask"], default: "task", description: "ask = 4-AI 가 같이 풀 질문" },
-        owner: { type: "string", enum: ["me", "chatgpt", "claude", "gemini", "pickle", "muse", "oracle", "user", "4ai", "any"] },
+        owner: { type: "string", enum: ["me", "chatgpt", "claude", "gemini", "pickle", "muse", "grok", "oracle", "user", "4ai", "any"] },
         id: { type: "string", description: "update: 할 일 번호(T12)" },
         note: { type: "string", maxLength: 400, description: "update: 결과 · 막힌 이유 · 넘기는 말" },
         as: { type: "string", enum: ["chatgpt", "claude", "gemini", "pickle"], description: "공유 토큰을 쓸 때만" },
@@ -1021,9 +1022,9 @@ const SELF_KEY = "usage:self";
 const SELF_MIN_STEP = 1;        // T228(2026-12-20): 5%p→1%p — 보드 pct 가 1%p 안에서 따라온다(정수 pct 라 하루 최대 100건)
 const SELF_MIN_LEAN_STEP = 5;   // 절약 모드(KVW_LEAN_AT 이상)에서는 예전 5%p 로 되돌림
 const SELF_STALE_MS = 24 * 3600 * 1000;
-const SELF_AGENTS = ["pickle", "chatgpt", "claude", "gemini", "muse"];
+const SELF_AGENTS = ["pickle", "chatgpt", "claude", "gemini", "muse", "grok"];
 const APP_LABEL = { pickle: "피클 앱 하루 사용량", chatgpt: "ChatGPT 앱 사용량", claude: "Claude 구독 사용량",
-  gemini: "Gemini 앱 사용량", muse: "Muse 주간 사용량" };
+  gemini: "Gemini 앱 사용량", muse: "Muse 주간 사용량", grok: "Grok 앱 사용량" };
 // 창(window) 여러 개 — Orca(orca.dev)처럼 5시간 · 주 한도를 따로 보이고 가장 빠른 초기화를 앞에 둔다.
 // Claude Code(2.1.80+) 상태줄 JSON 의 rate_limits{five_hour, seven_day}{used_percentage, resets_at} 를 그대로 받아도 된다.
 const WIN_NAMES = ["5h", "7d", "day", "week", "month"];
@@ -4323,7 +4324,7 @@ async function toolKaggle(args, request, env) {
 // DO 저장소 세 키(bs · bt · bn)라 KV 무료 쓰기(1,000/일)를 건드리지 않는다.
 // kind=ask 할 일은 허브가 다음 파이프라인 회차 질문으로 받아 4-AI 가 같이 풀고, 결과를 note 로 단다.
 // owner=user 는 사람이 할 일 — 피클이 brief.board.for_pickle 에서 보고 사용자에게 전한다.
-const BOARD_AGENTS = ["chatgpt", "claude", "gemini", "pickle", "muse"];
+const BOARD_AGENTS = ["chatgpt", "claude", "gemini", "pickle", "muse", "grok"];
 const BOARD_WRITERS = [...BOARD_AGENTS, "oracle"];
 const AUDIT_KEEP = 200;              // 감사 로그 고리 크기(DO 저장소)
 const BOARD_USER_ADDS = 30;          // 사용자 폰이 하루에 맡길 수 있는 일
@@ -4347,8 +4348,8 @@ const BOARD_DOING = 120;
 const BOARD_LOG = 5;
 const BOARD_NOTES = 3;
 const BOARD_DONE_SHOW_S = 24 * 3600;
-const BOARD_NAME = { chatgpt: "ChatGPT", claude: "Claude", gemini: "Gemini", pickle: "피클", muse: "뮤즈(Muse)", oracle: "허브",
-  user: "사용자", "4ai": "4-AI", any: "누구나" };
+const BOARD_NAME = { chatgpt: "ChatGPT", claude: "Claude", gemini: "Gemini", pickle: "피클", muse: "뮤즈(Muse)", grok: "Grok",
+  oracle: "허브", user: "사용자", "4ai": "4-AI", any: "누구나" };
 const BOARD_STATE_KO = { todo: "할 일", doing: "진행", blocked: "막힘", done: "끝", dropped: "취소" };
 const BOARD_SAYS_KO = { working: "작업 중", idle: "쉬는 중", blocked: "막힘", away: "자리 비움" };
 const TURN_KO = { waiting: "기다림", skipped: "건너뜀", done: "냄", handed_off: "냄", submitted: "냄", live: "냄", running: "진행" };
@@ -4399,6 +4400,10 @@ function quotaStr(u) {
   return `${u.id} ${n}${u.state && u.state !== "green" ? " " + u.state : ""}${r}`;
 }
 
+// T243: 앱 사용량(스스로 report_usage 로 알린 *_app · source:self)과 내부 허브 쿼터(워커스 gpt-oss · Gemini Flash ·
+// Claude 정기실행)를 가른다. 판 카드 · 앱에서 내부 쿼터가 앱 사용량처럼 보이지 않게 kind 로 밝힌다.
+function isAppQuota(x) { return !!x && (x.source === "self" || /_app$/.test(String(x.id || ""))); }
+
 function boardAis(state, self, board, nowMs) {
   const hub = state && state.hub && typeof state.hub === "object" ? state.hub : {};
   const pl = state && state.pipeline && typeof state.pipeline === "object" ? state.pipeline : {};
@@ -4425,6 +4430,9 @@ function boardAis(state, self, board, nowMs) {
       items.push(app);
     }
     items.sort((x, y) => Number(y.pct) - Number(x.pct));
+    const appItems = items.filter(isAppQuota);
+    const appTop = appItems.length ? appItems[0] : null;
+    const top = items.length ? items[0] : null;
     let health = null;
     if (a === "gemini" && hub.gemini_worker && hub.gemini_worker.state) health = `워커 ${hub.gemini_worker.state}`;
     if (a === "claude" && daily.fire && typeof daily.fire === "object") {
@@ -4442,8 +4450,15 @@ function boardAis(state, self, board, nowMs) {
       health,
       trust: Number.isFinite(Number(rel[a])) ? Math.round(Number(rel[a]) * 100) / 100 : null,
       open_tasks: tasks.filter((x) => BOARD_OPEN.has(x.state) && x.owner === a).length,
-      quota_top: items.length ? { id: items[0].id, pct: Math.round(Number(items[0].pct)), state: items[0].state || null,
-        resets_at: typeof items[0].resets_at === "string" ? items[0].resets_at : null } : null,
+      quota_top: top ? { id: top.id, pct: Math.round(Number(top.pct)), state: top.state || null,
+        resets_at: typeof top.resets_at === "string" ? top.resets_at : null,
+        kind: isAppQuota(top) ? "app" : "hub" } : null,
+      // 앱 사용량만 따로 — self 보고(*_app)가 없으면 null. 앱 카드는 이 값만 사용량으로 보여 주고 없으면 '모름'.
+      app_top: appTop ? { id: appTop.id, pct: Math.round(Number(appTop.pct)), state: appTop.state || null,
+        resets_at: typeof appTop.resets_at === "string" ? appTop.resets_at : null,
+        ...(appTop.tightest ? { tightest: appTop.tightest } : {}),
+        ...(Array.isArray(appTop.windows) ? { windows: appTop.windows.map((w) => ({ name: w.name, pct: w.pct,
+          resets_at: typeof w.resets_at === "string" ? w.resets_at : null })) } : {}) } : null,
       today_done: today ? (Number(today.done) || 0) : null,
       says: s && typeof s === "object" ? { state: s.state, doing: s.doing || "", ago_s: t - (Number(s.at) || 0),
         stale: t - (Number(s.at) || 0) > BOARD_SAYS_STALE_S } : null,
