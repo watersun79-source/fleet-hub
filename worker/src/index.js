@@ -136,7 +136,7 @@ function museBlocked(tool) { return !MUSE_TOOLS.has(String(tool)); }
 // 둘 다 Durable Object(BrowserRelay) 저장소에 쓴다 — KV 무료 쓰기(1,000/일)를 건드리지 않고,
 // 여러 isolate 가 떠도 한 곳에서 센다. 중계(RELAY)가 없으면 제한은 건너뛰고 로그만 포기한다(판 쓰기가 먼저 실패한다).
 const RL_BOARD = { max: 30, win: 600 };    // 판 쓰기: 10분에 30번
-const RL_USAGE = { max: 20, win: 3600 };   // 사용량 알림: 1시간에 20번
+const RL_USAGE = { max: 60, win: 3600 };   // 사용량 알림: 1시간에 60번 — T228(1%p 마다 보고해도 429 안 나게: 피클 턴마다 보고 시 20회 한도에 걸렸다)
 
 async function rateLimit(env, key, rule) {
   if (!env.RELAY) return { ok: true, skipped: "relay_not_deployed" };
@@ -196,12 +196,15 @@ async function nodeIds(env) {
 }
 
 // ── KV 쓰기 — 무료 한도 안에서, 실패해도 Worker 가 예외(1101)로 죽지 않게 ───────────────
-const NODE_MIN_WRITE_S = 9 * 60;    // 같은 노드 기록은 9분에 한 번(5분 push 면 한 번 걸러, 10분 push 면 매번)
+const NODE_MIN_WRITE_S = 4.5 * 60;  // T228(2026-12-20): 5분 push(300s)를 매번 기록한다(10분→5분 단축)
+const NODE_MIN_LEAN_S = 9 * 60;     // 절약 모드(KVW_LEAN_AT 이상)에서는 예전 9분 절약으로 자동 복귀
 const NODE_KEY_FIELDS = ["role", "workers_ok", "tests_ok", "head", "a1_ready", "note",
   "4ai_round", "4ai_turn", "4ai_progress"];   // 이 값이 바뀌면 9분을 기다리지 않고 바로 쓴다
 const TICK_HEARTBEAT_S = 60 * 60;   // tick 기록은 침묵 목록 · DB 결과가 바뀌거나 1시간마다
-const RENDER_EVERY_S = 30 * 60;     // Render 깨우기 간격 — 크론 시각으로 정해 KV 에 따로 적지 않는다
+const RENDER_EVERY_S = 10 * 60;     // T228: Render 깨우기 30분→10분 — 무료 슬립(15분) 전에 깨워 콜드스타트 제거
+const RENDER_LEAN_EVERY_S = 30 * 60; // 절약 모드에서는 예전 30분으로 되돌림
 const STATE_HEARTBEAT_S = 30 * 60;  // 4ai 상태가 pipeline_at 만 다르면 30분에 한 번만 다시 쓴다
+const KVW_LEAN_AT = 850;            // 오늘(UTC) KV 쓰기가 이 값 이상이면 절약 모드 — 무료 한도 1,000에 15% 여유를 남긴다
 let lastKvError = null;             // 이 isolate 가 본 마지막 KV 쓰기 오류(진단용 · 최선 노력)
 
 class KvWriteError extends Error {
@@ -222,6 +225,8 @@ async function kvWrite(env, op, key, value, opts) {
     else if (opts) await env.FLEET_KV.put(key, value, opts);
     else await env.FLEET_KV.put(key, value);
     bustGlanceRev();   // 뜻이 바뀔 수 있는 쓰기 — 이 인스턴스의 rev 사본은 버린다(다음 폴링이 새로 계산)
+    // T228 — 오늘 KV 쓰기 수를 DO SQLite 에 센다(절약 모드 판단용). 계수 실패가 쓰기를 막지는 않는다.
+    try { if (env && env.RELAY) await relayCall(env, "/kvw/bump", {}); } catch (_) { /* 계수 실패 무시 */ }
   } catch (e) {
     const detail = scrubText(String((e && e.message) || e)).slice(0, 200);
     lastKvError = { ts: nowSec(), op, key: String(key).split(":")[0], detail, quota: kvQuotaError(detail) };
@@ -230,6 +235,12 @@ async function kvWrite(env, op, key, value, opts) {
 }
 function kvPut(env, key, value, opts) { return kvWrite(env, "put", key, value, opts); }
 function kvDel(env, key) { return kvWrite(env, "delete", key); }
+
+// 오늘(UTC) KV 쓰기 수 — DO SQLite 계수(kvw:). RELAY 가 없으면 0(절약 모드 아님).
+async function kvWriteToday(env) {
+  if (!env || !env.RELAY) return 0;
+  try { const r = await relayCall(env, "/kvw", {}); return r && r.ok ? Number(r.n) || 0 : 0; } catch (_) { return 0; }
+}
 
 // ── DO 메모리 캐시(BrowserRelay) — 2026-12-17 KV 읽기 하루 10만 회 초과(500) 뒤 근본 수정 ──────────────
 // /4ai/brief · glance · glance/rev · board · events 같은 읽기가 매 요청마다 KV get() 을 때리지 않게,
@@ -240,7 +251,7 @@ const KV_CACHE_PREFIX = "kvc:";             // DO SQLite 저장소 사본 키 �
 const KV_CACHE_TTL_MS = 10 * 60 * 1000;     // 쓰기 알림이 빠졌을 때를 위한 안전 수명(평소엔 쓰기가 바로 바꾼다)
 const KV_CACHE_TTL_MAX_MS = 24 * 3600 * 1000;
 const KV_CACHE_MAX = 256;
-const KV_HOT_KEYS = ["4ai:state", "4ai:history", "4ai:guide", "4ai:queue", "nodes", "node:h1", "node:h2",
+const KV_HOT_KEYS = ["4ai:state", "4ai:history", "4ai:guide", "4ai:queue", "4ai:pause", "nodes", "node:h1", "node:h2",
   "render:last_ok", "usage:self", "4ai:pickle_ack", "last_tick", "4ai:mcp:probe"];
 
 function kvCacheTtl(env) {
@@ -414,9 +425,13 @@ async function handlePush(request, env, ctx) {
   if (prev && typeof prev === "object") {
     const age = record.recv_ts - (Number(prev.recv_ts) || 0);
     const keyChanged = NODE_KEY_FIELDS.some((f) => !sameJson(prev[f], record[f]));
-    if (!keyChanged && age >= 0 && age < NODE_MIN_WRITE_S) {
-      // 같은 노드의 잦은 심장박동은 KV 에 쓰지 않는다 — 침묵 판정(20분)은 9분 기록으로 충분하다.
-      return json({ ok: true, id, stored: false, recv_ts: prev.recv_ts, next_write_in_s: NODE_MIN_WRITE_S - age });
+    if (!keyChanged && age >= 0) {
+      // T228: 5분 push 는 매번 쓰고(NODE_MIN_WRITE_S 4.5분), 하루 KV 쓰기가 KVW_LEAN_AT 을 넘으면
+      // 절약 모드(9분)로 자동 복귀한다.
+      const minS = (await kvWriteToday(env)) >= KVW_LEAN_AT ? NODE_MIN_LEAN_S : NODE_MIN_WRITE_S;
+      if (age < minS) {
+        return json({ ok: true, id, stored: false, recv_ts: prev.recv_ts, next_write_in_s: minS - age });
+      }
     }
   }
   await kvPut(env, `node:${id}`, JSON.stringify(record));
@@ -471,25 +486,26 @@ async function pingRender(env) {
   }
 }
 
-// 이 크론 시각에 Render 를 깨울 차례인가 — 10분 크론의 :00 · :30 회차(30분에 1번).
+// 이 크론 시각에 Render 를 깨울 차례인가 — 10분 크론 기준 everyS 마다(기본 10분 · 절약 모드 30분).
 // 예전에는 마지막 깨운 시각을 KV(render:last_ping_ts)에 적어 간격을 쟀는데, 그게 하루 58건을 썼다.
-function renderDue(slotSec) {
-  return Math.floor(slotSec / 600) % Math.round(RENDER_EVERY_S / 600) === 0;
+function renderDue(slotSec, everyS = RENDER_EVERY_S) {
+  return Math.floor(slotSec / 600) % Math.max(1, Math.round(everyS / 600)) === 0;
 }
 
 async function tick(env, slotSec) {
   const res = { ts: nowSec(), render: null, stale: [], db: null };
   // 1) Render 무료 웹서비스는 15분 무트래픽이면 잔다.
-  //    워크스페이스 무료 인스턴스 시간이 750h/월 하나뿐이라 상시 가동(720h)은 다른 서비스를 굶긴다.
-  //    그래서 30분에 1번만 깨워 콜드스타트를 줄이고, 소모는 월 30시간 안쪽으로 둔다.
+  //    T228: 30분→10분마다 깨워 잠들기 전에 깨운다(콜드스타트 14초 → 즉시 응답).
+  //    24시간 깨워 둬도 무료 인스턴스 시간은 720h(30일)·744h(31일) < 750h(워크스페이스 한도, 서비스 1개).
+  //    하루 KV 쓰기가 KVW_LEAN_AT 을 넘으면 30분으로 자동 복귀(절약 모드).
   const now = res.ts;
   const slot = Number.isFinite(slotSec) ? slotSec : now;
   if (!env.RENDER_URL) {
     res.render = { skipped: "no RENDER_URL" };
-  } else if (renderDue(slot)) {
-    res.render = await pingRender(env);
   } else {
-    res.render = { skipped: "not_due", every_s: RENDER_EVERY_S };
+    const every = (await kvWriteToday(env)) >= KVW_LEAN_AT ? RENDER_LEAN_EVERY_S : RENDER_EVERY_S;
+    if (renderDue(slot, every)) res.render = await pingRender(env);
+    else res.render = { skipped: "not_due", every_s: every };
   }
 
   // 2) 노드 침묵 감시
@@ -1002,7 +1018,8 @@ function pickleItem(nowMs = Date.now()) {
 // 2026-12-09 피클이 하루 몫을 다 써서(04:00 KST 초기화) 사용자가 모든 AI · 서버 사용량을 보자고 했다 — 피클 것이 가장 필요하다.
 // KV 한 키(usage:self)에 AI 별 마지막 값. 5%p 넘게 바뀌었거나 초기화를 지났을 때만 쓴다(하루 수십 건 이하).
 const SELF_KEY = "usage:self";
-const SELF_MIN_STEP = 5;
+const SELF_MIN_STEP = 1;        // T228(2026-12-20): 5%p→1%p — 보드 pct 가 1%p 안에서 따라온다(정수 pct 라 하루 최대 100건)
+const SELF_MIN_LEAN_STEP = 5;   // 절약 모드(KVW_LEAN_AT 이상)에서는 예전 5%p 로 되돌림
 const SELF_STALE_MS = 24 * 3600 * 1000;
 const SELF_AGENTS = ["pickle", "chatgpt", "claude", "gemini", "muse"];
 const APP_LABEL = { pickle: "피클 앱 하루 사용량", chatgpt: "ChatGPT 앱 사용량", claude: "Claude 구독 사용량",
@@ -1093,11 +1110,11 @@ function selfHot(self, nowMs) {
 }
 
 // 창이 같은지 — 이름 · 초기화 시각이 같고 % 가 SELF_MIN_STEP 안쪽이면 같은 것으로(쓰지 않는다)
-function sameWindows(a, b) {
+function sameWindows(a, b, step = SELF_MIN_STEP) {
   const x = Array.isArray(a) ? a : [], y = Array.isArray(b) ? b : [];
   if (x.length !== y.length) return false;
   return x.every((w, i) => w.name === y[i].name && (w.reset || "").slice(0, 16) === (y[i].reset || "").slice(0, 16) &&
-    Math.abs(Number(w.pct) - Number(y[i].pct)) < SELF_MIN_STEP && !(Number(w.pct) >= 100 && Number(y[i].pct) < 100));
+    Math.abs(Number(w.pct) - Number(y[i].pct)) < step && !(Number(w.pct) >= 100 && Number(y[i].pct) < 100));
 }
 
 async function reportUsage(env, agent, args) {
@@ -1109,13 +1126,14 @@ async function reportUsage(env, agent, args) {
       hint: "pct(앱이 보여 주는 오늘 사용량 %, 0~100) 또는 windows[{name: 5h·7d·day·week·month, pct, resets_at}]" } };
   }
   const nowMs = Date.now();
+  const step = (await kvWriteToday(env)) >= KVW_LEAN_AT ? SELF_MIN_LEAN_STEP : SELF_MIN_STEP;
   selfCache.delete(kvKey(env));   // 쓰기 판단은 늘 KV 의 최신 값으로
   const cur = { ...(await readSelfUsage(env)) };
   const prev = cur[agent];
-  if (selfFresh(prev, agent, nowMs) && Math.abs(Number(prev.pct) - pct) < SELF_MIN_STEP && !(pct >= 100 && Number(prev.pct) < 100) &&
-      sameWindows(windows, liveWindows(prev, nowMs).length === (prev.windows || []).length ? prev.windows : [])) {
+  if (selfFresh(prev, agent, nowMs) && Math.abs(Number(prev.pct) - pct) < step && !(pct >= 100 && Number(prev.pct) < 100) &&
+      sameWindows(windows, liveWindows(prev, nowMs).length === (prev.windows || []).length ? prev.windows : [], step)) {
     return { status: 200, body: { ok: true, agent, pct: Number(prev.pct), stored: false,
-      note: `지난 알림(${prev.pct}%)과 ${SELF_MIN_STEP}%p 안쪽이라 쓰지 않았다(KV 쓰기 아낌)` } };
+      note: `지난 알림(${prev.pct}%)과 ${step}%p 안쪽이라 쓰지 않았다(KV 쓰기 아낌)` } };
   }
   const note = typeof args.note === "string" && args.note.trim() ? clip(scrubText(args.note.trim()), 80) : "";
   cur[agent] = { pct: Math.round(pct * 10) / 10, at: new Date(nowMs).toISOString(), ...(windows.length ? { windows } : {}),
@@ -1311,15 +1329,21 @@ async function buildBrief(env, includeDaily = true, preState, preStatus, preBoar
   const doctor = hub.doctor && typeof hub.doctor === "object"
     ? { level: hub.doctor.level ?? null, codes: Array.isArray(hub.doctor.codes) ? hub.doctor.codes.slice(0, 10) : [] }
     : null;
+  let pause = null;
+  try {
+    const p = JSON.parse((await env.FLEET_KV.get("4ai:pause")) || "null");
+    if (p && typeof p === "object" && p.on === true) pause = { on: true, since: p.since || p.at || null, ...(p.note ? { note: clip(String(p.note), 80) } : {}) };
+  } catch { pause = null; }
   const why = [];
   for (const [id, n] of Object.entries(nodes)) if (!n.ok) why.push(`node_silent:${id}`);
   if (!state) why.push("no_state");
-  else if (stateAge === null || stateAge > BRIEF_STATE_STALE_S) why.push("state_stale");
-  let level = why.length ? "critical" : "ok";
+  else if (stateAge === null || stateAge > BRIEF_STATE_STALE_S) why.push(pause ? "state_paused" : "state_stale");
+  // T228: 4-AI 일시중단(paused) 동안의 묵은 상태는 critical 이 아니라 분리 표시(state_paused · level ok)
+  let level = why.some((w) => w !== "state_paused") ? "critical" : "ok";
   if (level === "ok" && doctor && (doctor.level === "warn" || doctor.level === "critical")) level = doctor.level;
   const last = hub.last_selfupdate && typeof hub.last_selfupdate === "object" ? hub.last_selfupdate : {};
   const out = {
-    ok: true, now: st.now, level, why,
+    ok: true, now: st.now, level, why, ...(pause ? { paused: pause } : {}),
     nodes,
     hub: {
       build: hub.build ?? null, in_sync: hub.in_sync ?? null,
@@ -3443,6 +3467,8 @@ export class BrowserRelay {
       if (url.pathname === "/status") return json(await this.status());
       if (url.pathname === "/kv/get") return json(await this.kvGetMany(body || {}));
       if (url.pathname === "/kv/set") return json(await this.kvSetMany(body || {}));
+      if (url.pathname === "/kvw") return json(await this.kvwCount());
+      if (url.pathname === "/kvw/bump") return json(await this.kvwBump());
     } catch (e) {
       return json({ ok: false, error: "relay_exception", detail: scrubText(String((e && e.message) || e)).slice(0, 160) }, 500);
     }
@@ -3643,6 +3669,23 @@ export class BrowserRelay {
       if (n && !n.delivered) pend.push(n);
     }
     if (pend.length) { try { ws.send(JSON.stringify({ type: "memory", notes: pend.slice(-20) })); } catch (_) { /* 다음 hello 에 */ } }
+  }
+
+  // ── 하루 KV 쓰기 계수(T228) — 한도(1,000/일)에 가까워지면 워커가 간격을 자동으로 되돌리게(절약 모드) ──
+  async kvwCount() {
+    const day = new Date(Date.now()).toISOString().slice(0, 10);
+    const n = Number((await this.state.storage.get("kvw:" + day)) || 0);
+    return { ok: true, day, n };
+  }
+  async kvwBump() {
+    const nowMs = Date.now();
+    const day = new Date(nowMs).toISOString().slice(0, 10);
+    const n = Number((await this.state.storage.get("kvw:" + day)) || 0) + 1;
+    await this.state.storage.put("kvw:" + day, n);
+    if (n === 1) {   // 날이 바뀌면 어제 키 정리
+      try { const y = new Date(nowMs - 86400 * 1000).toISOString().slice(0, 10); await this.state.storage.delete("kvw:" + y); } catch (_) { /* 무시 */ }
+    }
+    return { ok: true, day, n };
   }
 
   // ── 쓰기 속도 제한 — (key, 고정 창) 하나짜리 카운터. 창이 바뀌면 0 부터.
@@ -4375,7 +4418,12 @@ function boardAis(state, self, board, nowMs) {
     else if (turn && turn.status) turnS = turn.status + (turn.skip_reason ? ":" + reasonKey(turn.skip_reason) : "");
     const items = usage.filter((u) => u && u.who === a && u.tracked && Number.isFinite(Number(u.pct)));
     const app = appItem(a, self && self[a], nowMs);
-    if (app.tracked) items.push(app);
+    if (app.tracked) {
+      // T228: 허브 상태의 묵은 usage 사본(일시중단 중 12-17 값)이 살아 있는 self 값을 가리지 않게 같은 id 는 바꾼다.
+      const same = items.findIndex((x) => x.id === app.id);
+      if (same >= 0) items.splice(same, 1);
+      items.push(app);
+    }
     items.sort((x, y) => Number(y.pct) - Number(x.pct));
     let health = null;
     if (a === "gemini" && hub.gemini_worker && hub.gemini_worker.state) health = `워커 ${hub.gemini_worker.state}`;
@@ -4458,7 +4506,7 @@ async function buildBoard(env, opts = {}) {
   const next = state && Array.isArray(state.next_actions) ? state.next_actions.slice(0, 3)
     .map((x) => clip(typeof x === "string" ? x : (x && (x.text || x.action)) || JSON.stringify(x), 100)) : [];
   return {
-    ok: true, at: new Date(nowMs).toISOString(), level: brief.level, why: brief.why,
+    ok: true, at: new Date(nowMs).toISOString(), level: brief.level, why: brief.why, paused: brief.paused || null,
     doctor: brief.doctor, servers, relay: brief.relay, hub: brief.hub, render_age_s: brief.render_age_s,
     pipeline: { ...brief.pipeline, question: pl.question ? clip(pl.question, 120) : null, next },
     ais: boardAis(state, self, board, nowMs),
@@ -5286,6 +5334,30 @@ async function route(request, env, ctx) {
         agent: url.searchParams.get("agent") || null });
       return json(au, au.ok ? 200 : 503);
     }
+    if (path === "/4ai/pause" || path === "/pause") {
+      // T228: 4-AI 일시중단 표시 — 4ai:pause {on}. 브리프·판이 state_stale(critical) 대신 state_paused(ok)로 분리 표시한다.
+      if (request.method === "GET") {
+        let p = null;
+        try { p = JSON.parse((await env.FLEET_KV.get("4ai:pause")) || "null"); } catch { p = null; }
+        const on = !!(p && typeof p === "object" && p.on === true);
+        return json({ ok: true, paused: on, ...(on ? { since: p.since || p.at || null, note: p.note || null } : {}) });
+      }
+      if (request.method !== "POST") return json({ ok: false, error: "use GET or POST" }, 405);
+      const auth = request.headers.get("authorization") || "";
+      const who = agentForToken(auth, env);
+      if (!tokenOk(auth, env.FOURAI_ORACLE_TOKEN) && who !== "pickle") {
+        return json({ ok: false, error: "unauthorized", hint: "Authorization: Bearer <oracle 토큰 또는 피클 슬롯 토큰>" }, 401);
+      }
+      let body = {};
+      try { body = await request.json(); } catch { body = {}; }
+      if (!body || typeof body !== "object" || Array.isArray(body)) body = {};
+      const on = body.on === true || body.paused === true;
+      const note = typeof body.note === "string" && body.note.trim() ? clip(scrubText(body.note.trim()), 120) : "";
+      const at = new Date().toISOString();
+      const value = { on, at, ...(note ? { note } : {}), by: who === "pickle" ? "pickle" : "oracle" };
+      await kvPut(env, "4ai:pause", JSON.stringify(value));
+      return json({ ok: true, paused: on, at, note: note || null });
+    }
     if (path === "/push") {
       if (request.method !== "POST") return json({ error: "use POST" }, 405);
       return handlePush(request, env, ctx);
@@ -5497,7 +5569,7 @@ async function route(request, env, ctx) {
 // 인증 없는 읽기 끝점 — 다른 주소의 앱(피클 미니 앱 · 아이폰 홈 화면 웹앱)이 브라우저에서 바로 읽게 CORS 를 연다.
 // 쿠키 · 인증 헤더는 쓰지 않으므로 * 로 충분하다(쓰기 · 인증 끝점은 그대로).
 const PUBLIC_READ = new Set(["/status", "/4ai/brief", "/4ai/board", "/board", "/4ai/glance", "/4ai/glance/rev", "/4ai/rev", "/4ai/events", "/events", "/4ai/series", "/4ai/dash.json", "/usage", "/4ai/usage",
-  "/4ai/state", "/4ai/history", "/4ai/health", "/memory", "/relay/status", "/last-tick",
+  "/4ai/state", "/4ai/history", "/4ai/health", "/memory", "/relay/status", "/last-tick", "/4ai/pause", "/pause",
   "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource", "/.well-known/openid-configuration"]);
 
 export default {

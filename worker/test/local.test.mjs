@@ -542,9 +542,9 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   const saved = JSON.parse(fenv.FLEET_KV._m.get("usage:self"));
   check("report_usage 메모도 개인정보 치환", saved.pickle.pct === 42 && !saved.pickle.note.includes("5678"), JSON.stringify(saved));
   const n0 = fenv.FLEET_KV._m.get("usage:self");
-  r = await rep(65, { pct: 45 }, P);
+  r = await rep(65, { pct: 42 }, P);
   j = await r.json();
-  check("report_usage 5%p 안쪽은 안 씀", j.result.structuredContent.stored === false && fenv.FLEET_KV._m.get("usage:self") === n0, JSON.stringify(j).slice(0, 200));
+  check("report_usage 같은 %는 안 씀(T228 1%p 단위)", j.result.structuredContent.stored === false && fenv.FLEET_KV._m.get("usage:self") === n0, JSON.stringify(j).slice(0, 200));
   r = await worker.fetch(new Request(base + "/usage?who=pickle"), fenv);
   j = await r.json();
   check("/usage 피클 앱이 측정됨(source:self)", j.ai.length === 1 && j.ai[0].tracked === true && j.ai[0].pct === 42 && j.ai[0].limit === 100 &&
@@ -553,6 +553,9 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   r = await worker.fetch(new Request(base + "/usage?who=chatgpt"), fenv);
   j = await r.json();
   check("/usage 다른 AI 도 알리면 보임", j.ai.some((i) => i.id === "chatgpt_app" && i.pct === 42 && i.tracked));
+  r = await rep(655, { pct: 43 }, P);
+  j = await r.json();
+  check("report_usage 1%p 오르면 바로 씀(T228 5%p→1%p)", j.result.structuredContent.stored === true && j.result.structuredContent.pct === 43, JSON.stringify(j).slice(0, 200));
   r = await rep(66, { pct: 100 }, P);
   j = await r.json();
   check("report_usage 100% 는 바로 씀", j.result.structuredContent.stored === true);
@@ -588,9 +591,9 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
   check("/usage hot 에 'claude_app 5h 82%'", j.hot.includes("claude_app 5h 82%"), JSON.stringify(j.hot));
   const c0 = fenv.FLEET_KV._m.get("usage:self");
   r = await worker.fetch(new Request(base + "/usage/report", { method: "POST", headers: C,
-    body: JSON.stringify({ rate_limits: { ...rl, five_hour: { used_percentage: 84, resets_at: nowS + 3600 } } }) }), fenv);
+    body: JSON.stringify({ rate_limits: { ...rl, five_hour: { used_percentage: 83, resets_at: nowS + 3600 } } }) }), fenv);
   j = await r.json();
-  check("같은 창 · 5%p 안쪽은 안 씀", j.stored === false && fenv.FLEET_KV._m.get("usage:self") === c0, JSON.stringify(j));
+  check("같은 창 · 1%p 안쪽은 안 씀(T228)", j.stored === false && fenv.FLEET_KV._m.get("usage:self") === c0, JSON.stringify(j));
   r = await worker.fetch(new Request(base + "/usage/report", { method: "POST", headers: C,
     body: JSON.stringify({ rate_limits: { ...rl, five_hour: { used_percentage: 3, resets_at: nowS + 5 * 3600 } } }) }), fenv);
   j = await r.json();
@@ -788,17 +791,20 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     j = await r.json();
     const w0 = e.FLEET_KV.puts;
     check("첫 push 는 기록", j.stored === true && w0 === 2, `puts=${w0}`);
-    fake += 5 * 60 * 1000;
+    fake += 4 * 60 * 1000;
     r = await push(e, { id: "h1", cpu_pct: 95, head: "abc", "4ai_turn": "chatgpt" });
     j = await r.json();
-    check("5분 뒤 같은 push 는 KV 에 안 씀", j.stored === false && e.FLEET_KV.puts === w0 && j.next_write_in_s === 240, JSON.stringify(j));
+    check("4분 뒤 같은 push 는 KV 에 안 씀(T228 4.5분)", j.stored === false && e.FLEET_KV.puts === w0 && j.next_write_in_s === 30, JSON.stringify(j));
     r = await worker.fetch(new Request(base + "/status"), e);
     j = await r.json();
-    check("안 쓴 동안에도 침묵 아님(age 300 < 1200)", j.nodes.h1.ok === true && j.nodes.h1.age_s === 300);
+    check("안 쓴 동안에도 침묵 아님(age 240 < 1200)", j.nodes.h1.ok === true && j.nodes.h1.age_s === 240);
     fake += 60 * 1000;
+    r = await push(e, { id: "h1", cpu_pct: 95, head: "abc", "4ai_turn": "chatgpt" });
+    j = await r.json();
+    check("5분(300s) 지나면 다시 기록(T228 5분 push)", j.stored === true && e.FLEET_KV.puts === w0 + 1);
     r = await push(e, { id: "h1", cpu_pct: 95, head: "abc", "4ai_turn": "claude" });
     j = await r.json();
-    check("4ai 차례가 바뀌면 바로 기록", j.stored === true && e.FLEET_KV.puts === w0 + 1);
+    check("4ai 차례가 바뀌면 바로 기록", j.stored === true && e.FLEET_KV.puts === w0 + 2);
     fake += 9 * 60 * 1000;
     r = await push(e, { id: "h1", cpu_pct: 80, head: "abc", "4ai_turn": "claude" });
     j = await r.json();
@@ -876,9 +882,9 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     globalThis.fetch = realFetch;
     const total = day.FLEET_KV.puts + day.FLEET_KV.deletes;
     console.log(`     하루 모의 KV 쓰기: put ${day.FLEET_KV.puts} · delete ${day.FLEET_KV.deletes} · Render 깨우기 ${dayPings}회 (예전 코드 추정 ≈ 1,300)`);
-    check("하루 모의 Render 깨우기 48회(30분마다) · render:last_ping_ts 안 씀",
-      dayPings === 48 && !day.FLEET_KV._m.has("render:last_ping_ts"), `pings=${dayPings}`);
-    check("하루 모의 KV 쓰기 < 1,000(무료 한도) · 여유 25% 이상", day.FLEET_KV.puts < 750 && day.FLEET_KV.deletes < 750, `puts=${day.FLEET_KV.puts}`);
+    check("하루 모의 Render 깨우기 144회(10분마다, T228 30분→10분) · render:last_ping_ts 안 씀",
+      dayPings === 144 && !day.FLEET_KV._m.has("render:last_ping_ts"), `pings=${dayPings}`);
+    check("하루 모의 KV 쓰기 < 900(무료 한도 1,000 · 절약 모드 없이 최대 속도)", day.FLEET_KV.puts < 900 && day.FLEET_KV.deletes < 900, `puts=${day.FLEET_KV.puts}`);
   } finally {
     Date.now = realNow;
   }
@@ -899,22 +905,20 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   const tickAt = async (ms) => { let p = null; await worker.scheduled({ scheduledTime: ms }, renv, { waitUntil: (x) => { p = x; } }); await p; return JSON.parse(kv._m.get("last_tick") || "null"); };
   try {
     let lt = await tickAt(at(22, 0));
-    check("Render: :00 크론에 깨움", pings.length === 1 && pings[0] === "https://render.test" && lt.render.ok === true, JSON.stringify(lt && lt.render));
+    check("Render: :00 크론에 깨움(T228 10분마다)", pings.length === 1 && pings[0] === "https://render.test" && lt.render.ok === true, JSON.stringify(lt && lt.render));
     check("Render: 성공 시각만 KV 에(last_ping_ts 안 씀)", kv._m.has("render:last_ok") && !kv._m.has("render:last_ping_ts"));
     const p0 = puts;
     await tickAt(at(22, 10));
     await tickAt(at(22, 20));
-    check("Render: :10 · :20 은 안 깨움 · KV 쓰기 0", pings.length === 1 && puts === p0, `pings=${pings.length} puts=${puts - p0}`);
-    await tickAt(at(22, 30));
-    check("Render: :30 에 다시 깨움 · last_ok 1건만 씀", pings.length === 2 && puts === p0 + 1, `puts=${puts - p0}`);
+    check("Render: :10 · :20 도 깨움(T228 30분→10분) · last_ok 2건", pings.length === 3 && puts === p0 + 2, `pings=${pings.length} puts=${puts - p0}`);
     up = false;
-    lt = await tickAt(at(23, 0));
+    lt = await tickAt(at(22, 30));
     check("Render: 실패로 바뀌면 last_tick 에 적음", lt.render_ok === false && lt.render.ok === false, JSON.stringify(lt));
     const p1 = puts;
-    await tickAt(at(23, 30));
+    await tickAt(at(22, 40));
     check("Render: 계속 실패면 다시 안 적음", puts === p1, `puts=${puts - p1}`);
     up = true;
-    lt = await tickAt(at(24, 0));
+    lt = await tickAt(at(22, 50));
     check("Render: 회복되면 적음", lt.render_ok === true);
     r = await worker.fetch(new Request(base + "/status"), renv);
     j = await r.json();
@@ -1887,11 +1891,11 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   }
   check("muse 판 쓰기 속도 제한 429", !!limited && limited.json.error === "rate_limited" && limited.json.retry_after_s > 0,
     JSON.stringify(limited && limited.json));
-  // 사용량 알림도 1시간에 20번
+  // 사용량 알림도 1시간에 60번(T228 20→60 — 1%p 마다 보고해도 안 막히게)
   let uLimited = null;
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 70; i++) {
     const rr = await worker.fetch(new Request(base + "/4ai/usage/report", { method: "POST", headers: { authorization: "Bearer " + MUSE },
-      body: JSON.stringify({ pct: 2 + i * 4 }) }), menv);
+      body: JSON.stringify({ pct: (i * 4) % 101 }) }), menv);
     if (rr.status === 429) { uLimited = await rr.json(); break; }
   }
   check("muse 사용량 알림 속도 제한 429", !!uLimited && uLimited.error === "rate_limited", JSON.stringify(uLimited));
@@ -2063,6 +2067,107 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   // 정리 — 열린 연결·타이머가 남지 않게
   for (const id of [...hub.clients.keys()]) hub.drop(id, "test");
   hub.stopTimer();
+}
+
+// 17) T228 — ④ 일시중단 pause 분리 표시 · ③ board ais 묵은 사본 교체 · KV 쓰기 절약 모드(DO 계수) · DO kvw
+{
+  const H = (tok) => ({ authorization: `Bearer ${tok}`, "content-type": "application/json" });
+  // (a) 4ai:pause {on:true} 이면 묵은 상태가 critical(state_stale) 대신 state_paused · level ok
+  const pkv = makeKV();
+  const penv = { FLEET_KV: pkv, HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456", FOURAI_TOKEN_PICKLE: "agent-pickle-1" };
+  await pkv.put("nodes", JSON.stringify([]));
+  await pkv.put("4ai:state", JSON.stringify({ round_id: "r-old", pipeline_at: "2026-12-01T00:00:00+09:00", hub: { doctor: { level: "info", codes: [] } } }));
+  let pr = await worker.fetch(new Request(base + "/4ai/brief"), penv);
+  let pj = await pr.json();
+  check("T228 pause 없으면 묵은 상태는 그대로 critical(state_stale)", pj.level === "critical" && pj.why.includes("state_stale") && !pj.paused, JSON.stringify(pj.why));
+  pr = await worker.fetch(new Request(base + "/4ai/pause", { method: "POST", body: JSON.stringify({ on: true }) }), penv);
+  check("T228 pause POST 무토큰 401", pr.status === 401);
+  pr = await worker.fetch(new Request(base + "/4ai/pause", { method: "POST", headers: H("agent-pickle-1"), body: JSON.stringify({ on: true, note: "4-AI 일시중단 중" }) }), penv);
+  pj = await pr.json();
+  check("T228 pause POST 피클 토큰으로 켜기", pr.status === 200 && pj.ok === true && pj.paused === true, JSON.stringify(pj));
+  pr = await worker.fetch(new Request(base + "/4ai/brief"), penv);
+  pj = await pr.json();
+  check("T228 pause 중에는 state_stale 대신 state_paused · level ok", pj.level === "ok" && pj.why.includes("state_paused") && !pj.why.includes("state_stale") && pj.paused && pj.paused.on === true, JSON.stringify({ level: pj.level, why: pj.why, paused: pj.paused }));
+  pr = await worker.fetch(new Request(base + "/4ai/board"), penv);
+  pj = await pr.json();
+  check("T228 board 도 paused 표시 · level ok", pj.level === "ok" && pj.paused && pj.paused.on === true, JSON.stringify({ level: pj.level, why: pj.why }));
+  pr = await worker.fetch(new Request(base + "/4ai/pause"), penv);
+  pj = await pr.json();
+  check("T228 GET /4ai/pause 공개 읽기", pr.status === 200 && pj.paused === true, JSON.stringify(pj));
+  pr = await worker.fetch(new Request(base + "/4ai/pause", { method: "POST", headers: H("agent-pickle-1"), body: JSON.stringify({ on: false }) }), penv);
+  pr = await worker.fetch(new Request(base + "/4ai/brief"), penv);
+  pj = await pr.json();
+  check("T228 pause 끄면 다시 state_stale critical", pj.level === "critical" && pj.why.includes("state_stale") && !pj.paused, JSON.stringify(pj.why));
+  await pkv.put("4ai:pause", JSON.stringify({ on: true, at: "2026-12-20T00:00:00Z" }));
+  await pkv.put("nodes", JSON.stringify(["h1"]));
+  await pkv.put("node:h1", JSON.stringify({ id: "h1", recv_ts: Math.floor(Date.now() / 1000) - 3600 }));
+  pr = await worker.fetch(new Request(base + "/4ai/brief"), penv);
+  pj = await pr.json();
+  check("T228 pause 중이라도 노드 침묵은 critical", pj.level === "critical" && pj.why.includes("node_silent:h1") && pj.why.includes("state_paused"), JSON.stringify(pj.why));
+
+  // (b) board ais — 상태의 묵은 usage 사본(pickle_app 15%)을 살아 있는 self(19%)가 이긴다
+  const bkv = makeKV();
+  const benv = { FLEET_KV: bkv, HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456", FOURAI_TOKEN_PICKLE: "agent-pickle-1" };
+  await bkv.put("nodes", JSON.stringify([]));
+  await bkv.put("4ai:state", JSON.stringify({ round_id: "r-b", pipeline_at: new Date().toISOString(),
+    usage: { at: "2026-12-17T12:44+09:00", ai: [
+      { id: "pickle_app", who: "pickle", label: "피클 앱 하루 사용량", tracked: true, limit: 100, used: 15, pct: 15, state: "green", window: "day_kst_04", resets_at: "2026-12-18T04:00+09:00" },
+      { id: "muse_app", who: "muse", label: "Muse 주간 사용량", tracked: true, limit: 100, used: 42, pct: 42, state: "green", window: "self", resets_at: null } ] } }));
+  await bkv.put("usage:self", JSON.stringify({ pickle: { pct: 19, at: new Date().toISOString() }, muse: { pct: 47, at: new Date().toISOString(), windows: [{ name: "week", pct: 47, reset: null }] } }));
+  pr = await worker.fetch(new Request(base + "/4ai/board"), benv);
+  pj = await pr.json();
+  const pa = pj.ais && pj.ais.pickle, ma = pj.ais && pj.ais.muse;
+  check("T228 board ais 피클 pct = 살아 있는 19 (묵은 15 아님) · 한 줄", pa && pa.quota_top && pa.quota_top.pct === 19 && pa.quota.length === 1 && pa.quota[0].startsWith("pickle_app 19%"), JSON.stringify(pa && { q: pa.quota, top: pa.quota_top }));
+  check("T228 board ais 뮤즈 pct = 살아 있는 47", ma && ma.quota_top && ma.quota_top.pct === 47, JSON.stringify(ma && ma.quota_top));
+
+  // (c) KV 쓰기 절약 모드 — 하루 계수가 850 이상이면 노드 540s · Render 30분 · usage 5%p 로 자동 복귀
+  const fakeRelay = (n) => ({ idFromName: () => 1, get: () => ({ fetch: async (u) => new Response(JSON.stringify(String(u).endsWith("/kvw") ? { ok: true, n } : { ok: true }), { status: 200 }) }) });
+  const realNow2 = Date.now;
+  let t2 = Date.UTC(2026, 11, 20, 3, 10, 0);
+  while (Math.floor(t2 / 1000 / 600) % 3 === 0) t2 += 600 * 1000;   // :00 회차가 아닌 크론 시각
+  Date.now = () => t2;
+  const realFetch2 = globalThis.fetch;
+  const pings2 = [];
+  globalThis.fetch = async (u) => { pings2.push(String(u)); return new Response("ok", { status: 200 }); };
+  try {
+    const lkv = makeKV();
+    const lenv = { FLEET_KV: lkv, HUB_TOKEN: "test-token-123", FOURAI_TOKEN_PICKLE: "agent-pickle-1", RENDER_URL: "https://render.test", RELAY: fakeRelay(850) };
+    let lr = await worker.fetch(new Request(base + "/push", { method: "POST", headers: H("test-token-123"), body: JSON.stringify({ id: "h9", cpu_pct: 1 }) }), lenv);
+    let lj = await lr.json();
+    check("T228 절약 모드 첫 push 는 기록", lj.stored === true, JSON.stringify(lj));
+    t2 += 5 * 60 * 1000;
+    lr = await worker.fetch(new Request(base + "/push", { method: "POST", headers: H("test-token-123"), body: JSON.stringify({ id: "h9", cpu_pct: 2 }) }), lenv);
+    lj = await lr.json();
+    check("T228 절약 모드: 5분 push 를 9분 절약으로 되돌림(stored false · next 240s)", lj.stored === false && lj.next_write_in_s === 240, JSON.stringify(lj));
+    let lp = null;
+    await worker.scheduled({ scheduledTime: t2 }, lenv, { waitUntil: (x) => { lp = x; } });
+    await lp;
+    const lt = JSON.parse(lkv._m.get("last_tick") || "null");
+    check("T228 절약 모드: Render 30분 간격(not_due every_s 1800 · 안 깨움)", pings2.length === 0 && lt && lt.render && lt.render.skipped === "not_due" && lt.render.every_s === 1800, JSON.stringify(lt && lt.render));
+    const U = { authorization: "Bearer agent-pickle-1", "content-type": "application/json" };
+    lr = await worker.fetch(new Request(base + "/usage/report", { method: "POST", headers: U, body: JSON.stringify({ pct: 42 }) }), lenv);
+    lj = await lr.json();
+    check("T228 절약 모드 usage 첫 보고는 저장", lj.stored === true, JSON.stringify(lj));
+    lr = await worker.fetch(new Request(base + "/usage/report", { method: "POST", headers: U, body: JSON.stringify({ pct: 43 }) }), lenv);
+    lj = await lr.json();
+    check("T228 절약 모드 usage 1%p 변화는 5%p 절약(안 씀)", lj.stored === false, JSON.stringify(lj));
+    const fenv2 = { FLEET_KV: lkv, HUB_TOKEN: "test-token-123", FOURAI_TOKEN_PICKLE: "agent-pickle-1", RENDER_URL: "https://render.test", RELAY: fakeRelay(100) };
+    lr = await worker.fetch(new Request(base + "/usage/report", { method: "POST", headers: U, body: JSON.stringify({ pct: 43 }) }), fenv2);
+    lj = await lr.json();
+    check("T228 평소(계수 100)에는 1%p 변화도 바로 저장", lj.stored === true && lj.pct === 43, JSON.stringify(lj));
+    // (d) DO kvw 계수
+    const mm = new Map();
+    const dst = { storage: { async get(k) { return mm.get(k); }, async put(k, v) { mm.set(k, v); }, async delete(k) { mm.delete(k); }, async list() { return new Map(); } },
+      getWebSockets() { return []; }, acceptWebSocket() {}, setWebSocketAutoResponse() {} };
+    const drelay = new BrowserRelay(dst, {});
+    await drelay.fetch(new Request("https://relay/kvw/bump", { method: "POST", body: "{}" }));
+    await drelay.fetch(new Request("https://relay/kvw/bump", { method: "POST", body: "{}" }));
+    const dv = await (await drelay.fetch(new Request("https://relay/kvw"))).json();
+    check("T228 DO kvw 계수 2", dv.ok === true && dv.n === 2, JSON.stringify(dv));
+  } finally {
+    Date.now = realNow2;
+    globalThis.fetch = realFetch2;
+  }
 }
 
 // 11) 없는 경로
