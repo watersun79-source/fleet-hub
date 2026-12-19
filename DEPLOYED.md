@@ -227,3 +227,15 @@ JSON-RPC 2.0 Streamable HTTP, **세션·SSE 없는 매 요청 완결형**(Worker
 | 검증(라이브) | `/ai/health` **200**(198B) · `/4ai/health` **200**(198B) · `/ai/brief` == `/4ai/brief`(level·hub.build·nodes 동일) · `/ai/board` 200 · CORS `*`(`/ai/brief` `/ai/board` `/ai/health` `/4ai/health`) · `/health`·`/status`·`/ai/glance`·`/relay/status` 200 · `/4ai/status` 는 404(원래 없는 라우트). |
 | 함정 | DO 클래스 변경 없음 → relay_worker 재시작 불필요(같은 시각 1·2호기 relay 지킴이 크론 추가로 relay 가 한 번 재기동돼 연결은 정상 `connected: true`). |
 | 커밋 | `watersun79-source/fleet-hub` PR #48 → main `81b3e8f` (main 직접 push 없음) |
+
+## T228 — 렌더 10분 · 노드 5분 · 사용량 1%p · 일시중단 pause 분리 + KV 절약 모드 — 2026-12-20 06:4x KST, PR #50
+
+| 항목 | 내용 |
+|---|---|
+| 지시 | AI-hub 보드 T228 (대표님 06:17 "거의 실시간 최대 적용: 렌더·오라클·사용량 주기 단축") — 무료 한도 안 최대 단축. |
+| 수정 | ① `RENDER_EVERY_S` 30분→10분(600s · 48→144회/일 · `render:last_ok` +96 writes/일). Render 무료 슬립은 15분이라 24/7 깨워도 720h(30일)·744h(31일) < 750h/월(워크스페이스, 서비스 1개). ② `NODE_MIN_WRITE_S` 9분→4.5분(270s): 5분 push 를 매번 기록(노드 288→576 writes/일). oracle crontab: h1 `3-59/5`, h2 `6-59/5` (백업 `~/crontab.bak-20261220-t228`). ③ `SELF_MIN_STEP` 5→1 · `RL_USAGE` 20→60/시간 (피클은 턴마다 보고해 429·5%p 절약에 보드 pct 가 15 vs 19 로 묵었음) · `boardAis` 가 상태의 묵은 `usage.ai` 사본을 살아 있는 `usage:self` 로 교체. ④ `4ai:pause {on:true}` → brief/board `why:["state_paused"]` · `level:"ok"` · `paused:{on,since,note}` (다른 위급은 그대로 critical). `POST/GET /4ai/pause`(oracle/pickle 토큰). ⑤ **KV 절약 모드**: `kvWrite()` 가 DO SQLite `kvw:<UTC date>` 를 +1(`/kvw`·`/kvw/bump`), 하루 850건(`KVW_LEAN_AT`) 이상이면 노드 540s · Render 30분 · usage 5%p 로 자동 복귀 — 한도 1,000 에 15% 여유. |
+| 시험 | 오라클 1호기 `~/node20/bin/node worker/test/local.test.mjs` → **476 passed, 0 failed** (기준 451 + T228 신규 25, 수정: 1%p·4.5분선·10분 핑·RL 60). 하루 모의(최대 속도, 절약 모드 없이): put **866** · delete 20 · Render 144회. |
+| 배포 | PR #50 → main `0b9fb22`(squash) → 일회성 계정 토큰 `pickle-t228-intervals 2026-12-20`(Workers 편집 템플릿, 영역 정책 삭제·계정 정책만 = `23ded43818894c2544f28cce5a0adbe3`, 만료 7일) → `vault capture-secret CF_DEPLOY_TOKEN --ref` → `CF_API_TOKEN="$CF_DEPLOY_TOKEN" python3 deploy/cf_deploy.py --code-only --account 23ded43818894c2544f28cce5a0adbe3` → 업로드 OK · 시크릿 유지 · cron `*/10` 유지 → 대시보드에서 **즉시 삭제** · 금고 `delete-secret CF_DEPLOY_TOKEN` · `/user/tokens/verify` **401**. |
+| DO 반영 | BrowserRelay 클래스에 라우트가 늘어 두 호기 `relay_worker` 를 내렸다 다시 띄움(`pkill -f 'relay_worker[.]py --node hN'` → `~/relay-guard.sh hN`) → h1 PID 3307281 · h2 PID 2505169 · `/relay/status` 둘 다 재접속(`kv_cache.keys` 12→13 = `4ai:pause` 포함). |
+| 검증(라이브) | 21:40 UTC 크론이 Render 핑(10분 간격 확인 · `render_age_s` 39→115초대) · `POST /4ai/pause {on:true,note:"4-AI 일시중단 2026-12-17 12:45 (# PAUSED_20261217)"}` → `/ai/brief` `level ok · why ["state_paused"] · paused.on true · act ["board:3"]` (critical 소멸) · `/ai/board` `paused` 표시 · h1/h2 5분 push `stored:true` 확인. |
+|커밋 | `watersun79-source/fleet-hub` PR #50 → main `0b9fb22` (main 직접 push 없음) |
