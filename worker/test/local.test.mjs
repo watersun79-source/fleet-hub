@@ -2188,6 +2188,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   const CT = "agent-chatgpt-1";
   const genv = { FLEET_KV: makeKV(), HUB_TOKEN: "test-token-123", RENDER_URL: "",
     FOURAI_TOKEN_GROK: GT, FOURAI_TOKEN_CHATGPT: CT, FOURAI_TOKEN_PICKLE: "agent-pickle-1",
+    FOURAI_TOKEN_MUSE: "muse-measure-token-2026-12-20-aaaaaaaa", FOURAI_TOKEN_CLAUDE: "agent-claude-1",
     RELAY: { idFromName: (n) => n, get: () => ({ fetch: (input, init) => grelay.fetch(new Request(input, init)) }) } };
   await genv.FLEET_KV.put("nodes", JSON.stringify([]));
   await genv.FLEET_KV.put("4ai:state", JSON.stringify({ round_id: "r-grok", pipeline_at: new Date().toISOString(),
@@ -2250,6 +2251,38 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   res = await worker.fetch(new Request(base + "/4ai/board?id=" + ga.id), genv);
   const one = await res.json();
   check("T243 /4ai/board?id= ais 에 grok", one.ok === true && one.ais && one.ais.grok && typeof one.ais.grok.tasks === "number", JSON.stringify(one.ais));
+
+  // T249 — 뮤즈(실측자)가 원격브라우저로 잰 다른 AI 앱 사용량을 대신 보고한다(agent = 그 AI)
+  const MT = "muse-measure-token-2026-12-20-aaaaaaaa";
+  res = await worker.fetch(new Request(base + "/4ai/usage/report", { method: "POST", headers: { authorization: "Bearer " + MT },
+    body: JSON.stringify({ agent: "gemini", windows: [{ name: "day", pct: 0 }, { name: "week", pct: 0 }], note: "T249 실측" }) }), genv);
+  let mj = await res.json();
+  check("T249 뮤즈 토큰이 다른 AI(gemini) 앱 사용량 대신 보고", res.status === 200 && mj.ok === true && mj.agent === "gemini" && mj.reported_by === "muse", JSON.stringify(mj));
+  res = await worker.fetch(new Request(base + "/4ai/board"), genv);
+  jb = await res.json();
+  check("T249 뮤즈 보고가 ais.gemini.app_top · windows 에 실린다", !!jb.ais.gemini.app_top && jb.ais.gemini.app_top.pct === 0 &&
+    Array.isArray(jb.ais.gemini.app_top.windows) && jb.ais.gemini.app_top.windows.length === 2, JSON.stringify(jb.ais.gemini.app_top));
+  res = await worker.fetch(new Request(base + "/4ai/usage/report", { method: "POST", headers: { authorization: "Bearer " + MT },
+    body: JSON.stringify({ agent: "없는이름", pct: 1 }) }), genv);
+  check("T249 뮤즈 대신 보고 — 모르는 agent 400 bad_agent", res.status === 400 && (await res.json()).error === "bad_agent", `${res.status}`);
+  res = await worker.fetch(new Request(base + "/4ai/usage/report", { method: "POST", headers: { authorization: "Bearer " + MT },
+    body: JSON.stringify({ agent: "claude", windows: [{ name: "5h", pct: 1 }, { name: "7d", pct: 8 }] }) }), genv);
+  mj = await res.json();
+  check("T249 뮤즈 → Claude 세션 1%·주간 8% 보고 저장", res.status === 200 && mj.agent === "claude" && mj.reported_by === "muse" && mj.pct === 8, JSON.stringify(mj));
+  res = await worker.fetch(new Request(base + "/4ai/board"), genv);
+  jb = await res.json();
+  check("T249 ais.claude app_top windows [5h 1, 7d 8]", jb.ais.claude.app_top && jb.ais.claude.app_top.windows &&
+    jb.ais.claude.app_top.windows[0].name === "5h" && jb.ais.claude.app_top.windows[0].pct === 1 && jb.ais.claude.app_top.windows[1].pct === 8,
+    JSON.stringify(jb.ais.claude.app_top));
+  res = await worker.fetch(new Request(base + "/4ai/usage/report", { method: "POST", headers: { authorization: "Bearer agent-claude-1" },
+    body: JSON.stringify({ agent: "chatgpt", pct: 55 }) }), genv);
+  mj = await res.json();
+  check("T249 일반 슬롯 토큰은 agent 를 넣어도 자기 이름(claude)만 — 대신 보고는 뮤즈만", mj.agent === "claude" && mj.reported_by === undefined, JSON.stringify(mj));
+  const mo = await worker.fetch(new Request(base + "/mcp", { method: "POST", headers: { ...MCPH, authorization: "Bearer " + MT },
+    body: JSON.stringify(rpc(1300, "tools/call", { name: "report_usage", arguments: { agent: "grok", pct: 0 } })) }), genv);
+  const mres = (await mo.json()).result;
+  check("T249 MCP report_usage 뮤즈 → grok 대신 보고", !mres.isError && mres.structuredContent.agent === "grok" && mres.structuredContent.reported_by === "muse",
+    JSON.stringify(mres).slice(0, 220));
 }
 
 // 11) 없는 경로

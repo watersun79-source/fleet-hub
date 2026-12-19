@@ -718,7 +718,7 @@ const MCP_TOOLS = [
             pct: { type: "number", minimum: 0, maximum: 100 }, resets_at: { type: "string", description: "ISO 시각(또는 epoch 초)" } },
           required: ["name", "pct"] } },
         note: { type: "string", maxLength: 80, description: "짧은 메모(예: '02:00 전수 점검 뒤')" },
-        agent: { type: "string", enum: ["pickle", "chatgpt", "claude", "gemini"], description: "공유 토큰을 쓸 때만" },
+        agent: { type: "string", enum: ["pickle", "chatgpt", "claude", "gemini", "muse", "grok"], description: "공유 토큰을 쓸 때 · 뮤즈 토큰이면 실측한 다른 AI 대신 보고" },
         token: { type: "string", description: "슬롯 토큰(헤더를 못 쓸 때만)" },
       },
       additionalProperties: false,
@@ -1146,6 +1146,7 @@ async function reportUsage(env, agent, args) {
 }
 
 // POST /usage/report — MCP 없이 사용량을 알린다(Claude Code 상태줄 스크립트 등). 슬롯 토큰은 Authorization 헤더로만.
+// 2026-12-20 T249: 뮤즈(실측자 · 공동 관리자)는 원격브라우저로 잰 다른 AI 의 앱 사용량을 대신 알린다 — agent 에 그 AI 이름.
 async function handleUsageReport(request, env, ctx) {
   let agent = agentForToken(request.headers.get("authorization") || "", env);
   let body = {};
@@ -1153,17 +1154,24 @@ async function handleUsageReport(request, env, ctx) {
   if (!body || typeof body !== "object" || Array.isArray(body)) body = {};
   if (agent === "shared") agent = SELF_AGENTS.includes(String(body.agent || "").toLowerCase()) ? String(body.agent).toLowerCase() : null;
   if (!agent || !SELF_AGENTS.includes(agent)) return json({ ok: false, error: "unauthorized", hint: "Authorization: Bearer <그 AI 의 슬롯 토큰>" }, 401);
+  let by = null;
+  if (agent === "muse" && body.agent && String(body.agent).toLowerCase() !== "muse") {
+    const tgt = String(body.agent).toLowerCase();
+    if (!SELF_AGENTS.includes(tgt)) return json({ ok: false, error: "bad_agent", hint: `agent 는 ${SELF_AGENTS.join(" · ")} 중 하나` }, 400);
+    by = "muse"; agent = tgt;
+  }
   const rl = await rateLimit(env, "usage:" + agent, RL_USAGE);
   if (rl.ok === false && rl.error === "rate_limited") {
     await audit(env, { agent, action: "usage:rate_limited", outcome: "rate_limited", detail: `max ${rl.max}/${rl.window_s}s` });
     return json({ ok: false, error: "rate_limited", max: rl.max, window_s: rl.window_s, retry_after_s: rl.retry_after_s }, 429);
   }
   const out = await reportUsage(env, agent, body);
+  if (by && out && out.body) out.body = { ...out.body, reported_by: by };
   if (out.status === 200 && out.body && out.body.stored !== false) {
     await publishEvent(env, ctx, { type: "usage", agent, pct: out.body.pct ?? null, window: out.body.window || null });
   }
   await audit(env, { agent, action: "usage:report", outcome: out.status === 200 ? "ok" : "denied",
-    detail: out.status === 200 ? `${out.body.pct}%${out.body.stored ? "" : " (안 씀)"}` : String(out.body.error || "failed").slice(0, 40) });
+    detail: out.status === 200 ? `${out.body.pct}%${out.body.stored ? "" : " (안 씀)"}${by ? " · 뮤즈 실측" : ""}` : String(out.body.error || "failed").slice(0, 40) });
   return json(out.body, out.status);
 }
 
@@ -1175,6 +1183,13 @@ async function toolReportUsage(args, request, env) {
   if (!agent || !SELF_AGENTS.includes(agent)) {
     return toolResult({ ok: false, error: "unauthorized", hint: "그 AI 의 슬롯 토큰(Authorization 헤더 또는 arguments.token)이 필요하다." }, true);
   }
+  // 2026-12-20 T249: 뮤즈 토큰이면 agent 에 실측한 다른 AI 이름을 넣어 대신 알린다.
+  let by = null;
+  if (agent === "muse" && args.agent && String(args.agent).toLowerCase() !== "muse") {
+    const tgt = String(args.agent).toLowerCase();
+    if (!SELF_AGENTS.includes(tgt)) return toolResult({ ok: false, error: "bad_agent", hint: `agent 는 ${SELF_AGENTS.join(" · ")} 중 하나` }, true);
+    by = "muse"; agent = tgt;
+  }
   const rl = await rateLimit(env, "usage:" + agent, RL_USAGE);
   if (rl.ok === false && rl.error === "rate_limited") {
     await audit(env, { agent, action: "usage:rate_limited", outcome: "rate_limited", detail: `max ${rl.max}/${rl.window_s}s` });
@@ -1182,8 +1197,8 @@ async function toolReportUsage(args, request, env) {
   }
   const out = await reportUsage(env, agent, args);
   await audit(env, { agent, action: "usage:report", outcome: out.status === 200 ? "ok" : "denied",
-    detail: out.status === 200 ? `${out.body.pct}%${out.body.stored ? "" : " (안 씀)"}` : String(out.body.error || "failed").slice(0, 40) });
-  return toolResult({ hub: HUB_URL, ...out.body }, out.status !== 200);
+    detail: out.status === 200 ? `${out.body.pct}%${out.body.stored ? "" : " (안 씀)"}${by ? " · 뮤즈 실측" : ""}` : String(out.body.error || "failed").slice(0, 40) });
+  return toolResult({ hub: HUB_URL, ...out.body, ...(by ? { reported_by: by } : {}) }, out.status !== 200);
 }
 
 // 캐글 · 원격 브라우저 · 코랩 — 허브 장부 밖이라 Worker 가 붙인다(2026-12-10 "캐글, 코랩?")
