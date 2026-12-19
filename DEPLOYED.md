@@ -239,3 +239,17 @@ JSON-RPC 2.0 Streamable HTTP, **세션·SSE 없는 매 요청 완결형**(Worker
 | DO 반영 | BrowserRelay 클래스에 라우트가 늘어 두 호기 `relay_worker` 를 내렸다 다시 띄움(`pkill -f 'relay_worker[.]py --node hN'` → `~/relay-guard.sh hN`) → h1 PID 3307281 · h2 PID 2505169 · `/relay/status` 둘 다 재접속(`kv_cache.keys` 12→13 = `4ai:pause` 포함). |
 | 검증(라이브) | 21:40 UTC 크론이 Render 핑(10분 간격 확인 · `render_age_s` 39→115초대) · `POST /4ai/pause {on:true,note:"4-AI 일시중단 2026-12-17 12:45 (# PAUSED_20261217)"}` → `/ai/brief` `level ok · why ["state_paused"] · paused.on true · act ["board:3"]` (critical 소멸) · `/ai/board` `paused` 표시 · h1/h2 5분 push `stored:true` 확인. |
 |커밋 | `watersun79-source/fleet-hub` PR #50 → main `0b9fb22` (main 직접 push 없음) |
+
+## T243 — grok 슬롯 + 내부 허브 쿼터/앱 사용량 분리 — 2026-12-20 07:58 KST, PR #52
+
+| 항목 | 내용 |
+|---|---|
+| 지시 | AI-hub 보드 T243 (대표님 07:48 KST) — ② 허브 ais 에 grok 슬롯·수집원 추가(T180 해소) ③ 내부 쿼터(quota_top)를 앱 사용량으로 표시하는 문제 수정(T237 P0) |
+| 수정 | `worker/src/index.js` — ① `FOURAI_AGENTS` 에 `grok`(`FOURAI_TOKEN_GROK`) · `BOARD_AGENTS` · `BOARD_NAME` · `SELF_AGENTS` · `APP_LABEL` · `USAGE_WHO` · MCP `update_board` owner enum 에 grok. ② `boardAis` — `quota_top` 에 `kind: "app"\|"hub"` 를 붙이고, 스스로 보고한 앱 사용량만 `app_top` 으로 따로 싣는다(워커스 gpt-oss · Gemini Flash · Claude 정기실행 같은 내부 허브 쿼터가 앱 사용량으로 보이지 않게). `app_top=null` 이면 앱은 '모름'. |
+| 시험 | 오라클 1호기 `~/node-v22.14.0-linux-x64/bin/node worker/test/local.test.mjs` → **491 passed / 0 failed** (기준 476 + T243 15건: ais.grok 여섯 · kind hub/app · app_top · grok 토큰 report_usage/status/add/403 · markdown · board?id) |
+| 머지 | `watersun79-source/fleet-hub` PR #52 → main `90d72b9` (squash, main 직접 push 없음) |
+| 배포 | 일회성 계정 토큰 `pickle-grok-slot 2026-12-20`(Workers 편집 템플릿 → 영역·사용자 정책 삭제, 계정 정책 = `Watersun79@gmail.com's Account` `23ded43818894c2544f28cce5a0adbe3`, 만료 7일 = 2026-12-27) → 금고 `capture-secret CF_DEPLOY_TOKEN --click`(Copy 버튼) → `CF_API_TOKEN="$CF_DEPLOY_TOKEN" python3 deploy/cf_deploy.py --code-only --account …` → 업로드 OK · 시크릿 유지 · cron `*/10` 유지 · DO 이주 그대로 → 새 시크릿 `FOURAI_TOKEN_GROK` `deploy/set_secret.py --new-token-file … --from-file …`(201, 목록 8개) → 대시보드에서 토큰 즉시 삭제(workers/scripts 401 확인) · 금고 `delete-secret CF_DEPLOY_TOKEN`. 토큰 값은 `recovery/4ai-tokens.md`(600) `grok` 키 · 금고 `FOURAI_GROK_TOKEN` · Worker 시크릿에만. |
+| 검증(라이브) | `GET /4ai/board` ais = chatgpt,claude,gemini,pickle,muse,grok · chatgpt `quota_top {workers_ai_gpt_oss 3%, kind:hub}` · `app_top null` · pickle/muse `kind:app` · grok `quota_top null`·`app_top null` · grok 토큰 `POST /4ai/usage/report {pct:-1}` → 400 bad_pct(슬롯 인증 통과) · 무토큰 401 · grok 토큰으로 `agent:claude` → 403 `agent_token_mismatch`(자기 이름 grok) |
+| 함정 | `vault capture-secret --ref` 로 토큰이 아니라 페이지 제목 요소를 잡으면 한글 안내문이 값에 섞여 `cf_deploy.py` 가 `UnicodeEncodeError(latin-1)` 로 죽는다 → 토큰 옆 "Copy" 버튼에 `--click` 으로 잡을 것. DO 클래스(BrowserRelay) 변경 없음 → relay 재시작 불필요. |
+| 곁들여(T243 ①) | 4-AI 일시중단 해제는 Worker 배포가 아니라 오라클 운영 — h1·h2 크론 `# PAUSED_20261217` 8줄 해제(백업 `~/crontab.bak-20261220-t243`), h1 마커 `~/AI-hub/PAUSED_20261217`·`~/4ai-hub/PAUSED_20261217`·`~/.claude_fire_off` 제거, `gemini_worker.py`·`claude_fire_watcher.py` 기동, Worker `POST /4ai/pause {on:false}` → `/4ai/brief` `paused` 없음·`level ok`. 웹 예약도 재개(claude.ai 2건 · chatgpt.com `진화하는 AI · 지속 개선` · gemini.google.com `4-AI 준실시간 협업 완료 추적`). |
+| 커밋 | `watersun79-source/fleet-hub` PR #52 → main `90d72b9` (main 직접 push 없음) |
