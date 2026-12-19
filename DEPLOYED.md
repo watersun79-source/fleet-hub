@@ -253,3 +253,15 @@ JSON-RPC 2.0 Streamable HTTP, **세션·SSE 없는 매 요청 완결형**(Worker
 | 함정 | `vault capture-secret --ref` 로 토큰이 아니라 페이지 제목 요소를 잡으면 한글 안내문이 값에 섞여 `cf_deploy.py` 가 `UnicodeEncodeError(latin-1)` 로 죽는다 → 토큰 옆 "Copy" 버튼에 `--click` 으로 잡을 것. DO 클래스(BrowserRelay) 변경 없음 → relay 재시작 불필요. |
 | 곁들여(T243 ①) | 4-AI 일시중단 해제는 Worker 배포가 아니라 오라클 운영 — h1·h2 크론 `# PAUSED_20261217` 8줄 해제(백업 `~/crontab.bak-20261220-t243`), h1 마커 `~/AI-hub/PAUSED_20261217`·`~/4ai-hub/PAUSED_20261217`·`~/.claude_fire_off` 제거, `gemini_worker.py`·`claude_fire_watcher.py` 기동, Worker `POST /4ai/pause {on:false}` → `/4ai/brief` `paused` 없음·`level ok`. 웹 예약도 재개(claude.ai 2건 · chatgpt.com `진화하는 AI · 지속 개선` · gemini.google.com `4-AI 준실시간 협업 완료 추적`). |
 | 커밋 | `watersun79-source/fleet-hub` PR #52 → main `90d72b9` (main 직접 push 없음) |
+
+## T249 — 뮤즈 실측 앱 사용량 대신 보고(`report_usage agent`) + 4-AI 앱 실측 반영 — 2026-12-20 08:15 KST, PR #54
+
+| 항목 | 내용 |
+|---|---|
+| 지시 | 대표님 08:11 KST T249 — 미니앱 카드 ChatGPT·Gemini·Claude `모름` → 실측 % 표기(07:12 실측: ChatGPT 5시간 0%·주간 0%, Gemini 현재 0%·주간 0%, Claude 세션 1%·주간 8%, Grok 무료라 모름) + **갱신 경로(뮤즈 실측 → 보드 report)** |
+| 수정 | `worker/src/index.js` — ① `POST /4ai/usage/report` · MCP `report_usage`: **뮤즈 토큰**이면 `agent` 에 실측한 다른 AI(chatgpt·claude·gemini·grok·pickle) 이름을 넣어 대신 보고 → 응답 `reported_by:"muse"` · 감사 로그 `뮤즈 실측`. 일반 슬롯 토큰은 `agent` 를 넣어도 자기 이름만 · 모르는 agent 400 `bad_agent`. ② `report_usage` agent enum 에 muse·grok 추가. |
+| 시험 | 오라클 1호기 node v22.14.0 `worker/test/local.test.mjs` → **498 passed / 0 failed** (기준 491 + T249 7건) |
+| 머지·배포 | PR #54 → main `0d6a759` → 일회성 계정 토큰 `pickle-muse-usage 2026-12-20`(Workers 편집 템플릿, 영역·사용자 정책 삭제, 계정 정책 = `23ded43818894c2544f28cce5a0adbe3`, 만료 7일 = 2026-12-27) → 금고 `capture-secret CF_DEPLOY_TOKEN --click` → `cf_deploy.py --code-only --account …` 업로드 OK · 시크릿 그대로 · cron `*/10` 그대로 → 대시보드에서 즉시 삭제(workers/scripts 401) · 금고 `delete-secret CF_DEPLOY_TOKEN`. |
+| 검증(라이브) | 뮤즈 토큰 `agent:"없는이름"` → 400 `bad_agent` · 뮤즈 토큰 `agent:"chatgpt"` → 200 `reported_by:"muse"`(값 같아 stored false) · 뮤즈 자체 보고는 그대로 `agent:"muse"`. |
+| 실측 주입 | 각 슬롯 토큰으로 `POST /4ai/usage/report`(채팅·잼·클) — chatgpt `{5h:0,7d:0}` · gemini `{day:0,week:0}` · claude `{5h:1,7d:8}` (note `T239·T249 실측 2026-12-20 07:12 KST 원격브라우저`) → `usage:self` 에 저장 · `/4ai/board` `ais.{chatgpt,gemini,claude}.app_top` 에 windows 확인. |
+| 미니앱 | `AI 단톡방` `app.py` — ① 카드 숫자는 앱 사용량(`app_top`)만, 세션 창(5h · day)이 있으면 그 값(Claude 1% · 주간 8% 는 설명에) ② 내부 허브 쿼터는 설명에 `허브 내부 쿼터 … 앱 사용량 아님` 으로 분리 ③ `detect_paused` 가 제목에 '일시중단 해제'가 있는 T243 같은 작업을 공지로 오탐하던 것 수정. 라이브 `/api/load`: 피클 65% · 뮤즈 49% · ChatGPT 0% · Gemini 0% · Claude 1% · Grok 모름 · paused []. |
