@@ -22,6 +22,8 @@
  *   예산(5분 push 기준): 노드 ≈ 320 · tick ≈ 30 · 4ai ≈ 150~250 · 제출·LLM ≈ 100 → 약 600~700/일.
  */
 
+import { CHATROOM_HTML, CHATROOM_HTML_SHA256 } from "./chatroom_html.js";
+
 const HUB_URL = "https://pickle-fleet-hub.watersun79.workers.dev";
 const STALE_SEC = 20 * 60;          // 20분 넘게 소식 없으면 침묵으로 본다
 const MAX_BODY = 4096;              // push 본문 상한
@@ -5295,6 +5297,884 @@ MCP: ${HUB_URL}/mcp  — get_shared_memory · remember · get_board · update_bo
 개인정보(전화 · 주민번호 · 카드 · 이메일 · 주소)는 기억에 쓰지 않는다.
 `;
 
+
+// ════════════════════════════════════════════════════════════════════════════
+// AI 단톡방 공유 웹 (/chatroom) — T274 2026-12-20
+//   피클 미니앱 AI 단톡방(mini-apps/ai-hub-chatroom/index.html)을 뮤즈 공간 Webview
+//   에서도 그대로 열 수 있게 무료 Worker 에 같은 UI·같은 데이터로 올린다.
+//   · GET  /chatroom            (슬래시 없으면 /chatroom/ 로 이동)
+//   · GET  /chatroom/           HTML — ?k=<접근 키> 첫 로드 시 쿠키(cr_auth) 발급
+//   · GET  /chatroom/api/load   payload (people · feed · hub)
+//   · GET  /chatroom/api/feed   ETag(304) · gzip
+//   · POST /chatroom/api/send   보드 [즉시] 지시 등록 (피클 슬롯 토큰 · Flask app.py 와 같은 규칙)
+//   데이터: buildBoard(env) + KV chatroom:sent(보낸 말) · chatroom:file:<stored>(첨부).
+//   비밀값(CHATROOM_KEY · 슬롯 토큰)은 HTML·응답에 절대 싣지 않는다.
+// ════════════════════════════════════════════════════════════════════════════
+const CR_TTL_BOARD_MS = 3000;
+const CR_FEED_MIN_GZIP = 512;
+const CR_MAX_ATTACH_FILES = 5;
+const CR_MAX_ATTACH_BYTES = 15 * 1024 * 1024;
+const CR_SENT_KEY = "chatroom:sent";
+const CR_SENT_KEEP = 80;
+const CR_APP_QUOTA_IDS = new Set(["pickle_app", "muse_app"]);
+const CR_QUOTA_SRC_KO = { workers_ai_gpt_oss: "워커스", gemini_flash: "Flash", claude_routine_runs: "정기" };
+const CR_PEOPLE = [
+  { key: "pickle", name: "피클", role: "메인", color: "#0B7A3E", icon: "🥒" },
+  { key: "muse", name: "뮤즈", role: "서브", color: "#7436A8", icon: "🎵" },
+  { key: "chatgpt", name: "ChatGPT", role: "AI", color: "#0B6E78", icon: "🤖" },
+  { key: "gemini", name: "Gemini", role: "AI", color: "#1A56C4", icon: "♊" },
+  { key: "claude", name: "Claude", role: "AI", color: "#A84A12", icon: "✳️" },
+  { key: "grok", name: "Grok", role: "AI", color: "#4A4F57", icon: "⚡" },
+];
+const CR_PEOPLE_BY = Object.fromEntries(CR_PEOPLE.map((p) => [p.key, p]));
+const CR_NAME_COLOR = {
+  pickle: "#0B7A3E", muse: "#7436A8", chatgpt: "#0B6E78", gemini: "#1A56C4",
+  claude: "#A84A12", grok: "#4A4F57", oracle: "#7A4B00", "4ai": "#333333", user: "#0057CC",
+};
+const CR_NAME_KO = {
+  pickle: "피클", muse: "뮤즈", chatgpt: "챗지피티", gemini: "제미나이",
+  claude: "클로드", grok: "그록", oracle: "오라클", "4ai": "4-AI", user: "대표님",
+};
+const CR_OWNER_LABEL = { pickle: "피클", muse: "뮤즈", chatgpt: "챗지피티", gemini: "제미나이",
+  claude: "클로드", grok: "그록", "4ai": "전체", user: "대표님", oracle: "오라클", all: "모두" };
+const CR_TARGETS = ["muse", "pickle", "chatgpt", "gemini", "claude", "grok", "all"];
+// JS \b 는 한글을 단어로 보지 않아 '@뮤즈 님' 에서 실패한다 — 경계를 직접 본다(HTML 과 같은 규칙).
+const CR_MENTION_RE = /^\s*@(전체|모두|뮤즈|피클|ChatGPT|Gemini|Claude|Grok)(?=$|\s|[^\w가-힣])/i;
+const CR_MENTION_MAP = { "전체": "all", "모두": "all", "뮤즈": "muse", "피클": "pickle", chatgpt: "chatgpt",
+  gemini: "gemini", claude: "claude", grok: "grok" };
+const CR_COMPANION_TITLE_RE = /^\s*\[즉시\]\s*\[모두\s*→/;
+const CR_STATE_KO = { todo: "대기", doing: "진행 중", blocked: "막힘", done: "완료" };
+const CR_KIND_TAG = { says: "상태", task: "지시", reply: "답글", consensus: "합의", chat: "" };
+const CR_MUSE_USAGE_RE = /사용량\s*[:：]?\s*\*{0,2}\s*(?:약\s*)?(\d{1,3})\s*\*{0,2}\s*%/g;
+const CR_MUSE_MEASURED = { pct: 31, at: "2026-12-19T07:51:00+09:00", reset: "12/20 20:10" };
+const CR_MUSE_MEASURED_TS = Math.floor(Date.parse(CR_MUSE_MEASURED.at) / 1000);
+const CR_PAUSE_RE = /일시\s*중단/;
+const CR_PAUSE_RELEASE_RE = /해제|재개|복구|풀림/;
+const CR_CHATROOM_DETAIL_RE = /^\s*\[미니앱\s*단톡방/;
+const CR_SUB_PREFIX_RE = /^\s*(?:\[즉시\]|\[미니앱\s*단톡방[^\]]*\])\s*/;
+const CR_SUB_TAIL_RE = /\s*·\s*10초\s*감시가\s*피클을\s*깨워\s*처리\s*$/;
+
+// 요청 사이 캐시 — KV 원본(env.FLEET_KV.__kv 또는 FLEET_KV)마다 따로 둔다(시험 env 섞임 방지).
+const crCaches = new WeakMap();
+function crCache(env) {
+  const kv = (env && env.FLEET_KV && env.FLEET_KV.__kv) || (env && env.FLEET_KV) || env;
+  let c = kv && typeof kv === "object" ? crCaches.get(kv) : null;
+  if (!c) {
+    c = { boardAt: 0, board: null, stale: false, errs: [], feed: null };
+    if (kv && typeof kv === "object") crCaches.set(kv, c);
+  }
+  return c;
+}
+
+async function crSha1Hex(s) {
+  const d = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(String(s)));
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function crStable(v) {
+  if (Array.isArray(v)) return "[" + v.map(crStable).join(",") + "]";
+  if (v && typeof v === "object") {
+    return "{" + Object.keys(v).sort().map((k) => JSON.stringify(k) + ":" + crStable(v[k])).join(",") + "}";
+  }
+  return JSON.stringify(v === undefined ? null : v);
+}
+function crStripVolatile(o) {
+  if (Array.isArray(o)) return o.map(crStripVolatile);
+  if (o && typeof o === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(o)) {
+      if (k === "at" || k === "stamp" || k === "ago_s") continue;
+      out[k] = crStripVolatile(v);
+    }
+    return out;
+  }
+  return o;
+}
+
+// ── 시각 (KST +09:00) ────────────────────────────────────────────────────────
+function crParseAt(s) {
+  const t = Date.parse(String(s || "").replace("Z", "+00:00"));
+  return Number.isFinite(t) ? t : Date.now();
+}
+function crIso(ms) {
+  const d = new Date(ms + 9 * 3600 * 1000);
+  return d.toISOString().slice(0, 19) + "+09:00";
+}
+function crStampKst(ms) {
+  const d = new Date(ms + 9 * 3600 * 1000);
+  return d.toISOString().slice(0, 19).replace(/[-:]/g, "");
+}
+function crMd(iso) {
+  const m = /^\d{4}-(\d{2})-(\d{2})/.exec(String(iso || ""));
+  return m ? `${parseInt(m[1], 10)}/${parseInt(m[2], 10)}` : "";
+}
+function crFullDt(iso) {
+  const m = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/.exec(String(iso || ""));
+  return m ? `${m[1]} ${m[2]}` : "";
+}
+function crResetPast(iso) {
+  let s = String(iso || "").replace("Z", "+00:00");
+  if (!/[+-]\d{2}:?\d{2}$/.test(s)) s += "+09:00";
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? t < Date.now() : false;
+}
+
+// ── 판 해석 (app.py 와 같은 규칙) ────────────────────────────────────────────
+function crDetectPaused(tasks) {
+  const paused = new Set();
+  for (const t of tasks || []) {
+    if (!t || (t.state !== "todo" && t.state !== "doing")) continue;
+    const title = String(t.title || "");
+    const blob = (title + " " + String(t.note || "")).toLowerCase();
+    if (!CR_PAUSE_RE.test(blob)) continue;
+    if (!(CR_PAUSE_RE.test(title.toLowerCase()) || title.includes("[공지]"))) continue;
+    if (CR_PAUSE_RELEASE_RE.test(title)) continue;
+    for (const p of CR_PEOPLE) if (blob.includes(p.name.toLowerCase())) paused.add(p.key);
+  }
+  return paused;
+}
+function crDetectPausedAll(tasks) {
+  const paused = crDetectPaused(tasks);
+  if (paused.has("chatgpt") || paused.has("gemini") || paused.has("claude")) paused.add("grok");
+  return paused;
+}
+function crPickleTodos(board) {
+  const out = [];
+  for (const t of (board.tasks || [])) {
+    if (!t || t.owner !== "pickle" || t.state !== "todo") continue;
+    if (!CR_CHATROOM_DETAIL_RE.test(String(t.detail || ""))) continue;
+    out.push(t);
+  }
+  out.sort((a, b) => (Number(a.ago_s) || 0) - (Number(b.ago_s) || 0));
+  return out;
+}
+function crNoteWho(owner, note) {
+  const m = /^\s*\[([^\]]{1,20})\]/.exec(note || "");
+  if (m) {
+    const tag = m[1].toLowerCase();
+    for (const k of ["pickle", "muse", "chatgpt", "gemini", "claude", "grok", "oracle", "4ai"]) {
+      if (tag.includes(k) || tag.includes(CR_NAME_KO[k].toLowerCase())) return k;
+    }
+  }
+  return owner in CR_NAME_COLOR ? owner : "pickle";
+}
+function crMuseBoardUsage(board) {
+  const atEpoch = crParseAt(board.at) / 1000;
+  const cands = [];
+  const eat = (text, epoch) => {
+    if (!text) return;
+    const re = new RegExp(CR_MUSE_USAGE_RE.source, "g");
+    let m;
+    while ((m = re.exec(String(text)))) {
+      const v = parseInt(m[1], 10);
+      if (Number.isFinite(v) && v >= 0 && v <= 100) cands.push([epoch, v]);
+    }
+  };
+  for (const t of [...(board.tasks || []), ...(board.done || [])]) {
+    const note = String((t && t.note) || "");
+    if (crNoteWho((t && t.owner) || "", note) !== "muse") continue;
+    const ago = Number(t.ago_s) || 0;
+    eat(note, atEpoch - ago);
+  }
+  for (const n of (board.notes || [])) {
+    if (!n || String(n.agent || "").toLowerCase() !== "muse") continue;
+    const ts = parseFloat(n.ts);
+    if (Number.isFinite(ts)) eat(String(n.text || ""), ts);
+  }
+  const s = (((board.ais || {}).muse || {}).says) || {};
+  if (s.doing) eat(String(s.doing), atEpoch - (Number(s.ago_s) || 0));
+  if (!cands.length) return null;
+  cands.sort((a, b) => a[0] - b[0]);
+  return cands[cands.length - 1];
+}
+function crIsAppQuotaId(qid) { return !!qid && (CR_APP_QUOTA_IDS.has(qid) || String(qid).endsWith("_app")); }
+function crQuotaRows(a) {
+  const rows = [];
+  for (const q of (a.quota || [])) {
+    const m = /^\s*([A-Za-z0-9_]+)\s+(?:\d+\/\d+\s+)?(\d+)\s*%/.exec(String(q));
+    if (!m) continue;
+    const rm = /~(\d{2}:\d{2})/.exec(String(q));
+    rows.push([m[1], parseInt(m[2], 10), rm ? rm[1] : ""]);
+  }
+  return rows;
+}
+function crAppDisplayPct(topPct, windows) {
+  if (Array.isArray(windows)) {
+    const byname = {};
+    for (const w of windows) if (w && typeof w === "object") byname[String(w.name)] = w.pct;
+    for (const n of ["5h", "day"]) {
+      const v = byname[n];
+      if (typeof v === "number" && Number.isFinite(v)) return Math.trunc(v);
+    }
+  }
+  if (typeof topPct === "number" && Number.isFinite(topPct)) return Math.trunc(topPct);
+  return null;
+}
+function crAppUsage(a, qt) {
+  const at = a.app_top;
+  if (at && typeof at === "object") {
+    const v = at.pct;
+    if (typeof v === "number" && Number.isFinite(v)) {
+      const wins = at.windows;
+      return [crAppDisplayPct(v, wins), String(at.resets_at || ""), wins, at.tightest];
+    }
+  }
+  const qid = String((qt || {}).id || "");
+  const v = (qt || {}).pct;
+  if (crIsAppQuotaId(qid) && typeof v === "number" && Number.isFinite(v)) {
+    const wins = (qt || {}).windows;
+    return [crAppDisplayPct(v, wins), String((qt || {}).resets_at || ""), wins, (qt || {}).tightest];
+  }
+  for (const [rid, rpct] of crQuotaRows(a)) {
+    if (crIsAppQuotaId(rid)) return [rpct, "", null, null];
+  }
+  return [null, "", null, null];
+}
+function crBuildPeople(board, pausedSet) {
+  const ais = board.ais || {};
+  const out = [];
+  for (const p of CR_PEOPLE) {
+    const k = p.key;
+    const a = ais[k] || {};
+    const qt = a.quota_top || {};
+    const qid = String(qt.id || "");
+    let qv = qt.pct;
+    if (typeof qv !== "number" || !Number.isFinite(qv)) qv = null; else qv = Math.trunc(qv);
+    let [pct, appReset, appWindows, appTightest] = crAppUsage(a, qt);
+    let hubId = "", hubPct = null, hubReset = "";
+    if (qv !== null && !crIsAppQuotaId(qid) && String(qt.kind || "") !== "app") {
+      hubId = qid; hubPct = qv; hubReset = String(qt.resets_at || "");
+    }
+    if (hubPct === null) {
+      for (const [rid, rpct, rhh] of crQuotaRows(a)) {
+        if (!crIsAppQuotaId(rid)) { hubId = rid; hubPct = rpct; hubReset = rhh ? "~" + rhh : ""; break; }
+      }
+    }
+    let state, tone;
+    if (pausedSet.has(k)) { state = "일시중단"; tone = "pause"; }
+    else if (Object.keys(a).length) { state = "가동"; tone = "on"; }
+    else { state = "미연결"; tone = "off"; }
+    let reset = "";
+    if (appReset) {
+      const m = /^\d{4}-\d{2}-\d{2}[T ](\d{2}):(\d{2})/.exec(String(appReset));
+      if (m) reset = `~${m[1]}:${m[2]}`;
+    }
+    let pctText = "", pctNote = "", pctFull = "";
+    const hubSrc = hubPct !== null ? (CR_QUOTA_SRC_KO[hubId] || hubId) : "";
+    let hubFull = "";
+    if (hubPct !== null) {
+      const hfull = crFullDt(hubReset);
+      const hstale = (hfull && crResetPast(hubReset)) ? " 낡음" : "";
+      hubFull = `허브 내부 쿼터 ${hubId} ${hubPct}%${hubSrc ? ` · ${hubSrc}` : ""}${hfull ? ` · ${hfull} 리셋` : ""}${hstale} · 앱 사용량 아님`;
+    }
+    if (k === "muse" && pct === null) {
+      const got = crMuseBoardUsage(board);
+      let src;
+      if (got && got[0] >= CR_MUSE_MEASURED_TS) { pct = Math.trunc(got[1]); src = "보드보고"; }
+      else { pct = CR_MUSE_MEASURED.pct; src = "실측"; }
+      if (!reset) reset = CR_MUSE_MEASURED.reset;
+      pctNote = `${src === "보드보고" ? "보드" : src} · 12/20 리셋`;
+    } else if (pct !== null) {
+      const md = crMd(appReset);
+      pctNote = md ? `앱 · ${md} 리셋` : "앱 사용량";
+      pctFull = `앱 사용량 ${pct}%${crFullDt(appReset) ? ` · ${crFullDt(appReset)} 리셋` : ""}`;
+      if (Array.isArray(appWindows) && appWindows.length) {
+        pctFull += " · " + appWindows.filter((w) => w && typeof w === "object").map((w) => `${w.name} ${w.pct}%`).join(" · ");
+      }
+    } else {
+      pctText = "앱 사용량 모름";
+      if (hubPct !== null) pctNote = `허브 쿼터 ${hubPct}% (${hubSrc || hubId})`;
+    }
+    if (hubFull) pctFull = pctFull ? pctFull + " · " + hubFull : hubFull;
+    const says = a.says || {};
+    let doing = String(says.doing || "").slice(0, 120);
+    let stale = !!says.stale;
+    if (k === "pickle") {
+      if (stale || !doing) {
+        const mine = (board.tasks || []).filter((t) => t && t.owner === "pickle" && (t.state === "doing" || t.state === "todo"));
+        if (mine.length) {
+          mine.sort((x, y) => (Number(x.ago_s) || 0) - (Number(y.ago_s) || 0));
+          const t0 = mine[0];
+          doing = `${t0.id || ""} ${t0.title || ""}`.trim().slice(0, 120);
+          stale = t0.state === "todo";
+        }
+      }
+      const chatTodos = crPickleTodos(board);
+      if (chatTodos.length) pctNote = `지시 대기 ${chatTodos.length}건`;
+    }
+    const quotaKind = hubPct !== null ? "hub" : (pct !== null ? "app" : "");
+    const quotaOut = hubPct !== null ? hubId : (crIsAppQuotaId(qid) ? qid : "");
+    out.push({
+      key: k, name: p.name, name_ko: CR_NAME_KO[k] || p.name, role: p.role, color: p.color,
+      state, tone,
+      pct, pct_text: pctText, pct_note: pctNote, pct_full: pctFull,
+      reset, quota: quotaOut, quota_kind: quotaKind,
+      quota_src: quotaKind === "hub" ? hubSrc : "",
+      app_pct: pct, hub_pct: hubPct, hub_id: hubId, hub_reset: hubReset,
+      doing, stale,
+      icon: p.icon,
+      pct_short: pct !== null ? `${pct}%` : "모름",
+      status_short: tone === "pause" ? "일시중단" : (tone === "off" ? "미연결" : ((doing && !stale) ? "작업중" : "대기")),
+    });
+  }
+  return out;
+}
+function crTextCore(s) {
+  s = String(s || "");
+  for (;;) {
+    const n = s.replace(CR_SUB_PREFIX_RE, "");
+    if (n === s) break;
+    s = n;
+  }
+  s = s.replace(CR_SUB_TAIL_RE, "");
+  return s.replace(/\s+/g, " ").trim();
+}
+function crDupText(a, b) {
+  const x = crTextCore(a), y = crTextCore(b);
+  if (!x || !y) return false;
+  return x === y || x.includes(y) || y.includes(x);
+}
+function crBuildFeed(board, sent) {
+  const ais = board.ais || {};
+  const at = crParseAt(board.at);
+  const msgs = [];
+  const saysMap = {};
+  for (const k of Object.keys(ais)) {
+    const s = ais[k] && ais[k].says;
+    if (s && typeof s === "object" && String(s.doing || "").trim()) saysMap[k] = s;
+  }
+  for (const [k, s] of Object.entries(saysMap)) {
+    const doing = String(s.doing || "").trim();
+    const ago = Number(s.ago_s) || 0;
+    msgs.push({ key: "says:" + k, who: k, kind: "says", ts: crIso(at - ago * 1000), text: doing, stale: !!s.stale });
+  }
+  for (const t of [...(board.tasks || []), ...(board.done || [])]) {
+    if (!t) continue;
+    const tid = String(t.id || "");
+    const ago = Number(t.ago_s) || 0;
+    const tsk = at - ago * 1000;
+    const by = t.by in CR_NAME_COLOR ? t.by : "pickle";
+    const owner = t.owner || "";
+    const detail = String(t.detail || "");
+    const sub = crDupText(t.title, detail) ? "" : detail.slice(0, 260);
+    if (!CR_COMPANION_TITLE_RE.test(String(t.title || ""))) {
+      msgs.push({ key: "task:" + tid, who: by, kind: "task", ts: crIso(tsk), id: tid,
+        text: t.title || "", to: owner, state: t.state || "", sub });
+    }
+    const note = String(t.note || "").trim();
+    if (note) msgs.push({ key: "note:" + tid, who: crNoteWho(owner, note), kind: "reply", ts: crIso(tsk + 1000), id: tid, text: note });
+  }
+  for (const n of (board.notes || [])) {
+    if (!n) continue;
+    const ts = parseFloat(n.ts);
+    if (!Number.isFinite(ts)) continue;
+    const agent = n.agent in CR_NAME_COLOR ? n.agent : "4ai";
+    msgs.push({ key: "consensus:" + n.ts, who: agent, kind: "consensus", ts: crIso(ts * 1000), text: n.text || "" });
+  }
+  for (const r of (sent || [])) {
+    const m = { key: "sent:" + r.id, who: "user", kind: "chat", ts: r.ts, text: r.text,
+      to: r.target || "", task_id: r.task_id || "", space: r.space || "pickle" };
+    const att = crParseAttach(r.attach);
+    if (att.length) m.attach = att.map((a) => ({ name: a.name, size: a.size, mime: a.mime }));
+    msgs.push(m);
+  }
+  msgs.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
+  const seen = new Set(), out = [];
+  for (const m of msgs) {
+    if (seen.has(m.key)) continue;
+    seen.add(m.key);
+    m.who_name = CR_NAME_KO[m.who] || m.who;
+    m.who_color = CR_NAME_COLOR[m.who] || "#333333";
+    m.tag = CR_KIND_TAG[m.kind] || "";
+    if (m.kind === "chat") m.tag = m.space === "muse" ? "뮤즈 공간" : "피클 공간";
+    if (m.to) m.to_name = CR_OWNER_LABEL[m.to] || m.to || "";
+    if (m.state) m.state_ko = CR_STATE_KO[m.state] || m.state || "";
+    out.push(m);
+  }
+  return out.slice(-90);
+}
+function crBuildPayload(board, stale, errs, sent) {
+  const tasks = board.tasks || [];
+  const pausedSet = crDetectPausedAll(tasks);
+  const paused = CR_PEOPLE.filter((p) => pausedSet.has(p.key)).map((p) => p.key);
+  const people = crBuildPeople(board, pausedSet);
+  const feed = crBuildFeed(board, sent || []);
+  let banner = "";
+  const chatTodos = crPickleTodos(board);
+  if (chatTodos.length) {
+    const ids = chatTodos.slice(0, 3).map((t) => String(t.id || "")).join(" · ");
+    banner = `피클에 대표님 지시 ${ids} 접수 — 10초 감시가 피클을 깨워 처리`;
+  }
+  const hub = { level: board.level || "", doctor: (board.doctor || {}).codes || [], stale: !!stale, errors: errs || [] };
+  const ok = !!(board && typeof board === "object" && Object.keys(board).length);
+  return { ok, people, feed, paused, banner, hub,
+    pickle_pending: chatTodos.map((t) => String(t.id || "")) };
+}
+async function crBoardSig(board, stale, errs) {
+  const raw = crStable({ b: crStripVolatile(board || {}), stale: !!stale, errs: errs || [] });
+  return (await crSha1Hex(raw)).slice(0, 20);
+}
+
+// ── KV: 보낸 말 · 보드 캐시 ─────────────────────────────────────────────────
+async function crLoadSent(env) {
+  try {
+    const raw = await env.FLEET_KV.get(CR_SENT_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch (_) { return []; }
+}
+async function crLoadBoard(env) {
+  const c = crCache(env);
+  const now = Date.now();
+  if (c.board && now - c.boardAt < CR_TTL_BOARD_MS) return { board: c.board, stale: c.stale, errs: c.errs };
+  try {
+    const board = await buildBoard(env);
+    c.board = board; c.boardAt = now; c.stale = false; c.errs = [];
+    return { board, stale: false, errs: [] };
+  } catch (e) {
+    const errs = ["/ai/board " + String((e && e.message) || e).slice(0, 80)];
+    c.boardAt = now; c.stale = true; c.errs = errs;
+    return { board: c.board || {}, stale: true, errs };
+  }
+}
+function crSentVer(sent) {
+  let mx = 0;
+  for (const r of sent || []) { const id = Number(r && r.id) || 0; if (id > mx) mx = id; }
+  return `${mx}.${(sent || []).length}`;
+}
+async function crFeedData(env) {
+  const c = crCache(env);
+  const { board, stale, errs } = await crLoadBoard(env);
+  const sent = await crLoadSent(env);
+  const ver = "t274|" + (await crBoardSig(board, stale, errs)) + "|" + crSentVer(sent);
+  if (c.feed && c.feed.ver === ver) return c.feed;
+  const data = crBuildPayload(board, stale, errs, sent);
+  const etag = (await crSha1Hex(JSON.stringify(data))).slice(0, 20);
+  data.etag = etag;
+  const body = JSON.stringify(data);
+  c.feed = { ver, etag, body };
+  return c.feed;
+}
+function crEtagMatch(inm, etag) {
+  inm = String(inm || "").trim();
+  if (!inm) return false;
+  if (inm === "*") return true;
+  for (let t of inm.split(",")) {
+    t = t.trim();
+    if (t.startsWith("W/")) t = t.slice(2).trim();
+    if (t.length >= 2 && t[0] === '"' && t[t.length - 1] === '"') t = t.slice(1, -1);
+    if (t === etag) return true;
+  }
+  return false;
+}
+
+// ── 인증: ?k=<CHATROOM_KEY> → 쿠키 cr_auth (또는 Authorization: Bearer <키>) ──
+async function crCookieVal(key) {
+  return (await crSha1Hex("pickle-chatroom-v1|" + String(key) + "|cookie")).slice(0, 32);
+}
+function crParseCookies(header) {
+  const out = {};
+  for (const part of String(header || "").split(";")) {
+    const i = part.indexOf("=");
+    if (i < 0) continue;
+    out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+  }
+  return out;
+}
+async function crAuthed(request, env) {
+  const key = String(env.CHATROOM_KEY || "");
+  if (!key) return false;
+  if (tokenOk(request.headers.get("authorization") || "", key)) return true;
+  if (tokenOk("Bearer " + (request.headers.get("x-chatroom-key") || ""), key)) return true;
+  const ck = crParseCookies(request.headers.get("cookie") || "")["cr_auth"] || "";
+  if (ck) {
+    const want = await crCookieVal(key);
+    if (tokenOk("Bearer " + ck, want)) return true;
+  }
+  return false;
+}
+function crHtmlHeaders() {
+  return {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    "referrer-policy": "no-referrer",
+    "x-content-type-options": "nosniff",
+  };
+}
+function crGateHtml(error) {
+  const err = error ? `<p class="err">${String(error).replace(/[<>&"]/g, "")}</p>` : "";
+  return `<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>AI 단톡방 · 접근 키</title>
+<style>
+html,body{margin:0;height:100%;background:#F5F6F8;color:#111214;font-family:-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR",sans-serif}
+.wrap{min-height:100%;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box}
+.card{width:100%;max-width:360px;background:#fff;border-radius:20px;padding:28px 22px;box-shadow:0 8px 30px rgba(0,0,0,.08);text-align:center}
+h1{font-size:20px;margin:0 0 8px}p{font-size:14px;color:#5A6069;margin:0 0 18px;line-height:1.5}
+input{width:100%;box-sizing:border-box;font-size:17px;padding:14px 14px;border:1px solid #D9DCE1;border-radius:14px;outline:none}
+input:focus{border-color:#0B7A3E}button{width:100%;margin-top:12px;padding:14px;font-size:17px;font-weight:700;color:#fff;background:#0B7A3E;border:0;border-radius:14px}
+.err{color:#C22A2A;font-size:13px;margin:0 0 12px}
+</style></head><body><div class="wrap"><form class="card" method="get" action="/chatroom/">
+<h1>💬 AI 단톡방</h1><p>접근 키를 넣어 주세요.</p>${err}
+<input type="password" name="k" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="접근 키" autofocus>
+<button type="submit">열기</button></form></div></body></html>`;
+}
+
+// ── 첨부(T250·T252) ──────────────────────────────────────────────────────────
+function crCleanAttachName(name) {
+  let n = String(name || "").replace(/\\/g, "/").split("/").pop();
+  n = n.replace(/[\x00-\x1f\x7f]/g, "");
+  n = n.trim().replace(/^\.+|\.+$/g, "").trim();
+  if (!n) n = "첨부파일";
+  if (n.length > 80) {
+    const dot = n.lastIndexOf(".");
+    let root = n, ext = "";
+    if (dot > 0) { root = n.slice(0, dot); ext = n.slice(dot).slice(0, 20); }
+    n = root.slice(0, Math.max(1, 80 - ext.length)) + ext;
+  }
+  return n;
+}
+function crHumanSize(n) {
+  n = parseInt(n || 0, 10) || 0;
+  if (n < 1024) return `${n}B`;
+  if (n < 1024 * 1024) return n < 10240 ? (n / 1024).toFixed(1) + "KB" : Math.round(n / 1024) + "KB";
+  return (n / 1024 / 1024).toFixed(1) + "MB";
+}
+function crParseAttach(raw) {
+  if (!raw) return [];
+  let arr = raw;
+  if (typeof raw === "string") { try { arr = JSON.parse(raw); } catch (_) { return []; } }
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const a of arr.slice(0, CR_MAX_ATTACH_FILES)) {
+    if (!a || typeof a !== "object") continue;
+    const nm = crCleanAttachName(a.name);
+    const sz = Math.max(0, parseInt(a.size || 0, 10) || 0);
+    out.push({ name: nm, size: sz, mime: String(a.mime || "").slice(0, 80), stored: String(a.stored || "").slice(0, 160) });
+  }
+  return out;
+}
+function crJsonAttachParse(items) {
+  const atts = [], blobs = [];
+  if (!Array.isArray(items)) return { atts, blobs, error: "" };
+  if (items.length > CR_MAX_ATTACH_FILES) return { atts, blobs, error: `첨부는 한 번에 ${CR_MAX_ATTACH_FILES}개까지 돼.` };
+  for (const a of items.slice(0, CR_MAX_ATTACH_FILES)) {
+    if (!a || typeof a !== "object") continue;
+    const nm = crCleanAttachName(a.name);
+    let mime = String(a.type || a.mime || "").slice(0, 80);
+    let sz = Math.max(0, parseInt(a.size || 0, 10) || 0);
+    let raw = a.data_b64;
+    if (raw === undefined || raw === null) raw = a.data;
+    if (!raw) { atts.push({ name: nm, size: sz, mime, stored: "" }); continue; }
+    if (typeof raw !== "string") return { atts: [], blobs: [], error: `첨부(${nm}) 형식이 올바르지 않아.` };
+    if (raw.startsWith("data:")) {
+      const i = raw.indexOf(",");
+      const head = i >= 0 ? raw.slice(0, i) : "";
+      raw = i >= 0 ? raw.slice(i + 1) : "";
+      if (!mime && head.startsWith("data:")) mime = head.slice(5).split(";")[0].slice(0, 80);
+    }
+    const b64 = raw.replace(/\s+/g, "");
+    let bin;
+    try { bin = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4)); }
+    catch (_) { return { atts: [], blobs: [], error: `첨부(${nm})를 읽지 못했어.` }; }
+    if (!bin.length) continue;
+    if (bin.length > CR_MAX_ATTACH_BYTES) return { atts: [], blobs: [], error: `파일 하나가 15MB를 넘어(${nm}).` };
+    atts.push({ name: nm, size: bin.length, mime, stored: "" });
+    blobs.push({ attIndex: atts.length - 1, b64, size: bin.length });
+  }
+  return { atts, blobs, error: "" };
+}
+
+// ── 보드에 [즉시] 지시 올리기 (boardWrite · 피클 슬롯 토큰) ────────────────────
+async function crPostBoard(env, ctx, body, agent) {
+  // 공간(space=muse · 기본 pickle)에 따라 by 주체를 가른다 — 뮤즈 공간이면 by=muse(뮤즈 슬롯 토큰).
+  const agentName = agent === "muse" ? "muse" : "pickle";
+  let tok = agentName === "muse" ? (env.FOURAI_TOKEN_MUSE || "") : (env.FOURAI_TOKEN_PICKLE || "");
+  if (!tok) tok = env.FOURAI_TOKEN_PICKLE || "";
+  if (!tok) return { ok: false, msg: "no_token", res: {} };
+  body = { ...body, agent: agentName };
+  try {
+    const fake = new Request(HUB_URL + "/4ai/board", { method: "POST",
+      headers: { authorization: "Bearer " + tok, "content-type": "application/json" } });
+    const out = await boardWrite(fake, env, body, ctx);
+    const res = out && out.body && typeof out.body === "object" ? out.body : {};
+    if (res.ok) return { ok: true, msg: "", res };
+    const msg = String(res.error || res.message || (out && out.status ? "HTTP " + out.status : "hub_rejected")).slice(0, 120);
+    return { ok: false, msg, res };
+  } catch (e) {
+    return { ok: false, msg: String((e && e.message) || e).slice(0, 120), res: {} };
+  }
+}
+
+async function crSend(request, env, ctx, url) {
+  const ct = String(request.headers.get("content-type") || "").toLowerCase();
+  let j = {};
+  let files = [];
+  if (ct.includes("multipart/form-data")) {
+    let fd;
+    try { fd = await request.formData(); } catch (_) { return json({ ok: false, error: "bad_form" }, 400); }
+    const obj = {};
+    for (const [k, v] of fd.entries()) if (typeof v === "string") obj[k] = v;
+    j = obj;
+    files = fd.getAll("file").filter((f) => f && typeof f !== "string");
+  } else {
+    try { const raw = await request.text(); if (raw) j = JSON.parse(raw) || {}; } catch (_) { j = {}; }
+    if (!j || typeof j !== "object" || Array.isArray(j)) j = {};
+  }
+  const form = j;
+  const dry = !!j.dry_run || ["1", "true", "yes"].includes(String(form.dry_run || "").toLowerCase());
+  let text = String(typeof j.text === "string" ? j.text : (form.text || "")).trim();
+  let target = String(typeof j.target === "string" ? j.target : (form.target || "")).trim().toLowerCase();
+  // 공간(T274 추가 지시): ?space=muse(뮤즈 공간 Webview) vs 기본 pickle(피클 미니앱 공간)
+  const space = crSpaceOf(url, request);
+  const agent = space === "muse" ? "muse" : "pickle";
+  if (!target) target = agent;
+
+  if (files.length > CR_MAX_ATTACH_FILES) return json({ ok: false, error: `첨부는 한 번에 ${CR_MAX_ATTACH_FILES}개까지 돼.` }, 400);
+  let atts = [], blobs = [];
+  for (const f of files) {
+    const nm = crCleanAttachName(f.name);
+    const ab = await f.arrayBuffer();
+    if (ab.byteLength > CR_MAX_ATTACH_BYTES) return json({ ok: false, error: `파일 하나가 15MB를 넘어(${nm}).` }, 413);
+    if (!ab.byteLength) continue;
+    atts.push({ name: nm, size: ab.byteLength, mime: String(f.type || "").slice(0, 80), stored: "" });
+    const u8 = new Uint8Array(ab);
+    let s = "";
+    for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    blobs.push({ attIndex: atts.length - 1, b64: btoa(s), size: ab.byteLength });
+  }
+  if (!atts.length && Array.isArray(j.attachments)) {
+    const parsed = crJsonAttachParse(j.attachments);
+    if (parsed.error) return json({ ok: false, error: parsed.error }, parsed.error.includes("15MB") ? 413 : 400);
+    atts = parsed.atts; blobs = parsed.blobs;
+  }
+
+  const mm = CR_MENTION_RE.exec(text);
+  if (mm) {
+    target = CR_MENTION_MAP[mm[1].toLowerCase()] || target;
+    const rest = text.slice(mm[0].length).replace(/^[ ,:·-]+/, "").trim();
+    if (rest) text = rest;
+  }
+  if (!CR_TARGETS.includes(target)) return json({ ok: false, error: `대상이 올바르지 않아(${target})` }, 400);
+  if (!text && !atts.length) return json({ ok: false, error: "보낼 내용이 비어 있어." }, 400);
+  if (text.length > 500) text = text.slice(0, 500);
+
+  const owner = target === "all" ? "4ai" : target;
+  const toName = CR_OWNER_LABEL[target] || target;
+  const attSummary = atts.map((a) => `${a.name} (${crHumanSize(a.size)})`).join(", ");
+  const titleBody = text || ("📎 " + atts[0].name + (atts.length > 1 ? ` 외 ${atts.length - 1}개` : ""));
+  const title = ("[즉시] " + titleBody + (atts.length && text ? ` · 📎${atts.length}` : "")).slice(0, 160);
+  const spaceTag = space === "muse" ? " · 뮤즈 공간" : "";
+  const miniDetail = (whoName) => {
+    if (text) {
+      let d = `[미니앱 단톡방${spaceTag} · 대표님 → ${whoName}] ${text}`;
+      if (atts.length) d += ` · 📎 첨부 ${atts.length}개: ${attSummary}`;
+      return d;
+    }
+    return `[미니앱 단톡방${spaceTag} · 대표님 → ${whoName}] 📎 첨부 ${atts.length}개: ${attSummary}`;
+  };
+  let detail = miniDetail(toName);
+  let notice = "";
+  if (target === "pickle" || target === "all") {
+    detail += " · 10초 감시가 피클을 깨워 처리";
+    notice = agent === "muse" ? "뮤즈 공간 — 뮤즈가 실시간으로 깨서 답해" : "피클은 10초 감시가 깨우면 바로 답해";
+  } else if (agent === "muse" && target === "muse") {
+    detail += " · 뮤즈가 실시간으로 깨서 답해";
+    notice = "뮤즈가 실시간으로 깨서 답해";
+  }
+  const body = { action: "add", agent, kind: "task", owner, title, detail, state: "todo" };
+
+  const { board } = await crLoadBoard(env);
+  const paused = crDetectPausedAll(board.tasks || []);
+  let warn = "";
+  if (paused.size) {
+    const hit = target === "all" ? CR_PEOPLE.filter((p) => paused.has(p.key)).map((p) => p.key)
+      : (paused.has(target) ? [target] : []);
+    if (hit.length) {
+      const names = hit.filter((k) => CR_PEOPLE_BY[k]).map((k) => CR_NAME_KO[k] || CR_PEOPLE_BY[k].name).join(" · ");
+      warn = `${names} 은(는) 일시중단 중이라 보드에 대기로만 남아. 재연결 전까지 실행되지 않고, 일시중단 크론은 자동으로 풀지 않아.`;
+    }
+  }
+  if (target === "grok" && !paused.has("grok") && !((board.ais || {}).grok)) {
+    warn = "그록은 아직 허브에 연결돼 있지 않아. 보드에 대기로만 남아.";
+  }
+  const companionKeys = target === "all" ? ["pickle", "muse"].filter((k) => !paused.has(k)) : [];
+  const companionBody = (ckey, mainId) => {
+    const ctitle = (`[즉시] [모두→${CR_NAME_KO[ckey]}] ${titleBody}${atts.length && text ? ` · 📎${atts.length}` : ""}`).slice(0, 160);
+    let cdetail = miniDetail("모두") + (mainId ? ` (원 지시 ${mainId})` : "");
+    if (ckey === "pickle") cdetail += " · 10초 감시가 피클을 깨워 처리";
+    return { action: "add", agent, kind: "task", owner: ckey, title: ctitle, detail: cdetail.slice(0, 400), state: "todo" };
+  };
+
+  if (dry) {
+    return json({ ok: true, dry_run: true, space, agent, target, owner, board_payload: body, warning: warn, notice,
+      attachments: atts, fanout_plan: companionKeys.map((k) => ({ owner: k, title: companionBody(k, "?").title })) });
+  }
+
+  const sent = await crLoadSent(env);
+  const attSig = atts.map((a) => a.name).join(",");
+  for (const r of sent.slice(-10).reverse()) {
+    let age = 999;
+    const t0 = Date.parse(r.ts);
+    if (Number.isFinite(t0)) age = (Date.now() - t0) / 1000;
+    const rowSig = crParseAttach(r.attach).map((a) => a.name).join(",");
+    if (age >= 0 && age < 8 && r.target === target && r.text === text && rowSig === attSig) {
+      return json({ ok: false, error: "방금 보낸 것과 같은 내용이야." }, 409);
+    }
+  }
+
+  const posted = await crPostBoard(env, ctx, body, agent);
+  if (!posted.ok) return json({ ok: false, error: "허브 등록 실패: " + (posted.msg || "unknown") }, 502);
+  const task = posted.res.task && typeof posted.res.task === "object" ? posted.res.task : {};
+  const taskId = String(posted.res.id || task.id || "");
+
+  const fanout = [];
+  for (const ckey of companionKeys) {
+    const cok = await crPostBoard(env, ctx, companionBody(ckey, taskId), agent);
+    if (cok.ok) {
+      const ct2 = cok.res.task && typeof cok.res.task === "object" ? cok.res.task : {};
+      fanout.push({ owner: ckey, id: String(cok.res.id || ct2.id || "") });
+    } else {
+      warn = (warn ? warn + " " : "") + `${CR_NAME_KO[ckey] || ckey} 동반 호출 실패: ${(cok.msg || "unknown").slice(0, 60)}`;
+    }
+  }
+
+  if (blobs.length) {
+    try {
+      const stamp = crStampKst(Date.now());
+      for (const b of blobs) {
+        const a = atts[b.attIndex];
+        if (!a) continue;
+        const rnd = [...crypto.getRandomValues(new Uint8Array(3))].map((x) => x.toString(16).padStart(2, "0")).join("");
+        const stored = `${stamp}_${rnd}_${a.name}`;
+        if (b.size <= 20 * 1024 * 1024) {
+          await kvPut(env, "chatroom:file:" + stored, b.b64);
+          a.stored = stored;
+        }
+      }
+    } catch (e) {
+      warn = (warn ? warn + " " : "") + `첨부 저장 실패: ${String((e && e.message) || e).slice(0, 80)}`;
+    }
+  }
+
+  const ts = crIso(Date.now());
+  let nextId = 0;
+  for (const r of sent) { const id = Number(r && r.id) || 0; if (id > nextId) nextId = id; }
+  nextId += 1;
+  const rec = { id: nextId, ts, target, text, task_id: taskId, warning: warn || "", space, agent,
+    attach: atts.length ? atts : null };
+  sent.push(rec);
+  await kvPut(env, CR_SENT_KEY, JSON.stringify(sent.slice(-CR_SENT_KEEP)));
+  const c = crCache(env);
+  c.boardAt = 0; c.feed = null;
+  return json({ ok: true, id: nextId, task_id: taskId, space, agent, target, owner, warning: warn, notice, fanout,
+    attachments: atts.map((a) => ({ name: a.name, size: a.size, mime: a.mime })) });
+}
+
+async function crFeedResponse(request, env, url) {
+  const out = await crFeedData(env);
+  const inm = request.headers.get("if-none-match") || url.searchParams.get("etag") || "";
+  const weak = 'W/"' + out.etag + '"';
+  const baseHeaders = { etag: weak, "cache-control": "no-cache", vary: "Accept-Encoding" };
+  if (crEtagMatch(inm, out.etag)) return new Response(null, { status: 304, headers: baseHeaders });
+  const accept = String(request.headers.get("accept-encoding") || "").toLowerCase();
+  const rawLen = new TextEncoder().encode(out.body).length;
+  if (accept.includes("gzip") && rawLen >= CR_FEED_MIN_GZIP && typeof CompressionStream !== "undefined") {
+    try {
+      const gz = await new Response(new Response(out.body).body.pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
+      return new Response(gz, { status: 200, headers: { ...baseHeaders, "content-type": "application/json; charset=utf-8", "content-encoding": "gzip" } });
+    } catch (_) { /* gzip 실패하면 원문으로 */ }
+  }
+  return new Response(out.body, { status: 200, headers: { ...baseHeaders, "content-type": "application/json; charset=utf-8" } });
+}
+
+function crSpaceOf(url, request) {
+  // 공간 키: ?space=muse · X-Chatroom-Space · 쿠키 cr_space (서버가 첫 ?k 로드 때 심는다). 기본 pickle.
+  const fromReq = (url && url.searchParams.get("space")) || request.headers.get("x-chatroom-space") || "";
+  const ck = crParseCookies(request.headers.get("cookie") || "")["cr_space"] || "";
+  const v = String(fromReq || ck).trim().toLowerCase();
+  return v === "muse" ? "muse" : "pickle";
+}
+function crSpaceCookie(space) {
+  return `cr_space=${space === "muse" ? "muse" : "pickle"}; Path=/chatroom; Max-Age=15552000; Secure; SameSite=Lax`;
+}
+function crInjectSpace(html, space) {
+  // HTML 원본은 mini-apps/ai-hub-chatroom/index.html 그대로 두고, 서빙할 때만 첫 기본 대상을
+  // 공간에 맞춘다(뮤즈 공간이면 카드 기본 '뮤즈', 피클 공간이면 '피클'). 사용자가 고른 값이 있으면 건드리지 않는다.
+  const sp = space === "muse" ? "muse" : "pickle";
+  const boot = `<script>try{if(!sessionStorage.getItem("ai_hub_target_v2"))sessionStorage.setItem("ai_hub_target_v2",${JSON.stringify(sp)});}catch(e){}</script>`;
+  return html.replace(/<body([^>]*)>/i, (m) => m + boot);
+}
+function crHtmlRes(body, status, extraCookies) {
+  const h = new Headers(crHtmlHeaders());
+  for (const c of extraCookies || []) h.append("set-cookie", c);
+  return new Response(body, { status, headers: h });
+}
+
+async function handleChatroom(request, env, ctx, url) {
+  const rawPath = url.pathname;
+  const path = rawPath.replace(/\/+$/, "") || "/";
+  const key = String(env.CHATROOM_KEY || "");
+
+  // ── 지금 Worker 가 서빙 중인 HTML 원본 내려받기(키 인증) — 뮤즈가 고친 것을 피클 미니앱으로 당겨오는 길 ──
+  if (rawPath === "/chatroom/source") {
+    if (!key) return json({ ok: false, error: "chatroom_key_unset" }, 503);
+    if (!(await crAuthed(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
+    if (request.method !== "GET" && request.method !== "HEAD") return json({ ok: false, error: "use GET" }, 405);
+    return new Response(request.method === "HEAD" ? null : CHATROOM_HTML, { status: 200, headers: {
+      "content-type": "text/html; charset=utf-8", "cache-control": "no-store",
+      "content-disposition": 'inline; filename="index.html"',
+      "x-chatroom-sha256": CHATROOM_HTML_SHA256,
+    } });
+  }
+
+  // ── API 3종 ──
+  if (rawPath === "/chatroom/api/load" || rawPath === "/chatroom/api/feed" || rawPath === "/chatroom/api/send") {
+    if (!key) return json({ ok: false, error: "chatroom_key_unset" }, 503);
+    if (!(await crAuthed(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
+    if (rawPath === "/chatroom/api/load") {
+      if (request.method !== "GET") return json({ ok: false, error: "use GET" }, 405);
+      const { board, stale, errs } = await crLoadBoard(env);
+      const sent = await crLoadSent(env);
+      return json(crBuildPayload(board, stale, errs, sent));
+    }
+    if (rawPath === "/chatroom/api/feed") {
+      if (request.method !== "GET") return json({ ok: false, error: "use GET" }, 405);
+      return crFeedResponse(request, env, url);
+    }
+    if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
+    return crSend(request, env, ctx, url);
+  }
+
+  // ── HTML ──
+  if (path === "/chatroom") {
+    if (rawPath !== "/chatroom/") {
+      // 상대경로(api/feed)가 /chatroom/api/... 로 풀리게 끝 슬래시로 보낸다(?k·?space 는 그대로).
+      return new Response(null, { status: 302, headers: { location: "/chatroom/" + url.search, "cache-control": "no-store" } });
+    }
+    if (!key) return crHtmlRes(crGateHtml("접근 키가 아직 설정되지 않았어."), 200);
+    const qSpaceRaw = (url.searchParams.get("space") || "").trim().toLowerCase();
+    const qSpace = qSpaceRaw === "muse" ? "muse" : (qSpaceRaw === "pickle" ? "pickle" : "");
+    const qk = url.searchParams.get("k");
+    if (qk !== null) {
+      if (tokenOk("Bearer " + qk, key)) {
+        const ck = await crCookieVal(key);
+        const h = new Headers({ "cache-control": "no-store", "referrer-policy": "no-referrer" });
+        h.set("location", qSpace ? `/chatroom/?space=${qSpace}` : "/chatroom/");
+        h.append("set-cookie", `cr_auth=${ck}; Path=/chatroom; Max-Age=15552000; HttpOnly; Secure; SameSite=Lax`);
+        if (qSpace) h.append("set-cookie", crSpaceCookie(qSpace));
+        return new Response(null, { status: 302, headers: h });
+      }
+      return crHtmlRes(crGateHtml("키가 맞지 않아. 다시 확인해 줘."), 200);
+    }
+    if (!(await crAuthed(request, env))) return crHtmlRes(crGateHtml(""), 200);
+    const space = qSpace || crSpaceOf(url, request);
+    const cookies = [];
+    if (qSpace) cookies.push(crSpaceCookie(qSpace));
+    return crHtmlRes(crInjectSpace(CHATROOM_HTML, space), 200, cookies);
+  }
+  return json({ error: "not_found" }, 404);
+}
+
 async function route(request, env, ctx) {
     const url = new URL(request.url);
     let path = url.pathname.replace(/\/+$/, "") || "/";
@@ -5593,6 +6473,7 @@ async function route(request, env, ctx) {
         tokenLen: env.HUB_TOKEN ? env.HUB_TOKEN.length : 0,
       });
     }
+    if (path === "/chatroom" || path.startsWith("/chatroom/")) return handleChatroom(request, env, ctx, url);
     return json({ error: "not_found" }, 404);
 }
 
