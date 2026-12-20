@@ -5323,7 +5323,6 @@ const CR_PEOPLE = [
   { key: "chatgpt", name: "ChatGPT", role: "AI", color: "#0B6E78", icon: "🤖" },
   { key: "gemini", name: "Gemini", role: "AI", color: "#1A56C4", icon: "♊" },
   { key: "claude", name: "Claude", role: "AI", color: "#A84A12", icon: "✳️" },
-  { key: "grok", name: "Grok", role: "AI", color: "#4A4F57", icon: "⚡" },
 ];
 const CR_PEOPLE_BY = Object.fromEntries(CR_PEOPLE.map((p) => [p.key, p]));
 const CR_NAME_COLOR = {
@@ -5336,13 +5335,14 @@ const CR_NAME_KO = {
 };
 const CR_OWNER_LABEL = { pickle: "피클", muse: "뮤즈", chatgpt: "챗지피티", gemini: "제미나이",
   claude: "클로드", grok: "그록", "4ai": "전체", user: "대표님", oracle: "오라클", all: "모두" };
-const CR_TARGETS = ["muse", "pickle", "chatgpt", "gemini", "claude", "grok", "all"];
-// T288: 개별 4-AI 질문은 뮤즈가 원격브라우저로 직접 물어 실제 답을 가져온다(느린 허브 릴레이 X).
-const CR_REMOTE_AI = new Set(["chatgpt", "gemini", "claude", "grok"]);
+const CR_TARGETS = ["muse", "pickle", "chatgpt", "gemini", "claude", "all"];
+// T288: 개별 3-AI 질문은 뮤즈가 원격브라우저로 직접 물어 실제 답을 가져온다(느린 허브 릴레이 X).
+//       그록은 무료 사용량이 빨리 닳아 제외(2026-12-20 13:26 대표님 지시) — 3-AI(ChatGPT·Gemini·Claude).
+const CR_REMOTE_AI = new Set(["chatgpt", "gemini", "claude"]);
 // JS \b 는 한글을 단어로 보지 않아 '@뮤즈 님' 에서 실패한다 — 경계를 직접 본다(HTML 과 같은 규칙).
-const CR_MENTION_RE = /^\s*@(전체|모두|뮤즈|피클|ChatGPT|Gemini|Claude|Grok)(?=$|\s|[^\w가-힣])/i;
+const CR_MENTION_RE = /^\s*@(전체|모두|뮤즈|피클|ChatGPT|Gemini|Claude)(?=$|\s|[^\w가-힣])/i;
 const CR_MENTION_MAP = { "전체": "all", "모두": "all", "뮤즈": "muse", "피클": "pickle", chatgpt: "chatgpt",
-  gemini: "gemini", claude: "claude", grok: "grok" };
+  gemini: "gemini", claude: "claude" };
 const CR_COMPANION_TITLE_RE = /^\s*\[즉시\]\s*\[모두\s*→/;
 const CR_STATE_KO = { todo: "대기", doing: "진행 중", blocked: "막힘", done: "완료" };
 const CR_KIND_TAG = { says: "상태", task: "지시", reply: "답글", consensus: "합의", chat: "" };
@@ -5434,9 +5434,7 @@ function crDetectPaused(tasks) {
   return paused;
 }
 function crDetectPausedAll(tasks) {
-  const paused = crDetectPaused(tasks);
-  if (paused.has("chatgpt") || paused.has("gemini") || paused.has("claude")) paused.add("grok");
-  return paused;
+  return crDetectPaused(tasks);
 }
 function crPickleTodos(board) {
   const out = [];
@@ -6029,9 +6027,6 @@ async function crSend(request, env, ctx, url) {
       warn = `${names} 은(는) 일시중단 중이라 보드에 대기로만 남아. 재연결 전까지 실행되지 않고, 일시중단 크론은 자동으로 풀지 않아.`;
     }
   }
-  if (target === "grok" && !paused.has("grok") && !((board.ais || {}).grok)) {
-    warn = "그록은 허브 슬롯이 없어. 뮤즈가 원격브라우저로 확인해 답·차단 상태를 보고해.";
-  }
 
   // 이 전송으로 보드에 올릴 [즉시] 태스크들(모두=피클 1건 + 뮤즈(본인+4-AI 원격브라우저) 1건).
   const tasks = [];
@@ -6039,14 +6034,14 @@ async function crSend(request, env, ctx, url) {
   let notice = "";
   if (target === "all") {
     owner = "pickle";
-    notice = "피클 답변 + 뮤즈가 4개 AI 원격브라우저로 답 수집";
+    notice = "피클 답변 + 뮤즈가 3개 AI 원격브라우저로 답 수집";
     tasks.push({ action: "add", agent, kind: "task", owner: "pickle",
       title: (`[즉시] [모두→피클] ${titleBody}${attSuffix}`).slice(0, 160),
       detail: (miniDetail("모두") + " · 10초 감시가 피클을 깨워 처리").slice(0, 1500), state: "todo" });
     tasks.push({ action: "add", agent, kind: "task", owner: "muse",
-      title: (`[즉시] [모두→뮤즈+4AI] ${titleBody}${attSuffix}`).slice(0, 160),
+      title: (`[즉시] [모두→뮤즈+3AI] ${titleBody}${attSuffix}`).slice(0, 160),
       detail: (remoteDetail("모두")
-        + " · 뮤즈는 본인 답변을 쓰고, 원격브라우저로 ChatGPT·Gemini·Claude·Grok 4개 AI 각각에 질문해 4개 AI 모두의 실제 답변 문구를 항목별로 보드 노트에 반드시 기재(답 없음·차단·한도 상태도 각각 표시) · 뮤즈가 실시간으로 깨서 답해").slice(0, 1500),
+        + " · 뮤즈는 본인 답변을 쓰고, 원격브라우저로 ChatGPT·Gemini·Claude 3개 AI 각각에 병렬로 빠르게 질문해 3개 AI 모두의 실제 답변 문구를 항목별로 보드 노트에 반드시 기재(답 없음·차단·한도 상태도 각각 표시) · 뮤즈가 실시간으로 깨서 답해").slice(0, 1500),
       state: "todo" });
   } else if (CR_REMOTE_AI.has(target)) {
     owner = "muse";

@@ -2366,11 +2366,17 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     rr.headers.get("content-type").includes("text/html") && tx.includes('id="people"') && /^[0-9a-f]{64}$/.test(rr.headers.get("x-chatroom-sha256") || ""));
   rr = await get("/chatroom/source", { authorization: "Bearer " + CK });
   check("T274 /chatroom/source Bearer 키도 통과", rr.status === 200);
+  rr = await get("/chatroom/source", cookie);
+  tx = await rr.text();
+  check("T288 HTML 원본 — 그록 제거(5명 카드) · 5열 그리드 · 대상 팝업 6줄(모두~클로드)", rr.status === 200 &&
+    tx.includes("repeat(5, minmax(0, 1fr))") && !tx.includes('key: "grok"') && !tx.includes('label: "@Grok"') &&
+    !tx.includes('"grok"') && tx.includes('aria-label="5명 상태"') && tx.includes('TARGET_ORDER = ["claude", "gemini", "chatgpt", "pickle", "muse", "all"]'),
+    "grok? " + tx.includes('key: "grok"'));
 
   rr = await get("/chatroom/api/load", cookie);
   let j = await rr.json();
-  check("T274 api/load 200 · 6명 · feed 배열 · ok", rr.status === 200 && j.ok === true && j.people.length === 6 &&
-    Array.isArray(j.feed) && j.people[0].key === "pickle" && j.people[1].key === "muse", JSON.stringify(j).slice(0, 160));
+  check("T274 api/load 200 · 5명(그록 제외 T288) · feed 배열 · ok", rr.status === 200 && j.ok === true && j.people.length === 5 &&
+    Array.isArray(j.feed) && j.people[0].key === "pickle" && j.people[1].key === "muse" && !j.people.some((p) => p.key === "grok"), JSON.stringify(j.people.map((p) => p.key)));
   rr = await get("/chatroom/api/load", { authorization: "Bearer " + CK });
   check("T274 api/load Authorization Bearer 키", rr.status === 200 && (await rr.json()).ok === true);
 
@@ -2438,21 +2444,22 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   rr = await post("/chatroom/api/send", { text: "모두야 테스트", target: "all", dry_run: true }, cookie);
   j = await rr.json();
   const planAll = j.fanout_plan || [];
-  check("T288 모두 dry_run — fanout_plan = pickle·muse(뮤즈+4AI) · owner=4ai 없음", j.ok === true && j.dry_run === true &&
+  check("T288 모두 dry_run — fanout_plan = pickle·muse(뮤즈+3AI) · owner=4ai 없음 · 그록 제외", j.ok === true && j.dry_run === true &&
     j.owner === "pickle" && Array.isArray(planAll) && planAll.map((x) => x.owner).join(",") === "pickle,muse" &&
     planAll[0].title === "[즉시] [모두→피클] 모두야 테스트" &&
-    planAll[1].title === "[즉시] [모두→뮤즈+4AI] 모두야 테스트" &&
+    planAll[1].title === "[즉시] [모두→뮤즈+3AI] 모두야 테스트" &&
     Array.isArray(j.board_payloads) && j.board_payloads.length === 2 &&
     j.board_payloads.every((t) => t.owner !== "4ai") &&
     j.board_payloads[0].detail.includes("[미니앱 단톡방 · 대표님 → 모두] 모두야 테스트") &&
     j.board_payloads[0].detail.includes("10초 감시가 피클을 깨워") &&
     j.board_payloads[1].detail.includes("[미니앱 단톡방 · 피클 공간 · 대표님 → 모두] 모두야 테스트") &&
-    j.board_payloads[1].detail.includes("ChatGPT·Gemini·Claude·Grok") &&
+    j.board_payloads[1].detail.includes("ChatGPT·Gemini·Claude 3개 AI") && !j.board_payloads[1].detail.includes("Grok") &&
+    !j.board_payloads[1].detail.includes("그록") &&
     j.board_payloads[1].detail.includes("실제 답변 문구") && j.board_payloads[1].detail.includes("차단") &&
     j.board_payloads[1].detail.includes("보드 노트"), JSON.stringify(j).slice(0, 500));
 
   // T288: 개별 AI 질문 → 뮤즈가 원격브라우저로 질문·실답 보고 (owner=muse · [원격브라우저→대상AI])
-  for (const [aiKey, aiKo] of [["chatgpt", "챗지피티"], ["gemini", "제미나이"], ["claude", "클로드"], ["grok", "그록"]]) {
+  for (const [aiKey, aiKo] of [["chatgpt", "챗지피티"], ["gemini", "제미나이"], ["claude", "클로드"]]) {
     rr = await post("/chatroom/api/send", { text: "오늘 뭐 해?", target: aiKey, dry_run: true }, cookie);
     j = await rr.json();
     check(`T288 개별 AI ${aiKey} dry_run → owner=muse · [원격브라우저→${aiKo}] · 실답 보고 지시`, rr.status === 200 && j.ok === true &&
@@ -2463,6 +2470,14 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       j.board_payload.detail.includes("보드 노트") && j.board_payload.detail.includes("차단") &&
       j.fanout_plan.length === 0 && j.notice.includes("원격브라우저"), JSON.stringify(j).slice(0, 320));
   }
+  // T288(13:26 지시): 그록 제외 — 대상으로 보내면 400 · 멘션 @Grok 은 대상이 바뀌지 않는다
+  rr = await post("/chatroom/api/send", { text: "그록에게", target: "grok", dry_run: true }, cookie);
+  j = await rr.json();
+  check("T288 그록 제외 — target=grok 400", rr.status === 400 && j.ok === false && String(j.error).includes("grok"), JSON.stringify(j));
+  rr = await post("/chatroom/api/send", { text: "@Grok 안녕", target: "claude", dry_run: true }, cookie);
+  j = await rr.json();
+  check("T288 @Grok 멘션은 더 이상 대상을 덮지 않는다(요청 대상 유지 · 글은 그대로)", rr.status === 200 && j.ok === true && j.target === "claude" &&
+    j.board_payload.title.includes("@Grok 안녕"), JSON.stringify(j).slice(0, 200));
   // 뮤즈 공간에서 개별 AI 질문 → by=muse 유지 · 공간은 뮤즈 공간으로 detail 에
   rr = await post("/chatroom/api/send", { text: "뮤즈공간에서 클로드 질문", target: "claude", dry_run: true }, museCookie);
   j = await rr.json();
@@ -2487,13 +2502,14 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   const tAllP = btAll.find((x) => x.id === j.task_id) || {};
   const fMuse = (j.fanout || []).find((x) => x.owner === "muse") || {};
   const tAllM = btAll.find((x) => x.id === fMuse.id) || {};
-  check("T288 모두 실전송(뮤즈 공간) → 피클·뮤즈+4AI 2건 · by=muse · fanout 2건", rr.status === 200 && j.ok === true &&
+  check("T288 모두 실전송(뮤즈 공간) → 피클·뮤즈+3AI 2건 · by=muse · fanout 2건", rr.status === 200 && j.ok === true &&
     j.target === "all" && j.space === "muse" && j.agent === "muse" && j.owner === "pickle" &&
     (j.fanout || []).map((x) => x.owner).join(",") === "pickle,muse" &&
     tAllP.owner === "pickle" && tAllP.by === "muse" && tAllP.title === "[즉시] [모두→피클] 뮤즈공간 모두 전송" &&
-    tAllM.owner === "muse" && tAllM.by === "muse" && tAllM.title === "[즉시] [모두→뮤즈+4AI] 뮤즈공간 모두 전송" &&
+    tAllM.owner === "muse" && tAllM.by === "muse" && tAllM.title === "[즉시] [모두→뮤즈+3AI] 뮤즈공간 모두 전송" &&
     tAllM.detail.includes("[미니앱 단톡방 · 뮤즈 공간 · 대표님 → 모두] 뮤즈공간 모두 전송") &&
-    tAllM.detail.includes("4개 AI 각각") && tAllM.detail.includes("실제 답변 문구") && tAllM.detail.includes("차단"),
+    tAllM.detail.includes("3개 AI 각각") && tAllM.detail.includes("병렬로 빠르게") && tAllM.detail.includes("실제 답변 문구") && tAllM.detail.includes("차단") &&
+    !tAllM.detail.includes("Grok"),
     JSON.stringify(j).slice(0, 240) + JSON.stringify([tAllP.title, tAllM.title, tAllM.detail]).slice(0, 400));
   // 피클 공간 모두 실전송 → by=pickle 유지 · owner=4ai 태스크 없음
   rr = await post("/chatroom/api/send", { text: "피클공간 모두 전송", target: "all" }, cookie);
@@ -2537,7 +2553,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     chatMsgs.some((m) => m.text === "뮤즈공간 모두 전송" && m.space === "muse") &&
     taskMsg && taskMsg.who === "muse" && taskMsg.to === "muse" && attMsg && attMsg.attach && attMsg.attach[0].name === "a.txt",
     JSON.stringify(chatMsgs.map((m) => [m.text, m.tag])).slice(0, 300));
-  check("T288 피드에 [모두→피클]/[모두→뮤즈+4AI] 말풍선은 숨기고(동반 지시) 답글만 · 개별 AI 지시 말풍선은 보인다",
+  check("T288 피드에 [모두→피클]/[모두→뮤즈+3AI] 말풍선은 숨기고(동반 지시) 답글만 · 개별 AI 지시 말풍선은 보인다",
     !j.feed.some((m) => m.kind === "task" && /^\[즉시\] \[모두→/.test(String(m.text || ""))) &&
     j.feed.some((m) => m.kind === "task" && m.text === "[즉시] [원격브라우저→챗지피티] 챗지피티 실전송" && m.to === "muse"),
     JSON.stringify(j.feed.filter((m) => m.kind === "task").slice(-6).map((m) => [m.text, m.to])).slice(0, 400));
@@ -2635,7 +2651,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   // ④ 쿠키 없는 클라이언트 — api/load · api/feed · api/send
   rr = await get("/chatroom/api/load", bearer);
   let j = await rr.json();
-  check("T275 쿠키 없이 Bearer 만으로 api/load 200 · 6명 · feed", rr.status === 200 && j.ok === true && j.people.length === 6 && Array.isArray(j.feed));
+  check("T275 쿠키 없이 Bearer 만으로 api/load 200 · 5명(그록 제외 T288) · feed", rr.status === 200 && j.ok === true && j.people.length === 5 && Array.isArray(j.feed));
   rr = await get("/chatroom/api/load", { authorization: "Bearer wrong-key-000000" });
   check("T275 틀린 Bearer api/load 401", rr.status === 401 && (await rr.json()).error === "unauthorized");
   rr = await get("/chatroom/api/load");
@@ -2646,7 +2662,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   const etag = j.etag || "";
   const hdrTag = rr.headers.get("etag") || "";
   check("T275 쿠키 없이 Bearer 만으로 api/feed 200 · ETag", rr.status === 200 && /^W\/"[0-9a-f]{20}"$/.test(hdrTag) && etag.length === 20 &&
-    j.people.length === 6, `${rr.status} ${hdrTag}`);
+    j.people.length === 5, `${rr.status} ${hdrTag}`);
   rr = await get("/chatroom/api/feed", { ...bearer, "if-none-match": hdrTag });
   check("T275 쿠키 없이 Bearer api/feed If-None-Match 304", rr.status === 304 && (await rr.text()).length === 0);
   rr = await get("/chatroom/api/feed?etag=" + encodeURIComponent(etag), bearer);
