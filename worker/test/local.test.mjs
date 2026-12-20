@@ -2378,13 +2378,9 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   rr = await get("/chatroom/api/feed?etag=" + encodeURIComponent(etag), cookie);
   check("T274 api/feed ?etag= 같으면 304", rr.status === 304);
   rr = await get("/chatroom/api/feed", { ...cookie, "accept-encoding": "gzip" });
-  const gzOk = rr.status === 200 && rr.headers.get("content-encoding") === "gzip";
-  let gzText = "";
-  if (gzOk) {
-    const ab = await rr.arrayBuffer();
-    gzText = await new Response(new Response(ab).body.pipeThrough(new DecompressionStream("gzip"))).text();
-  } else { gzText = await rr.text(); }
-  check("T274 api/feed gzip(N≥512) 압축 해제 가능", (gzOk || rr.status === 200) && gzText.includes('"people"'), `${rr.status} ${rr.headers.get("content-encoding")}`);
+  const gzText = await rr.text();
+  check("T274 api/feed Accept-Encoding gzip 요청도 정상 JSON(압축은 Cloudflare 엣지가 — 이중 압축 없음)", rr.status === 200 &&
+    rr.headers.get("content-encoding") === null && gzText.includes('"people"'), `${rr.status} ${rr.headers.get("content-encoding")}`);
 
   rr = await post("/chatroom/api/send", { text: "@뮤즈 테스트 지시", target: "pickle", dry_run: true }, cookie);
   j = await rr.json();
