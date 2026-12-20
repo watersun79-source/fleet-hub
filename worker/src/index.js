@@ -5770,6 +5770,11 @@ function crEtagMatch(inm, etag) {
 async function crCookieVal(key) {
   return (await crSha1Hex("pickle-chatroom-v1|" + String(key) + "|cookie")).slice(0, 32);
 }
+// T275: 뮤즈 iOS 앱 Webview(서드파티/샌드박스 쿠키 차단) 대응 — 쿠키는 SameSite=None; Secure 로 심고,
+//       쿠키가 막히는 곳은 localStorage cr_token + Authorization: Bearer 헤더로 통과한다.
+function crAuthCookie(ck) {
+  return `cr_auth=${ck}; Path=/chatroom; Max-Age=15552000; HttpOnly; Secure; SameSite=None`;
+}
 function crParseCookies(header) {
   const out = {};
   for (const part of String(header || "").split(";")) {
@@ -5801,6 +5806,32 @@ function crHtmlHeaders() {
 }
 function crGateHtml(error) {
   const err = error ? `<p class="err">${String(error).replace(/[<>&"]/g, "")}</p>` : "";
+  // T275: 페이지 리로드/302 대신 JS 로 키를 먼저 검증(api/load Bearer) → 통과하면 cr_token 저장 +
+  //       Authorization 헤더로 단톡방 HTML 을 받아 화면 교체(document.write). 쿠키가 막힌 웹뷰에서도 들어간다.
+  //       JS 가 없으면 예전처럼 GET ?k= 로 넘어가고, 서버가 바로 단톡방 HTML 을 준다.
+  const script = `(function(){`
+    + `var K="cr_token",form=document.getElementById("gateForm"),inp=document.getElementById("gateKey"),errEl=document.getElementById("gateErr"),btn=document.getElementById("gateBtn");`
+    + `var space="";try{space=new URLSearchParams(location.search).get("space")||"";if(space!=="muse"&&space!=="pickle")space="";}catch(e){}`
+    + `function showErr(m){if(errEl){errEl.textContent=m;errEl.hidden=false;}}`
+    + `function clearErr(){if(errEl){errEl.hidden=true;errEl.textContent="";}}`
+    + `function ls(){try{return window.localStorage}catch(e){return null}}`
+    + `function ss(){try{return window.sessionStorage}catch(e){return null}}`
+    + `function save(t){if(!t)return;try{ls()&&ls().setItem(K,t)}catch(e){}try{ss()&&ss().setItem(K,t)}catch(e){}try{window.__crToken=t}catch(e){}try{window.name="cr_token="+t}catch(e){}}`
+    + `function load(){var t="";try{t=(ls()&&ls().getItem(K))||(ss()&&ss().getItem(K))||""}catch(e){}if(!t){try{t=window.__crToken||""}catch(e){}}if(!t){try{if(String(window.name||"").indexOf("cr_token=")===0)t=window.name.slice(9)}catch(e){}}return t||"";}`
+    + `function forget(){try{ls()&&ls().removeItem(K)}catch(e){}try{ss()&&ss().removeItem(K)}catch(e){}try{window.__crToken=""}catch(e){}try{window.name=""}catch(e){}}`
+    + `function targetUrl(){return "/chatroom/"+(space?("?space="+encodeURIComponent(space)):"");}`
+    + `function fail(e,auto){btn.disabled=false;if(e&&e.status===401){if(auto){forget();return;}showErr("키가 틀렸어. 다시 확인해 줘.");}else if(e&&e.status===503){showErr("접근 키가 아직 설정되지 않았어.");}else{showErr("연결에 문제가 있어. 잠시 뒤 다시 시도해 줘.");}try{inp.focus();}catch(x){}}`
+    + `function enter(k,auto){clearErr();btn.disabled=true;`
+    + `var h={"Authorization":"Bearer "+k,"Accept":"application/json"};`
+    + `var p;try{p=fetch("/chatroom/api/load",{headers:h,cache:"no-store"});}catch(e){btn.disabled=false;showErr("연결에 문제가 있어. 잠시 뒤 다시 시도해 줘.");return;}`
+    + `p.then(function(r){if(r.status!==200){var e=new Error("http");e.status=r.status;throw e;}return r.json();})`
+    + `.then(function(j){if(!j||j.ok===false){var e=new Error("bad");e.status=401;throw e;}save(k);return fetch(targetUrl(),{headers:{"Authorization":"Bearer "+k,"Accept":"text/html"},cache:"no-store"});})`
+    + `.then(function(r){if(!r.ok){var e=new Error("html");e.status=r.status;throw e;}return r.text();})`
+    + `.then(function(html){if(!html||html.indexOf('id="people"')<0)throw new Error("bad html");var ok=false;try{document.open();document.write(html);document.close();ok=!!document.getElementById("people");}catch(e){}if(!ok){location.replace("/chatroom/?k="+encodeURIComponent(k)+(space?("&space="+encodeURIComponent(space)):""));}})`
+    + `.catch(function(e){fail(e,auto);});}`
+    + `form.addEventListener("submit",function(ev){ev.preventDefault();var k=(inp.value||"").trim();if(!k){showErr("접근 키를 넣어 줘.");try{inp.focus();}catch(e){}return;}enter(k,false);});`
+    + `var saved=load();if(saved){inp.value=saved;enter(saved,true);}`
+    + `})();`;
   return `<!doctype html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>AI 단톡방 · 접근 키</title>
@@ -5811,11 +5842,13 @@ html,body{margin:0;height:100%;background:#F5F6F8;color:#111214;font-family:-app
 h1{font-size:20px;margin:0 0 8px}p{font-size:14px;color:#5A6069;margin:0 0 18px;line-height:1.5}
 input{width:100%;box-sizing:border-box;font-size:17px;padding:14px 14px;border:1px solid #D9DCE1;border-radius:14px;outline:none}
 input:focus{border-color:#0B7A3E}button{width:100%;margin-top:12px;padding:14px;font-size:17px;font-weight:700;color:#fff;background:#0B7A3E;border:0;border-radius:14px}
-.err{color:#C22A2A;font-size:13px;margin:0 0 12px}
-</style></head><body><div class="wrap"><form class="card" method="get" action="/chatroom/">
+button:disabled{opacity:.6}.err{color:#C22A2A;font-size:13px;margin:0 0 12px}
+</style></head><body><div class="wrap"><form class="card" id="gateForm" method="get" action="/chatroom/">
 <h1>💬 AI 단톡방</h1><p>접근 키를 넣어 주세요.</p>${err}
-<input type="password" name="k" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="접근 키" autofocus>
-<button type="submit">열기</button></form></div></body></html>`;
+<p class="err" id="gateErr" hidden></p>
+<input id="gateKey" type="password" name="k" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="접근 키" autofocus>
+<button id="gateBtn" type="submit">열기</button></form></div>
+<script>${script}</script></body></html>`;
 }
 
 // ── 첨부(T250·T252) ──────────────────────────────────────────────────────────
@@ -6087,13 +6120,28 @@ function crSpaceOf(url, request) {
   return v === "muse" ? "muse" : "pickle";
 }
 function crSpaceCookie(space) {
-  return `cr_space=${space === "muse" ? "muse" : "pickle"}; Path=/chatroom; Max-Age=15552000; Secure; SameSite=Lax`;
+  return `cr_space=${space === "muse" ? "muse" : "pickle"}; Path=/chatroom; Max-Age=15552000; Secure; SameSite=None`;
 }
-function crInjectSpace(html, space) {
-  // HTML 원본은 mini-apps/ai-hub-chatroom/index.html 그대로 두고, 서빙할 때만 첫 기본 대상을
-  // 공간에 맞춘다(뮤즈 공간이면 카드 기본 '뮤즈', 피클 공간이면 '피클'). 사용자가 고른 값이 있으면 건드리지 않는다.
+function crInjectBoot(html, space) {
+  // HTML 원본은 mini-apps/ai-hub-chatroom/index.html 그대로 두고, 서빙할 때만 부트스트랩을 주입한다.
+  //  · 첫 기본 대상을 공간에 맞춘다(뮤즈 공간 '뮤즈' · 피클 공간 '피클'). 사용자가 고른 값은 건드리지 않는다.
+  //  · URL 에 ?k=... 가 있으면 cr_token(localStorage·sessionStorage)에 저장하고 주소에서 ?k= 를 지운다.
+  //  · window.fetch 를 감싸 /chatroom/api/* 요청에 Authorization: Bearer <cr_token> 과
+  //    X-Chatroom-Space 를 자동으로 붙인다 — 쿠키가 막힌 뮤즈 앱 Webview 에서도 API 가 통과한다.
+  //    (이 주입은 Worker /chatroom/ 서빙에만 있다 — 피클 미니앱 HTML 은 그대로다.)
   const sp = space === "muse" ? "muse" : "pickle";
-  const boot = `<script>try{if(!sessionStorage.getItem("ai_hub_target_v2"))sessionStorage.setItem("ai_hub_target_v2",${JSON.stringify(sp)});}catch(e){}</script>`;
+  const boot = `<script>(function(){`
+    + `var K="cr_token",S=${JSON.stringify(sp)};`
+    + `function ls(){try{return window.localStorage}catch(e){return null}}`
+    + `function ss(){try{return window.sessionStorage}catch(e){return null}}`
+    + `function save(t){if(!t)return;try{ls()&&ls().setItem(K,t)}catch(e){}try{ss()&&ss().setItem(K,t)}catch(e){}try{window.__crToken=t}catch(e){}try{window.name="cr_token="+t}catch(e){}}`
+    + `function load(){var t="";try{t=(ls()&&ls().getItem(K))||(ss()&&ss().getItem(K))||""}catch(e){}if(!t){try{t=window.__crToken||""}catch(e){}}if(!t){try{if(String(window.name||"").indexOf("cr_token=")===0)t=window.name.slice(9)}catch(e){}}return t||"";}`
+    + `try{var u=new URL(location.href),qk=u.searchParams.get("k");if(qk){save(qk);u.searchParams.delete("k");var qs=u.searchParams.toString();try{history.replaceState(null,"",u.pathname+(qs?"?"+qs:"")+u.hash)}catch(e){}}}catch(e){}`
+    + `try{if(!sessionStorage.getItem("ai_hub_target_v2"))sessionStorage.setItem("ai_hub_target_v2",${JSON.stringify(sp)})}catch(e){}`
+    + `var of=window.fetch;if(of){window.fetch=function(i,init){try{var t=load(),a=null;try{a=new URL(typeof i==="string"?i:(i&&i.url)||"",location.href)}catch(e){}`
+    + `if(a&&a.origin===location.origin&&a.pathname.indexOf("/chatroom/api/")===0){var h=null;try{h=new Headers((init&&init.headers)||(i&&typeof i!=="string"&&i.headers)||undefined)}catch(e){h=null}if(h){if(t&&!h.has("Authorization"))h.set("Authorization","Bearer "+t);h.set("X-Chatroom-Space",S);init=init?Object.assign({},init,{headers:h}):{headers:h};}}`
+    + `}catch(e){}return of.apply(window,arguments)}}`
+    + `})();</script>`;
   return html.replace(/<body([^>]*)>/i, (m) => m + boot);
 }
 function crHtmlRes(body, status, extraCookies) {
@@ -6149,20 +6197,23 @@ async function handleChatroom(request, env, ctx, url) {
     const qk = url.searchParams.get("k");
     if (qk !== null) {
       if (tokenOk("Bearer " + qk, key)) {
+        // T275: 302 대신 단톡방 HTML 을 바로 준다. 부트스트랩이 ?k= 를 cr_token 에 저장하고 주소에서 지운다.
+        //       쿠키도 함께 심어(SameSite=None; Secure) 쿠키가 통하는 브라우저는 다음부터 쿠키로 들어온다.
+        const space = qSpace || crSpaceOf(url, request);
         const ck = await crCookieVal(key);
-        const h = new Headers({ "cache-control": "no-store", "referrer-policy": "no-referrer" });
-        h.set("location", qSpace ? `/chatroom/?space=${qSpace}` : "/chatroom/");
-        h.append("set-cookie", `cr_auth=${ck}; Path=/chatroom; Max-Age=15552000; HttpOnly; Secure; SameSite=Lax`);
-        if (qSpace) h.append("set-cookie", crSpaceCookie(qSpace));
-        return new Response(null, { status: 302, headers: h });
+        const cookies = [crAuthCookie(ck)];
+        if (qSpace) cookies.push(crSpaceCookie(qSpace));
+        return crHtmlRes(crInjectBoot(CHATROOM_HTML, space), 200, cookies);
       }
-      return crHtmlRes(crGateHtml("키가 맞지 않아. 다시 확인해 줘."), 200);
+      return crHtmlRes(crGateHtml("키가 틀렸어. 다시 확인해 줘."), 200);
     }
     if (!(await crAuthed(request, env))) return crHtmlRes(crGateHtml(""), 200);
     const space = qSpace || crSpaceOf(url, request);
     const cookies = [];
     if (qSpace) cookies.push(crSpaceCookie(qSpace));
-    return crHtmlRes(crInjectSpace(CHATROOM_HTML, space), 200, cookies);
+    const ck = await crCookieVal(key);
+    cookies.push(crAuthCookie(ck));
+    return crHtmlRes(crInjectBoot(CHATROOM_HTML, space), 200, cookies);
   }
   return json({ error: "not_found" }, 404);
 }

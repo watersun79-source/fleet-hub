@@ -2330,22 +2330,26 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   check("T274 /chatroom/source 키 없이 401", rr.status === 401);
   rr = await get("/chatroom/?k=wrong-key-000000");
   tx = await rr.text();
-  check("T274 틀린 키 → 키 화면(에러 문구)", rr.status === 200 && tx.includes("키가 맞지 않아"));
+  check("T274 틀린 키 → 키 화면(에러 문구)", rr.status === 200 && tx.includes("키가 틀렸어") && tx.includes('id="gateForm"') && !tx.includes('class="app"') && !rr.headers.get("set-cookie"));
   rr = await get("/chatroom/?k=" + encodeURIComponent(CK));
-  const setCookie = rr.headers.get("set-cookie") || "";
+  tx = await rr.text();
+  const setCookie = (rr.headers.getSetCookie ? rr.headers.getSetCookie().join(" | ") : "") || rr.headers.get("set-cookie") || "";
   const authCookie = (setCookie.match(/cr_auth=([^;]+)/) || [])[1] || "";
-  check("T274 맞는 키 → 302 /chatroom/ · cr_auth 쿠키(HttpOnly·Secure)", rr.status === 302 && rr.headers.get("location") === "/chatroom/" &&
-    /HttpOnly/.test(setCookie) && /Secure/.test(setCookie) && authCookie.length >= 16, setCookie.slice(0, 80));
-  check("T274 쿠키 값은 키 원문이 아니다", !setCookie.includes(CK) && authCookie !== CK);
+  // T275: ?k= 맞는 키는 302 대신 단톡방 HTML 200 을 바로 주고 부트스트랩이 주소에서 k 를 지운다.
+  check("T274 맞는 키 → 200 단톡방 HTML · cr_auth 쿠키(HttpOnly·Secure·SameSite=None)", rr.status === 200 &&
+    tx.includes('id="people"') && /HttpOnly/.test(setCookie) && /Secure/.test(setCookie) && /SameSite=None/.test(setCookie) &&
+    authCookie.length >= 16, setCookie.slice(0, 120));
+  check("T274 쿠키 값은 키 원문이 아니다", !setCookie.includes(CK) && authCookie !== CK && !tx.includes(CK));
   const cookie = { cookie: "cr_auth=" + authCookie };
   rr = await get("/chatroom/", cookie);
   tx = await rr.text();
   check("T274 쿠키로 HTML 200 · 원본 HTML + 공간 주입(피클 기본)", rr.status === 200 && tx.includes('id="people"') &&
     tx.includes('var url = "api/feed"') && tx.includes('sessionStorage.setItem("ai_hub_target_v2","pickle")') && !tx.includes(CK), tx.slice(0, 80));
   rr = await get("/chatroom/?k=" + encodeURIComponent(CK) + "&space=muse");
+  tx = await rr.text();
   const sc2 = rr.headers.getSetCookie ? rr.headers.getSetCookie().join(" | ") : (rr.headers.get("set-cookie") || "");
-  check("T274 space=muse 키 로그인 → cr_space=muse 쿠키 · /chatroom/?space=muse 로 이동", rr.status === 302 &&
-    rr.headers.get("location") === "/chatroom/?space=muse" && /cr_space=muse/.test(sc2), `${rr.headers.get("location")} :: ${sc2.slice(0, 120)}`);
+  check("T274 space=muse 키 로그인 → 200 HTML · cr_space=muse 쿠키 · 기본 대상 뮤즈 주입", rr.status === 200 &&
+    tx.includes('id="people"') && /cr_space=muse/.test(sc2) && tx.includes('sessionStorage.setItem("ai_hub_target_v2","muse")'), sc2.slice(0, 120));
   rr = await get("/chatroom/?space=muse", cookie);
   tx = await rr.text();
   check("T274 뮤즈 공간 HTML — 기본 대상 뮤즈 주입", rr.status === 200 && tx.includes('sessionStorage.setItem("ai_hub_target_v2","muse")') &&
@@ -2453,6 +2457,129 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   // 키 값이 어떤 응답에도 새지 않는다
   const allResp = [await (await get("/chatroom/api/load", cookie)).text(), JSON.stringify(j)];
   check("T274 응답에 CHATROOM_KEY 원문 없음", allResp.every((x) => !x.includes(CK)));
+}
+
+// 16) T275 — 뮤즈 앱 Webview(쿠키 차단) 대응: 키 게이트 JS 검증 흐름 · Authorization: Bearer 만으로 HTML·API 통과
+{
+  function makeDoState() {
+    const m = new Map();
+    return {
+      _m: m,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list({ prefix = "" } = {}) { return new Map([...m.entries()].filter(([k]) => k.startsWith(prefix)).sort()); },
+      },
+      acceptWebSocket() {}, getWebSockets() { return []; }, setWebSocketAutoResponse() {},
+    };
+  }
+  const st = makeDoState();
+  const relay = new BrowserRelay(st, {});
+  const CK = "chatroom-test-key-2026-12-20-t275-abcdef123456";
+  const ckv = makeKV();
+  const cenv = {
+    FLEET_KV: ckv, RELAY: { idFromName: (n) => n, get: () => ({ fetch: (input, init) => relay.fetch(new Request(input, init)) }) },
+    HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456",
+    FOURAI_TOKEN_CHATGPT: "agent-chatgpt-1", FOURAI_TOKEN_GEMINI: "agent-gemini-1",
+    FOURAI_TOKEN_CLAUDE: "agent-claude-1", FOURAI_TOKEN_PICKLE: "agent-pickle-1",
+    FOURAI_TOKEN_MUSE: "agent-muse-1", CHATROOM_KEY: CK,
+  };
+  const get = (p, hdr = {}) => worker.fetch(new Request(base + p, { headers: hdr }), cenv);
+  const post = (p, body, hdr = {}) => worker.fetch(new Request(base + p, { method: "POST",
+    headers: { "content-type": "application/json", ...hdr }, body: JSON.stringify(body) }), cenv);
+  const bearer = { authorization: "Bearer " + CK };
+  const cookiesOf = (r) => (r.headers.getSetCookie ? r.headers.getSetCookie().join(" | ") : (r.headers.get("set-cookie") || ""));
+
+  // ① 키 게이트(쿠키 없음): JS 가 api/load 로 먼저 검증(Authorization: Bearer) → cr_token 저장 → HTML 받아 document.write
+  let rr = await get("/chatroom/");
+  let tx = await rr.text();
+  check("T275 게이트 HTML — 쿠키 없이 열림 · JS 키 검증(api/load) · cr_token 저장 · Authorization 헤더 · document.write 교체",
+    rr.status === 200 && rr.headers.get("content-type").includes("text/html") &&
+    tx.includes("fetch(\"/chatroom/api/load\"") && tx.includes('"Authorization":"Bearer "+k') &&
+    tx.includes("cr_token") && tx.includes("document.write(html)") && tx.includes("키가 틀렸어") &&
+    tx.includes('id="gateForm"') && tx.includes('name="k"') && tx.includes("enter(saved,true)") && !tx.includes(CK), tx.slice(0, 160));
+  check("T275 게이트 HTML — JS 없는 환경은 GET ?k= 폼으로 넘어간다", tx.includes('method="get" action="/chatroom/"'));
+  check("T275 게이트 응답에 Set-Cookie 없음(아직 인증 전)", !rr.headers.get("set-cookie"));
+
+  // ② 맞는 ?k= → 302 대신 바로 단톡방 HTML 200 · 부트스트랩이 ?k 를 저장/제거하고 fetch 를 감싼다
+  rr = await get("/chatroom/?k=" + encodeURIComponent(CK));
+  tx = await rr.text();
+  const sc = cookiesOf(rr);
+  check("T275 맞는 ?k= → 200 단톡방 HTML(302 아님) · cr_auth 쿠키 SameSite=None; Secure; HttpOnly",
+    rr.status === 200 && rr.headers.get("content-type").includes("text/html") && tx.includes('id="people"') &&
+    /cr_auth=[0-9a-f]{16,}/.test(sc) && /HttpOnly/.test(sc) && /Secure/.test(sc) && /SameSite=None/.test(sc) &&
+    !rr.headers.get("location"), sc.slice(0, 140));
+  check("T275 부트스트랩 주입 — cr_token 저장 · ?k 제거(replaceState) · fetch 래퍼(Authorization·X-Chatroom-Space)",
+    tx.includes('var K="cr_token",S="pickle"') && tx.includes('searchParams.delete("k")') && tx.includes("history.replaceState") &&
+    tx.includes("window.fetch=function") && tx.includes('h.set("Authorization","Bearer "+t)') &&
+    tx.includes('h.set("X-Chatroom-Space",S)') && tx.includes('pathname.indexOf("/chatroom/api/")===0') &&
+    tx.includes('sessionStorage.setItem("ai_hub_target_v2","pickle")') && !tx.includes(CK), tx.slice(0, 200));
+
+  rr = await get("/chatroom/?k=" + encodeURIComponent(CK) + "&space=muse");
+  tx = await rr.text();
+  const sc2 = cookiesOf(rr);
+  check("T275 ?k&space=muse → 200 HTML · cr_space=muse 쿠키 · SPACE=muse · 기본 대상 뮤즈 주입", rr.status === 200 &&
+    tx.includes('var K="cr_token",S="muse"') && tx.includes('sessionStorage.setItem("ai_hub_target_v2","muse")') &&
+    /cr_space=muse/.test(sc2) && tx.includes('id="people"'), sc2.slice(0, 140));
+
+  rr = await get("/chatroom/source", bearer);
+  tx = await rr.text();
+  check("T275 /chatroom/source 는 부트스트랩 없는 원본 그대로(cr_token 없음)", rr.status === 200 && tx.includes('id="people"') &&
+    !tx.includes("cr_token") && !tx.includes("window.fetch=function"));
+
+  // ③ 쿠키 없는 클라이언트(Bearer 만) — HTML 로드
+  rr = await get("/chatroom/", bearer);
+  tx = await rr.text();
+  check("T275 Bearer 만으로 단톡방 HTML 200 (Cookie 헤더 없음) · 부트스트랩 포함", rr.status === 200 && tx.includes('id="people"') &&
+    tx.includes('var K="cr_token",S="pickle"') && !tx.includes(CK), tx.slice(0, 120));
+
+  // ④ 쿠키 없는 클라이언트 — api/load · api/feed · api/send
+  rr = await get("/chatroom/api/load", bearer);
+  let j = await rr.json();
+  check("T275 쿠키 없이 Bearer 만으로 api/load 200 · 6명 · feed", rr.status === 200 && j.ok === true && j.people.length === 6 && Array.isArray(j.feed));
+  rr = await get("/chatroom/api/load", { authorization: "Bearer wrong-key-000000" });
+  check("T275 틀린 Bearer api/load 401", rr.status === 401 && (await rr.json()).error === "unauthorized");
+  rr = await get("/chatroom/api/load");
+  check("T275 쿠키·Bearer 다 없으면 api/load 401", rr.status === 401);
+
+  rr = await get("/chatroom/api/feed", bearer);
+  j = await rr.json();
+  const etag = j.etag || "";
+  const hdrTag = rr.headers.get("etag") || "";
+  check("T275 쿠키 없이 Bearer 만으로 api/feed 200 · ETag", rr.status === 200 && /^W\/"[0-9a-f]{20}"$/.test(hdrTag) && etag.length === 20 &&
+    j.people.length === 6, `${rr.status} ${hdrTag}`);
+  rr = await get("/chatroom/api/feed", { ...bearer, "if-none-match": hdrTag });
+  check("T275 쿠키 없이 Bearer api/feed If-None-Match 304", rr.status === 304 && (await rr.text()).length === 0);
+  rr = await get("/chatroom/api/feed?etag=" + encodeURIComponent(etag), bearer);
+  check("T275 쿠키 없이 Bearer api/feed ?etag= 304", rr.status === 304);
+
+  rr = await post("/chatroom/api/send", { text: "웹뷰 Bearer 전송", target: "pickle" }, bearer);
+  j = await rr.json();
+  const bt = st._m.get("bt") || [];
+  check("T275 쿠키 없이 Bearer 만으로 api/send 200 · 보드 등록(by=pickle · 피클 공간)", rr.status === 200 && j.ok === true &&
+    j.task_id === "T1" && j.space === "pickle" && j.agent === "pickle" && bt.length === 1 && bt[0].by === "pickle" &&
+    bt[0].owner === "pickle" && bt[0].title === "[즉시] 웹뷰 Bearer 전송" && bt[0].detail.includes("[미니앱 단톡방 · 대표님 → 피클]"),
+    JSON.stringify(j).slice(0, 200));
+
+  // 뮤즈 앱 Webview 는 쿠키 cr_space 가 없다 — 주입 fetch 래퍼가 붙이는 X-Chatroom-Space 로 공간을 정한다
+  rr = await post("/chatroom/api/send", { text: "뮤즈 웹뷰 Bearer", target: "muse" }, { ...bearer, "x-chatroom-space": "muse" });
+  j = await rr.json();
+  const bt2 = st._m.get("bt") || [];
+  const t2 = bt2.find((x) => x.id === j.task_id) || {};
+  check("T275 쿠키 없이 Bearer + X-Chatroom-Space: muse → 200 · by=muse · 뮤즈 공간 태그", rr.status === 200 && j.ok === true &&
+    j.space === "muse" && j.agent === "muse" && t2.by === "muse" && t2.owner === "muse" &&
+    t2.title === "[즉시] 뮤즈 웹뷰 Bearer" && t2.detail.includes("[미니앱 단톡방 · 뮤즈 공간 · 대표님 → 뮤즈]"),
+    JSON.stringify(j).slice(0, 160) + JSON.stringify(t2).slice(0, 240));
+
+  rr = await post("/chatroom/api/send", { text: "x", target: "pickle" });
+  check("T275 쿠키·Bearer 없이 api/send 401", rr.status === 401);
+  rr = await post("/chatroom/api/send", { text: "x", target: "pickle" }, { authorization: "Bearer wrong-key-000000" });
+  check("T275 틀린 Bearer api/send 401", rr.status === 401);
+
+  // ⑤ 원문 키는 어떤 응답 본문에도 없다
+  const feedTx = await (await get("/chatroom/api/feed", bearer)).text();
+  check("T275 응답 본문에 CHATROOM_KEY 원문 없음", [tx, feedTx, JSON.stringify(j)].every((x) => !x.includes(CK)));
 }
 
 // 11) 없는 경로
