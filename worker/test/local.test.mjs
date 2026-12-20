@@ -2343,16 +2343,20 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   const cookie = { cookie: "cr_auth=" + authCookie };
   rr = await get("/chatroom/", cookie);
   tx = await rr.text();
-  check("T274 쿠키로 HTML 200 · 원본 HTML + 공간 주입(피클 기본)", rr.status === 200 && tx.includes('id="people"') &&
-    tx.includes('var url = "api/feed"') && tx.includes('sessionStorage.setItem("ai_hub_target_v2","pickle")') && !tx.includes(CK), tx.slice(0, 80));
+  check("T274 쿠키로 HTML 200 · 원본 HTML + 공간 주입(피클 기본) · 기본 대상 주입 없음(T288)", rr.status === 200 && tx.includes('id="people"') &&
+    tx.includes('var url = "api/feed"') && tx.includes('var K="cr_token",S="pickle"') &&
+    !tx.includes('sessionStorage.setItem("ai_hub_target_v2","pickle")') && !tx.includes('sessionStorage.setItem("ai_hub_target_v2","muse")') &&
+    tx.includes('ai_hub_target_v3_reset') && !tx.includes(CK), tx.slice(0, 80));
   rr = await get("/chatroom/?k=" + encodeURIComponent(CK) + "&space=muse");
   tx = await rr.text();
   const sc2 = rr.headers.getSetCookie ? rr.headers.getSetCookie().join(" | ") : (rr.headers.get("set-cookie") || "");
-  check("T274 space=muse 키 로그인 → 200 HTML · cr_space=muse 쿠키 · 기본 대상 뮤즈 주입", rr.status === 200 &&
-    tx.includes('id="people"') && /cr_space=muse/.test(sc2) && tx.includes('sessionStorage.setItem("ai_hub_target_v2","muse")'), sc2.slice(0, 120));
+  check("T274 space=muse 키 로그인 → 200 HTML · cr_space=muse 쿠키 · 기본 대상은 모두(주입 없음)·공간 S=muse", rr.status === 200 &&
+    tx.includes('id="people"') && /cr_space=muse/.test(sc2) && tx.includes('var K="cr_token",S="muse"') &&
+    !tx.includes('sessionStorage.setItem("ai_hub_target_v2","muse")') && !tx.includes('sessionStorage.setItem("ai_hub_target_v2","pickle")'), sc2.slice(0, 120));
   rr = await get("/chatroom/?space=muse", cookie);
   tx = await rr.text();
-  check("T274 뮤즈 공간 HTML — 기본 대상 뮤즈 주입", rr.status === 200 && tx.includes('sessionStorage.setItem("ai_hub_target_v2","muse")') &&
+  check("T274 뮤즈 공간 HTML — 기본 대상 뮤즈로 덮어쓰지 않음(모두 기본)", rr.status === 200 &&
+    !tx.includes('sessionStorage.setItem("ai_hub_target_v2","muse")') && tx.includes('ai_hub_target_v3_reset') &&
     rr.headers.getSetCookie().some((c) => c.startsWith("cr_space=muse")), JSON.stringify(rr.headers.getSetCookie()));
   const museCookie = { cookie: "cr_auth=" + authCookie + "; cr_space=muse" };
 
@@ -2406,24 +2410,111 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   j = await rr.json();
   check("T274 8초 안 같은 내용 재전송 409", rr.status === 409 && j.ok === false && j.error.includes("방금 보낸"));
 
-  // 뮤즈 공간 전송 → by=muse · 뮤즈 공간 태그 · 기본 대상(안 주면) muse
-  rr = await post("/chatroom/api/send", { text: "뮤즈야 테스트" }, museCookie);
+  // 뮤즈 공간 전송 → by=muse · 뮤즈 공간 태그
+  rr = await post("/chatroom/api/send", { text: "뮤즈야 테스트", target: "muse" }, museCookie);
   j = await rr.json();
   const bt2 = st._m.get("bt") || [];
   const t2 = bt2.find((x) => x.id === j.task_id) || {};
-  check("T274 뮤즈 공간 전송 → by=muse · 기본 대상 뮤즈 · detail '뮤즈 공간' 태그", rr.status === 200 && j.ok === true &&
+  check("T274 뮤즈 공간 전송 → by=muse · 대상 뮤즈 · detail '뮤즈 공간' 태그", rr.status === 200 && j.ok === true &&
     j.space === "muse" && j.agent === "muse" && j.target === "muse" && t2.by === "muse" && t2.owner === "muse" &&
     t2.title === "[즉시] 뮤즈야 테스트" && t2.detail.includes("[미니앱 단톡방 · 뮤즈 공간 · 대표님 → 뮤즈]") && t2.detail.includes("실시간으로 깨서 답해"),
     JSON.stringify(j).slice(0, 200) + JSON.stringify(t2).slice(0, 300));
+  // T288: 대상이 비면 양쪽 공간 모두 기본 '모두'(all) — 공간(by)만 다르다
+  rr = await post("/chatroom/api/send", { text: "기본 대상 뮤즈공간", dry_run: true }, museCookie);
+  j = await rr.json();
+  check("T288 뮤즈 공간 대상 생략 → 기본 대상 all(모두) · by=muse", rr.status === 200 && j.dry_run === true &&
+    j.target === "all" && j.space === "muse" && j.agent === "muse" &&
+    j.fanout_plan.map((x) => x.owner).join(",") === "pickle,muse", JSON.stringify(j).slice(0, 240));
+  rr = await post("/chatroom/api/send", { text: "기본 대상 피클공간", dry_run: true }, cookie);
+  j = await rr.json();
+  check("T288 피클 공간 대상 생략 → 기본 대상 all(모두) · by=pickle", rr.status === 200 && j.dry_run === true &&
+    j.target === "all" && j.space === "pickle" && j.agent === "pickle" &&
+    j.fanout_plan.map((x) => x.owner).join(",") === "pickle,muse", JSON.stringify(j).slice(0, 240));
   rr = await post("/chatroom/api/send", { text: "뮤즈 공간 dry", target: "muse", dry_run: true }, museCookie);
   j = await rr.json();
-  check("T274 뮤즈 공간 dry_run — fanout 없음 · notice", rr.status === 200 && j.dry_run === true && j.space === "muse" && j.agent === "muse" && j.notice.includes("뮤즈"));
+  check("T274 뮤즈 공간 dry_run — fanout 없음 · notice", rr.status === 200 && j.dry_run === true && j.space === "muse" && j.agent === "muse" && j.notice.includes("뮤즈") && j.fanout_plan.length === 0);
 
-  // 모두 대상 → 동반 지시(fanout) 피클·뮤즈
+  // 모두 대상 → T288: 피클 1건 + 뮤즈(본인+4-AI 원격브라우저) 1건 · owner=4ai 없음
   rr = await post("/chatroom/api/send", { text: "모두야 테스트", target: "all", dry_run: true }, cookie);
   j = await rr.json();
-  check("T274 모두 dry_run fanout_plan = pickle·muse", j.ok === true && Array.isArray(j.fanout_plan) &&
-    j.fanout_plan.map((x) => x.owner).join(",") === "pickle,muse" && j.fanout_plan[0].title.startsWith("[즉시] [모두→피클]"), JSON.stringify(j.fanout_plan));
+  const planAll = j.fanout_plan || [];
+  check("T288 모두 dry_run — fanout_plan = pickle·muse(뮤즈+4AI) · owner=4ai 없음", j.ok === true && j.dry_run === true &&
+    j.owner === "pickle" && Array.isArray(planAll) && planAll.map((x) => x.owner).join(",") === "pickle,muse" &&
+    planAll[0].title === "[즉시] [모두→피클] 모두야 테스트" &&
+    planAll[1].title === "[즉시] [모두→뮤즈+4AI] 모두야 테스트" &&
+    Array.isArray(j.board_payloads) && j.board_payloads.length === 2 &&
+    j.board_payloads.every((t) => t.owner !== "4ai") &&
+    j.board_payloads[0].detail.includes("[미니앱 단톡방 · 대표님 → 모두] 모두야 테스트") &&
+    j.board_payloads[0].detail.includes("10초 감시가 피클을 깨워") &&
+    j.board_payloads[1].detail.includes("[미니앱 단톡방 · 피클 공간 · 대표님 → 모두] 모두야 테스트") &&
+    j.board_payloads[1].detail.includes("ChatGPT·Gemini·Claude·Grok") &&
+    j.board_payloads[1].detail.includes("실제 답변 문구") && j.board_payloads[1].detail.includes("차단") &&
+    j.board_payloads[1].detail.includes("보드 노트"), JSON.stringify(j).slice(0, 500));
+
+  // T288: 개별 AI 질문 → 뮤즈가 원격브라우저로 질문·실답 보고 (owner=muse · [원격브라우저→대상AI])
+  for (const [aiKey, aiKo] of [["chatgpt", "챗지피티"], ["gemini", "제미나이"], ["claude", "클로드"], ["grok", "그록"]]) {
+    rr = await post("/chatroom/api/send", { text: "오늘 뭐 해?", target: aiKey, dry_run: true }, cookie);
+    j = await rr.json();
+    check(`T288 개별 AI ${aiKey} dry_run → owner=muse · [원격브라우저→${aiKo}] · 실답 보고 지시`, rr.status === 200 && j.ok === true &&
+      j.target === aiKey && j.owner === "muse" && j.board_payload.owner === "muse" && j.board_payload.kind === "task" &&
+      j.board_payload.title === `[즉시] [원격브라우저→${aiKo}] 오늘 뭐 해?` &&
+      j.board_payload.detail.startsWith(`[미니앱 단톡방 · 피클 공간 · 대표님 → ${aiKo}] 오늘 뭐 해?`) &&
+      j.board_payload.detail.includes(`뮤즈가 ${aiKo} 원격브라우저로 질문하고 실제 답변 내용을 받아 보고`) &&
+      j.board_payload.detail.includes("보드 노트") && j.board_payload.detail.includes("차단") &&
+      j.fanout_plan.length === 0 && j.notice.includes("원격브라우저"), JSON.stringify(j).slice(0, 320));
+  }
+  // 뮤즈 공간에서 개별 AI 질문 → by=muse 유지 · 공간은 뮤즈 공간으로 detail 에
+  rr = await post("/chatroom/api/send", { text: "뮤즈공간에서 클로드 질문", target: "claude", dry_run: true }, museCookie);
+  j = await rr.json();
+  check("T288 뮤즈 공간 개별 AI dry_run → by=muse · 공간 '뮤즈 공간' · owner=muse", rr.status === 200 && j.ok === true &&
+    j.space === "muse" && j.agent === "muse" && j.owner === "muse" &&
+    j.board_payload.title === "[즉시] [원격브라우저→클로드] 뮤즈공간에서 클로드 질문" &&
+    j.board_payload.detail.startsWith("[미니앱 단톡방 · 뮤즈 공간 · 대표님 → 클로드] 뮤즈공간에서 클로드 질문"),
+    JSON.stringify(j).slice(0, 320));
+  // 개별 AI 실제 전송 → 보드에 owner=muse 로 올라가고 sent 기록(toast 응답)
+  rr = await post("/chatroom/api/send", { text: "챗지피티 실전송", target: "chatgpt" }, cookie);
+  j = await rr.json();
+  const btAi = st._m.get("bt") || [];
+  const tAi = btAi.find((x) => x.id === j.task_id) || {};
+  check("T288 개별 AI 실전송 → 보드 owner=muse · by=pickle · [원격브라우저→챗지피티]", rr.status === 200 && j.ok === true &&
+    j.owner === "muse" && j.target === "chatgpt" && tAi.owner === "muse" && tAi.by === "pickle" &&
+    tAi.title === "[즉시] [원격브라우저→챗지피티] 챗지피티 실전송" && tAi.state === "todo",
+    JSON.stringify(j).slice(0, 200) + JSON.stringify(tAi).slice(0, 260));
+  // 모두 실제 전송(뮤즈 공간) → 2건 모두 by=muse · 피클 + 뮤즈+4AI
+  rr = await post("/chatroom/api/send", { text: "뮤즈공간 모두 전송", target: "all" }, museCookie);
+  j = await rr.json();
+  const btAll = st._m.get("bt") || [];
+  const tAllP = btAll.find((x) => x.id === j.task_id) || {};
+  const fMuse = (j.fanout || []).find((x) => x.owner === "muse") || {};
+  const tAllM = btAll.find((x) => x.id === fMuse.id) || {};
+  check("T288 모두 실전송(뮤즈 공간) → 피클·뮤즈+4AI 2건 · by=muse · fanout 2건", rr.status === 200 && j.ok === true &&
+    j.target === "all" && j.space === "muse" && j.agent === "muse" && j.owner === "pickle" &&
+    (j.fanout || []).map((x) => x.owner).join(",") === "pickle,muse" &&
+    tAllP.owner === "pickle" && tAllP.by === "muse" && tAllP.title === "[즉시] [모두→피클] 뮤즈공간 모두 전송" &&
+    tAllM.owner === "muse" && tAllM.by === "muse" && tAllM.title === "[즉시] [모두→뮤즈+4AI] 뮤즈공간 모두 전송" &&
+    tAllM.detail.includes("[미니앱 단톡방 · 뮤즈 공간 · 대표님 → 모두] 뮤즈공간 모두 전송") &&
+    tAllM.detail.includes("4개 AI 각각") && tAllM.detail.includes("실제 답변 문구") && tAllM.detail.includes("차단"),
+    JSON.stringify(j).slice(0, 240) + JSON.stringify([tAllP.title, tAllM.title, tAllM.detail]).slice(0, 400));
+  // 피클 공간 모두 실전송 → by=pickle 유지 · owner=4ai 태스크 없음
+  rr = await post("/chatroom/api/send", { text: "피클공간 모두 전송", target: "all" }, cookie);
+  j = await rr.json();
+  const btAll2 = st._m.get("bt") || [];
+  const tAllP2 = btAll2.find((x) => x.id === j.task_id) || {};
+  const fMuse2 = (j.fanout || []).find((x) => x.owner === "muse") || {};
+  const tAllM2 = btAll2.find((x) => x.id === fMuse2.id) || {};
+  check("T288 모두 실전송(피클 공간) → by=pickle · 팬아웃 2건 · owner=4ai 없음", rr.status === 200 && j.ok === true &&
+    j.space === "pickle" && j.agent === "pickle" && j.owner === "pickle" &&
+    tAllP2.by === "pickle" && tAllP2.owner === "pickle" &&
+    tAllM2.by === "pickle" && tAllM2.owner === "muse" &&
+    !btAll2.some((x) => x.owner === "4ai"),
+    JSON.stringify(j).slice(0, 200) + JSON.stringify([tAllP2.title, tAllM2.title]).slice(0, 300));
+  // 피클 공간에서 뮤즈 단독 호출 → owner=muse · 뮤즈 깨움 문구 · 10초 감시 문구 없음
+  rr = await post("/chatroom/api/send", { text: "뮤즈 단독", target: "muse", dry_run: true }, cookie);
+  j = await rr.json();
+  check("T288 피클 공간 → 뮤즈 단독 dry_run: owner=muse · 실시간 깨움 문구", rr.status === 200 && j.ok === true &&
+    j.owner === "muse" && j.target === "muse" && j.board_payload.title === "[즉시] 뮤즈 단독" &&
+    j.board_payload.detail.includes("뮤즈가 실시간으로 깨서 답해") &&
+    !j.board_payload.detail.includes("10초 감시가 피클을 깨워"), JSON.stringify(j).slice(0, 260));
 
   // 첨부(JSON base64) 전송 → KV 저장 · 피드 말풍선 첨부 표시
   const b64 = Buffer.from("hello-attach").toString("base64");
@@ -2440,10 +2531,16 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   const museSent = chatMsgs.find((m) => m.text === "뮤즈야 테스트");
   const taskMsg = j.feed.find((m) => m.kind === "task" && m.text === "[즉시] 뮤즈야 테스트");
   const attMsg = chatMsgs.find((m) => m.text === "첨부 보내기");
-  check("T274 피드에 피클/뮤즈 공간 태그 · 보드 지시(by=muse) · 첨부 말풍선", chatMsgs.length === 3 &&
+  check("T274 피드에 피클/뮤즈 공간 태그 · 보드 지시(by=muse) · 첨부 말풍선", chatMsgs.length === 6 &&
     chatMsgs.find((m) => m.text === "피클아 테스트").tag === "피클 공간" && museSent && museSent.tag === "뮤즈 공간" &&
+    chatMsgs.some((m) => m.text === "챗지피티 실전송") && chatMsgs.some((m) => m.text === "피클공간 모두 전송") &&
+    chatMsgs.some((m) => m.text === "뮤즈공간 모두 전송" && m.space === "muse") &&
     taskMsg && taskMsg.who === "muse" && taskMsg.to === "muse" && attMsg && attMsg.attach && attMsg.attach[0].name === "a.txt",
-    JSON.stringify(chatMsgs.map((m) => [m.text, m.tag])).slice(0, 200));
+    JSON.stringify(chatMsgs.map((m) => [m.text, m.tag])).slice(0, 300));
+  check("T288 피드에 [모두→피클]/[모두→뮤즈+4AI] 말풍선은 숨기고(동반 지시) 답글만 · 개별 AI 지시 말풍선은 보인다",
+    !j.feed.some((m) => m.kind === "task" && /^\[즉시\] \[모두→/.test(String(m.text || ""))) &&
+    j.feed.some((m) => m.kind === "task" && m.text === "[즉시] [원격브라우저→챗지피티] 챗지피티 실전송" && m.to === "muse"),
+    JSON.stringify(j.feed.filter((m) => m.kind === "task").slice(-6).map((m) => [m.text, m.to])).slice(0, 400));
 
   rr = await post("/chatroom/api/load", {}, cookie);
   check("T274 api/load POST 405", rr.status === 405);
@@ -2510,17 +2607,18 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     rr.status === 200 && rr.headers.get("content-type").includes("text/html") && tx.includes('id="people"') &&
     /cr_auth=[0-9a-f]{16,}/.test(sc) && /HttpOnly/.test(sc) && /Secure/.test(sc) && /SameSite=None/.test(sc) &&
     !rr.headers.get("location"), sc.slice(0, 140));
-  check("T275 부트스트랩 주입 — cr_token 저장 · ?k 제거(replaceState) · fetch 래퍼(Authorization·X-Chatroom-Space)",
+  check("T275 부트스트랩 주입 — cr_token 저장 · ?k 제거(replaceState) · fetch 래퍼(Authorization·X-Chatroom-Space) · 기본 대상 주입 없음",
     tx.includes('var K="cr_token",S="pickle"') && tx.includes('searchParams.delete("k")') && tx.includes("history.replaceState") &&
     tx.includes("window.fetch=function") && tx.includes('h.set("Authorization","Bearer "+t)') &&
     tx.includes('h.set("X-Chatroom-Space",S)') && tx.includes('pathname.indexOf("/chatroom/api/")===0') &&
-    tx.includes('sessionStorage.setItem("ai_hub_target_v2","pickle")') && !tx.includes(CK), tx.slice(0, 200));
+    tx.includes('ai_hub_target_v3_reset') && !tx.includes('sessionStorage.setItem("ai_hub_target_v2","pickle")') &&
+    !tx.includes('sessionStorage.setItem("ai_hub_target_v2","muse")') && !tx.includes(CK), tx.slice(0, 200));
 
   rr = await get("/chatroom/?k=" + encodeURIComponent(CK) + "&space=muse");
   tx = await rr.text();
   const sc2 = cookiesOf(rr);
-  check("T275 ?k&space=muse → 200 HTML · cr_space=muse 쿠키 · SPACE=muse · 기본 대상 뮤즈 주입", rr.status === 200 &&
-    tx.includes('var K="cr_token",S="muse"') && tx.includes('sessionStorage.setItem("ai_hub_target_v2","muse")') &&
+  check("T275 ?k&space=muse → 200 HTML · cr_space=muse 쿠키 · SPACE=muse · 기본 대상은 모두(주입 없음)", rr.status === 200 &&
+    tx.includes('var K="cr_token",S="muse"') && !tx.includes('sessionStorage.setItem("ai_hub_target_v2","muse")') &&
     /cr_space=muse/.test(sc2) && tx.includes('id="people"'), sc2.slice(0, 140));
 
   rr = await get("/chatroom/source", bearer);

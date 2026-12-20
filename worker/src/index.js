@@ -5337,6 +5337,8 @@ const CR_NAME_KO = {
 const CR_OWNER_LABEL = { pickle: "피클", muse: "뮤즈", chatgpt: "챗지피티", gemini: "제미나이",
   claude: "클로드", grok: "그록", "4ai": "전체", user: "대표님", oracle: "오라클", all: "모두" };
 const CR_TARGETS = ["muse", "pickle", "chatgpt", "gemini", "claude", "grok", "all"];
+// T288: 개별 4-AI 질문은 뮤즈가 원격브라우저로 직접 물어 실제 답을 가져온다(느린 허브 릴레이 X).
+const CR_REMOTE_AI = new Set(["chatgpt", "gemini", "claude", "grok"]);
 // JS \b 는 한글을 단어로 보지 않아 '@뮤즈 님' 에서 실패한다 — 경계를 직접 본다(HTML 과 같은 규칙).
 const CR_MENTION_RE = /^\s*@(전체|모두|뮤즈|피클|ChatGPT|Gemini|Claude|Grok)(?=$|\s|[^\w가-힣])/i;
 const CR_MENTION_MAP = { "전체": "all", "모두": "all", "뮤즈": "muse", "피클": "pickle", chatgpt: "chatgpt",
@@ -5959,7 +5961,8 @@ async function crSend(request, env, ctx, url) {
   // 공간(T274 추가 지시): ?space=muse(뮤즈 공간 Webview) vs 기본 pickle(피클 미니앱 공간)
   const space = crSpaceOf(url, request);
   const agent = space === "muse" ? "muse" : "pickle";
-  if (!target) target = agent;
+  // T288: 기본 대상은 양쪽 공간 모두 '모두'(all). 명령 주체(by)만 공간으로 가른다(피클 공간 by=pickle · 뮤즈 공간 by=muse).
+  if (!target) target = "all";
 
   if (files.length > CR_MAX_ATTACH_FILES) return json({ ok: false, error: `첨부는 한 번에 ${CR_MAX_ATTACH_FILES}개까지 돼.` }, 400);
   let atts = [], blobs = [];
@@ -5990,12 +5993,13 @@ async function crSend(request, env, ctx, url) {
   if (!text && !atts.length) return json({ ok: false, error: "보낼 내용이 비어 있어." }, 400);
   if (text.length > 500) text = text.slice(0, 500);
 
-  const owner = target === "all" ? "4ai" : target;
   const toName = CR_OWNER_LABEL[target] || target;
   const attSummary = atts.map((a) => `${a.name} (${crHumanSize(a.size)})`).join(", ");
   const titleBody = text || ("📎 " + atts[0].name + (atts.length > 1 ? ` 외 ${atts.length - 1}개` : ""));
-  const title = ("[즉시] " + titleBody + (atts.length && text ? ` · 📎${atts.length}` : "")).slice(0, 160);
+  const attSuffix = atts.length && text ? ` · 📎${atts.length}` : "";
+  const title = ("[즉시] " + titleBody + attSuffix).slice(0, 160);
   const spaceTag = space === "muse" ? " · 뮤즈 공간" : "";
+  const spaceName = space === "muse" ? "뮤즈 공간" : "피클 공간";
   const miniDetail = (whoName) => {
     if (text) {
       let d = `[미니앱 단톡방${spaceTag} · 대표님 → ${whoName}] ${text}`;
@@ -6004,16 +6008,15 @@ async function crSend(request, env, ctx, url) {
     }
     return `[미니앱 단톡방${spaceTag} · 대표님 → ${whoName}] 📎 첨부 ${atts.length}개: ${attSummary}`;
   };
-  let detail = miniDetail(toName);
-  let notice = "";
-  if (target === "pickle" || target === "all") {
-    detail += " · 10초 감시가 피클을 깨워 처리";
-    notice = agent === "muse" ? "뮤즈 공간 — 뮤즈가 실시간으로 깨서 답해" : "피클은 10초 감시가 깨우면 바로 답해";
-  } else if (agent === "muse" && target === "muse") {
-    detail += " · 뮤즈가 실시간으로 깨서 답해";
-    notice = "뮤즈가 실시간으로 깨서 답해";
-  }
-  const body = { action: "add", agent, kind: "task", owner, title, detail, state: "todo" };
+  // T288: 개별 AI·모두 질문 detail 앞머리 — "[미니앱 단톡방 · <공간> · 대표님 → <대상AI>]" (공간 항상 표기).
+  const remoteDetail = (whoName) => {
+    if (text) {
+      let d = `[미니앱 단톡방 · ${spaceName} · 대표님 → ${whoName}] ${text}`;
+      if (atts.length) d += ` · 📎 첨부 ${atts.length}개: ${attSummary}`;
+      return d;
+    }
+    return `[미니앱 단톡방 · ${spaceName} · 대표님 → ${whoName}] 📎 첨부 ${atts.length}개: ${attSummary}`;
+  };
 
   const { board } = await crLoadBoard(env);
   const paused = crDetectPausedAll(board.tasks || []);
@@ -6027,19 +6030,54 @@ async function crSend(request, env, ctx, url) {
     }
   }
   if (target === "grok" && !paused.has("grok") && !((board.ais || {}).grok)) {
-    warn = "그록은 아직 허브에 연결돼 있지 않아. 보드에 대기로만 남아.";
+    warn = "그록은 허브 슬롯이 없어. 뮤즈가 원격브라우저로 확인해 답·차단 상태를 보고해.";
   }
-  const companionKeys = target === "all" ? ["pickle", "muse"].filter((k) => !paused.has(k)) : [];
-  const companionBody = (ckey, mainId) => {
-    const ctitle = (`[즉시] [모두→${CR_NAME_KO[ckey]}] ${titleBody}${atts.length && text ? ` · 📎${atts.length}` : ""}`).slice(0, 160);
-    let cdetail = miniDetail("모두") + (mainId ? ` (원 지시 ${mainId})` : "");
-    if (ckey === "pickle") cdetail += " · 10초 감시가 피클을 깨워 처리";
-    return { action: "add", agent, kind: "task", owner: ckey, title: ctitle, detail: cdetail.slice(0, 400), state: "todo" };
-  };
+
+  // 이 전송으로 보드에 올릴 [즉시] 태스크들(모두=피클 1건 + 뮤즈(본인+4-AI 원격브라우저) 1건).
+  const tasks = [];
+  let owner = target;
+  let notice = "";
+  if (target === "all") {
+    owner = "pickle";
+    notice = "피클 답변 + 뮤즈가 4개 AI 원격브라우저로 답 수집";
+    tasks.push({ action: "add", agent, kind: "task", owner: "pickle",
+      title: (`[즉시] [모두→피클] ${titleBody}${attSuffix}`).slice(0, 160),
+      detail: (miniDetail("모두") + " · 10초 감시가 피클을 깨워 처리").slice(0, 1500), state: "todo" });
+    tasks.push({ action: "add", agent, kind: "task", owner: "muse",
+      title: (`[즉시] [모두→뮤즈+4AI] ${titleBody}${attSuffix}`).slice(0, 160),
+      detail: (remoteDetail("모두")
+        + " · 뮤즈는 본인 답변을 쓰고, 원격브라우저로 ChatGPT·Gemini·Claude·Grok 4개 AI 각각에 질문해 4개 AI 모두의 실제 답변 문구를 항목별로 보드 노트에 반드시 기재(답 없음·차단·한도 상태도 각각 표시) · 뮤즈가 실시간으로 깨서 답해").slice(0, 1500),
+      state: "todo" });
+  } else if (CR_REMOTE_AI.has(target)) {
+    owner = "muse";
+    notice = `뮤즈가 ${toName} 원격브라우저로 질문해 실제 답을 가져와`;
+    tasks.push({ action: "add", agent, kind: "task", owner: "muse",
+      title: (`[즉시] [원격브라우저→${toName}] ${titleBody}${attSuffix}`).slice(0, 160),
+      detail: (remoteDetail(toName)
+        + ` · 뮤즈가 ${toName} 원격브라우저로 질문하고 실제 답변 내용을 받아 보고`
+        + ` — 보드 노트에 ${toName} 실제 답변 문구와 답 없음·차단·한도 상태를 반드시 기재 · 뮤즈가 실시간으로 깨서 답해`).slice(0, 1500),
+      state: "todo" });
+  } else if (target === "pickle") {
+    owner = "pickle";
+    notice = "피클은 10초 감시가 깨우면 바로 답해";
+    tasks.push({ action: "add", agent, kind: "task", owner: "pickle", title,
+      detail: (miniDetail("피클") + " · 10초 감시가 피클을 깨워 처리").slice(0, 1500), state: "todo" });
+  } else { // muse
+    owner = "muse";
+    notice = "뮤즈가 실시간으로 깨서 답해";
+    tasks.push({ action: "add", agent, kind: "task", owner: "muse", title,
+      detail: (miniDetail("뮤즈") + " · 뮤즈가 실시간으로 깨서 답해").slice(0, 1500), state: "todo" });
+  }
+  if (target === "all") {
+    for (let i = tasks.length - 1; i >= 0; i--) if (paused.has(tasks[i].owner)) tasks.splice(i, 1);
+    if (!tasks.length) return json({ ok: false, error: "대상 모두가 지금 일시중단 중이라 올릴 지시가 없어." }, 400);
+  }
+  const body = tasks[0];
 
   if (dry) {
-    return json({ ok: true, dry_run: true, space, agent, target, owner, board_payload: body, warning: warn, notice,
-      attachments: atts, fanout_plan: companionKeys.map((k) => ({ owner: k, title: companionBody(k, "?").title })) });
+    return json({ ok: true, dry_run: true, space, agent, target, owner, board_payload: body, board_payloads: tasks,
+      warning: warn, notice, attachments: atts,
+      fanout_plan: (target === "all" ? tasks : []).map((t) => ({ owner: t.owner, title: t.title })) });
   }
 
   const sent = await crLoadSent(env);
@@ -6054,19 +6092,20 @@ async function crSend(request, env, ctx, url) {
     }
   }
 
-  const posted = await crPostBoard(env, ctx, body, agent);
+  const posted = await crPostBoard(env, ctx, tasks[0], agent);
   if (!posted.ok) return json({ ok: false, error: "허브 등록 실패: " + (posted.msg || "unknown") }, 502);
   const task = posted.res.task && typeof posted.res.task === "object" ? posted.res.task : {};
   const taskId = String(posted.res.id || task.id || "");
 
   const fanout = [];
-  for (const ckey of companionKeys) {
-    const cok = await crPostBoard(env, ctx, companionBody(ckey, taskId), agent);
+  if (target === "all") fanout.push({ owner: tasks[0].owner, id: taskId });
+  for (const t of tasks.slice(1)) {
+    const cok = await crPostBoard(env, ctx, t, agent);
     if (cok.ok) {
       const ct2 = cok.res.task && typeof cok.res.task === "object" ? cok.res.task : {};
-      fanout.push({ owner: ckey, id: String(cok.res.id || ct2.id || "") });
+      fanout.push({ owner: t.owner, id: String(cok.res.id || ct2.id || "") });
     } else {
-      warn = (warn ? warn + " " : "") + `${CR_NAME_KO[ckey] || ckey} 동반 호출 실패: ${(cok.msg || "unknown").slice(0, 60)}`;
+      warn = (warn ? warn + " " : "") + `${CR_NAME_KO[t.owner] || t.owner} 동반 호출 실패: ${(cok.msg || "unknown").slice(0, 60)}`;
     }
   }
 
@@ -6124,7 +6163,8 @@ function crSpaceCookie(space) {
 }
 function crInjectBoot(html, space) {
   // HTML 원본은 mini-apps/ai-hub-chatroom/index.html 그대로 두고, 서빙할 때만 부트스트랩을 주입한다.
-  //  · 첫 기본 대상을 공간에 맞춘다(뮤즈 공간 '뮤즈' · 피클 공간 '피클'). 사용자가 고른 값은 건드리지 않는다.
+  //  · 기본 대상은 양쪽 공간 모두 '모두'(all) — 공간으로 기본 대상을 덮어쓰지 않는다(T288).
+  //    예전 부트스트랩이 sessionStorage 에 심어 둔 muse/pickle 값만 한 번 되돌린다.
   //  · URL 에 ?k=... 가 있으면 cr_token(localStorage·sessionStorage)에 저장하고 주소에서 ?k= 를 지운다.
   //  · window.fetch 를 감싸 /chatroom/api/* 요청에 Authorization: Bearer <cr_token> 과
   //    X-Chatroom-Space 를 자동으로 붙인다 — 쿠키가 막힌 뮤즈 앱 Webview 에서도 API 가 통과한다.
@@ -6137,7 +6177,8 @@ function crInjectBoot(html, space) {
     + `function save(t){if(!t)return;try{ls()&&ls().setItem(K,t)}catch(e){}try{ss()&&ss().setItem(K,t)}catch(e){}try{window.__crToken=t}catch(e){}try{window.name="cr_token="+t}catch(e){}}`
     + `function load(){var t="";try{t=(ls()&&ls().getItem(K))||(ss()&&ss().getItem(K))||""}catch(e){}if(!t){try{t=window.__crToken||""}catch(e){}}if(!t){try{if(String(window.name||"").indexOf("cr_token=")===0)t=window.name.slice(9)}catch(e){}}return t||"";}`
     + `try{var u=new URL(location.href),qk=u.searchParams.get("k");if(qk){save(qk);u.searchParams.delete("k");var qs=u.searchParams.toString();try{history.replaceState(null,"",u.pathname+(qs?"?"+qs:"")+u.hash)}catch(e){}}}catch(e){}`
-    + `try{if(!sessionStorage.getItem("ai_hub_target_v2"))sessionStorage.setItem("ai_hub_target_v2",${JSON.stringify(sp)})}catch(e){}`
+    + `/* T288: 기본 대상은 양쪽 공간 모두 '모두'(all) — 공간으로 기본 대상을 덮어쓰지 않는다(주입 없음 → index.html 기본값 all). 예전 부트스트랩이 심은 muse/pickle 은 한 번만 되돌린다. */`
+    + `try{if(!sessionStorage.getItem("ai_hub_target_v3_reset")){sessionStorage.setItem("ai_hub_target_v3_reset","1");var tv=sessionStorage.getItem("ai_hub_target_v2");if(tv==="muse"||tv==="pickle")sessionStorage.setItem("ai_hub_target_v2","all");}}catch(e){}`
     + `var of=window.fetch;if(of){window.fetch=function(i,init){try{var t=load(),a=null;try{a=new URL(typeof i==="string"?i:(i&&i.url)||"",location.href)}catch(e){}`
     + `if(a&&a.origin===location.origin&&a.pathname.indexOf("/chatroom/api/")===0){var h=null;try{h=new Headers((init&&init.headers)||(i&&typeof i!=="string"&&i.headers)||undefined)}catch(e){h=null}if(h){if(t&&!h.has("Authorization"))h.set("Authorization","Bearer "+t);h.set("X-Chatroom-Space",S);init=init?Object.assign({},init,{headers:h}):{headers:h};}}`
     + `}catch(e){}return of.apply(window,arguments)}}`
