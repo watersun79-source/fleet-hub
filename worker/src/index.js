@@ -5311,7 +5311,6 @@ MCP: ${HUB_URL}/mcp  — get_shared_memory · remember · get_board · update_bo
 //   비밀값(CHATROOM_KEY · 슬롯 토큰)은 HTML·응답에 절대 싣지 않는다.
 // ════════════════════════════════════════════════════════════════════════════
 const CR_TTL_BOARD_MS = 3000;
-const CR_FEED_MIN_GZIP = 512;
 const CR_MAX_ATTACH_FILES = 5;
 const CR_MAX_ATTACH_BYTES = 15 * 1024 * 1024;
 const CR_SENT_KEY = "chatroom:sent";
@@ -6076,14 +6075,7 @@ async function crFeedResponse(request, env, url) {
   const weak = 'W/"' + out.etag + '"';
   const baseHeaders = { etag: weak, "cache-control": "no-cache", vary: "Accept-Encoding" };
   if (crEtagMatch(inm, out.etag)) return new Response(null, { status: 304, headers: baseHeaders });
-  const accept = String(request.headers.get("accept-encoding") || "").toLowerCase();
-  const rawLen = new TextEncoder().encode(out.body).length;
-  if (accept.includes("gzip") && rawLen >= CR_FEED_MIN_GZIP && typeof CompressionStream !== "undefined") {
-    try {
-      const gz = await new Response(new Response(out.body).body.pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
-      return new Response(gz, { status: 200, headers: { ...baseHeaders, "content-type": "application/json; charset=utf-8", "content-encoding": "gzip" } });
-    } catch (_) { /* gzip 실패하면 원문으로 */ }
-  }
+  // gzip 은 Cloudflare 엣지가 Accept-Encoding 에 맞춰 자동으로 한다 — 여기서 또 압축하면 두 겹이 된다(실측 T274).
   return new Response(out.body, { status: 200, headers: { ...baseHeaders, "content-type": "application/json; charset=utf-8" } });
 }
 
