@@ -2696,6 +2696,98 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   check("T275 응답 본문에 CHATROOM_KEY 원문 없음", [tx, feedTx, JSON.stringify(j)].every((x) => !x.includes(CK)));
 }
 
+// 19) T327 — KV 무료 쓰기 1,000/일 초과(1045/900) → h1·h2 node_silent. 텔레메트리 키는 DO SQLite 원본 · 한도 초과 시 DO 대신 저장
+{
+  function makeDoState() {
+    const m = new Map();
+    return {
+      _m: m,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list({ prefix = "" } = {}) { return new Map([...m.entries()].filter(([k]) => k.startsWith(prefix)).sort()); },
+      },
+      acceptWebSocket() {}, getWebSockets() { return []; }, setWebSocketAutoResponse() {},
+    };
+  }
+  // KV 쓰기 수를 세고, quota=true 면 Cloudflare 무료 한도 초과 오류를 낸다(읽기는 계속 됨)
+  function makeQuotaKV() {
+    const m = new Map();
+    const kv = { _m: m, puts: 0, quota: false,
+      async get(k) { return m.has(k) ? m.get(k) : null; },
+      async put(k, v) { if (kv.quota) throw new Error("KV put() limit exceeded for the day."); kv.puts++; m.set(k, String(v)); },
+      async delete(k) { if (kv.quota) throw new Error("KV delete() limit exceeded for the day."); kv.puts++; m.delete(k); } };
+    return kv;
+  }
+  const st = makeDoState();
+  const relay = new BrowserRelay(st, {});
+  const qkv = makeQuotaKV();
+  const qenv = { FLEET_KV: qkv, HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456", RENDER_URL: "",
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (input, init) => relay.fetch(new Request(input, init)) }) } };
+  const P = { authorization: "Bearer test-token-123", "content-type": "application/json" };
+  const push = (b) => worker.fetch(new Request(base + "/push", { method: "POST", headers: P, body: JSON.stringify(b) }), qenv);
+
+  // ① 평소: 호기 push 는 KV 쓰기 0 — DO 고정 사본에 남고 /status 에 바로 보인다
+  let qr = await push({ id: "h1", role: "oracle-1", cpu_pct: 11, workers_ok: true, tests_ok: true });
+  let qj = await qr.json();
+  check("T327 push 200 stored", qr.status === 200 && qj.stored === true, JSON.stringify(qj));
+  check("T327 push 는 KV 에 쓰지 않는다(node·nodes 0건)", qkv.puts === 0 && !qkv._m.has("node:h1") && !qkv._m.has("nodes"), `puts=${qkv.puts}`);
+  const pin = st._m.get("kvc:node:h1");
+  check("T327 DO 저장소에 고정 사본(pin)", pin && pin.pin === true && JSON.parse(pin.v).cpu_pct === 11, JSON.stringify(pin).slice(0, 120));
+  qr = await worker.fetch(new Request(base + "/status"), qenv);
+  qj = await qr.json();
+  check("T327 /status 가 DO 값으로 h1 ok", qj.nodes && qj.nodes.h1 && qj.nodes.h1.ok === true && qj.nodes.h1.cpu_pct === 11, JSON.stringify(qj.nodes).slice(0, 160));
+
+  // ② 한도 초과: KV 가 모든 쓰기를 거절해도 push 는 503 이 아니다(node_silent 방지)
+  qkv.quota = true;
+  qr = await push({ id: "h2", role: "oracle-2", cpu_pct: 22, workers_ok: true, tests_ok: false });
+  qj = await qr.json();
+  check("T327 KV 한도 초과 중에도 새 호기 push 200", qr.status === 200 && qj.stored === true, `${qr.status} ${JSON.stringify(qj)}`);
+  qr = await worker.fetch(new Request(base + "/status"), qenv);
+  qj = await qr.json();
+  check("T327 한도 초과 중 /status 에 h1·h2 둘 다", qj.nodes && qj.nodes.h1 && qj.nodes.h2 && qj.nodes.h2.cpu_pct === 22, JSON.stringify(Object.keys(qj.nodes || {})));
+
+  // ③ DO 원본이 아닌 키(4ai:state)도 한도 초과면 DO 에 대신 적고 성공 — 읽기도 새 값
+  const O = { authorization: "Bearer oracle-token-456", "content-type": "application/json" };
+  qr = await worker.fetch(new Request(base + "/4ai/state", { method: "POST", headers: O,
+    body: JSON.stringify({ round_id: "r-t327", pipeline: { progress: "2/4", current: "gemini" }, pipeline_at: new Date().toISOString() }) }), qenv);
+  qj = await qr.json();
+  check("T327 한도 초과 중 POST /4ai/state 200(503 아님)", qr.status === 200 && qj.stored === true, `${qr.status} ${JSON.stringify(qj)}`);
+  qr = await worker.fetch(new Request(base + "/4ai/state"), qenv);
+  qj = await qr.json();
+  const sj = qj.state || qj;
+  check("T327 한도 초과 중 GET /4ai/state 새 라운드", JSON.stringify(sj).includes("r-t327"), JSON.stringify(qj).slice(0, 160));
+  check("T327 한도 초과 대체 저장은 pin 으로 표시", st._m.get("kvc:4ai:state") && st._m.get("kvc:4ai:state").pin === true);
+
+  // ④ KV 가 돌아온 뒤 진짜 KV 쓰기는 DO 고정 사본을 풀고(최신이 이긴다), KV 채움(fill)은 고정 사본을 덮지 않는다
+  qkv.quota = false;
+  await relay.fetch(new Request("https://relay/kv/set", { method: "POST", body: JSON.stringify({ values: { "node:h1": "{\"id\":\"h1\",\"old\":1}" }, fill: true }) }));
+  check("T327 fill 은 pin 을 옛 KV 값으로 덮지 않는다", JSON.parse(st._m.get("kvc:node:h1").v).cpu_pct === 11);
+  await relay.fetch(new Request("https://relay/kv/set", { method: "POST", body: JSON.stringify({ key: "4ai:state", v: "{\"round_id\":\"r-kv\"}" }) }));
+  check("T327 진짜 KV 쓰기 알림은 pin 을 푼다", st._m.get("kvc:4ai:state").pin !== true && st._m.get("kvc:4ai:state").v.includes("r-kv"));
+
+  // ⑤ 만료(expirationTtl) 지정 고정 쓰기는 기한이 지나면 null
+  await relay.fetch(new Request("https://relay/kv/pin", { method: "POST", body: JSON.stringify({ key: "4ai:llm:2026-12-21", v: "7", ttl_s: 1 }) }));
+  let gv = await (await relay.fetch(new Request("https://relay/kv/get", { method: "POST", body: JSON.stringify({ keys: ["4ai:llm:2026-12-21"] }) }))).json();
+  check("T327 만료 전 pin 값", gv.values["4ai:llm:2026-12-21"] === "7", JSON.stringify(gv));
+  const realNow3 = Date.now;
+  Date.now = () => realNow3() + 5000;
+  try {
+    gv = await (await relay.fetch(new Request("https://relay/kv/get", { method: "POST", body: JSON.stringify({ keys: ["4ai:llm:2026-12-21"] }) }))).json();
+  } finally { Date.now = realNow3; }
+  check("T327 만료 뒤 pin 값 null", gv.values["4ai:llm:2026-12-21"] === null, JSON.stringify(gv));
+
+  // ⑥ DO 가 없으면(RELAY 미배포) 예전처럼 KV — 한도 초과는 503 그대로(숨기지 않는다)
+  const nkv = makeQuotaKV();
+  const nenv = { FLEET_KV: nkv, HUB_TOKEN: "test-token-123", RENDER_URL: "" };
+  qr = await worker.fetch(new Request(base + "/push", { method: "POST", headers: P, body: JSON.stringify({ id: "h3", cpu_pct: 1 }) }), nenv);
+  check("T327 RELAY 없으면 KV 에 기록", qr.status === 200 && nkv._m.has("node:h3"));
+  nkv.quota = true;
+  qr = await worker.fetch(new Request(base + "/push", { method: "POST", headers: P, body: JSON.stringify({ id: "h4", cpu_pct: 1 }) }), nenv);
+  check("T327 RELAY 없고 한도 초과면 503 + quota", qr.status === 503 && (await qr.json()).quota === true);
+}
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);

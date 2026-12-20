@@ -222,7 +222,34 @@ function secondsToUtcMidnight(nowMs = Date.now()) {
   return Math.max(1, Math.ceil((next - nowMs) / 1000));
 }
 
+// T327(2026-12-21) — KV 무료 쓰기 1,000/일을 넘겨(1045/900) h1·h2 push 가 503 → node_silent 가 됐다.
+// ① 자주 바뀌는 텔레메트리 키는 KV 대신 BrowserRelay DO 의 SQLite 저장소가 원본이다(무료 10만 행 쓰기/일 · KV 쓰기 0).
+//    읽기는 원래부터 kvCacheEnv → DO /kv/get 을 거치므로 읽는 쪽 코드는 그대로다.
+// ② 그 밖의 키도 KV 가 한도 초과(quota)로 거절하면 DO 에 대신 적어 서비스를 이어 간다(UTC 자정 뒤 KV 쓰기가 다시 원본).
+// DO 가 없거나(RELAY 미배포 · 로컬 시험) DO 가 저장을 확인해 주지 않으면 예전처럼 KV 에 쓴다. 유료 기능은 쓰지 않는다.
+const DO_PRIMARY_RE = /^(?:node:[a-z0-9_-]{1,24}|nodes|render:last_ok|last_tick|4ai:llm:\d{4}-\d{2}-\d{2}|4ai:mcp:probe)$/;
+const KV_PIN_MAX = 1000 * 1000;   // DO SQLite 값 한도(2MB) 안 — 이보다 큰 값은 KV 로만
+function doPrimaryKey(key) { return DO_PRIMARY_RE.test(String(key || "")); }
+
+// DO 에 고정(pin) 사본을 적는다 — TTL 로 버려지지 않고 KV 로 되돌아가 읽지도 않는다. 확인(pinned:1)을 받아야 true.
+async function doPin(env, key, value, opts) {
+  if (!env || !env.RELAY) return false;
+  const k = String(key);
+  const v = value === null || value === undefined ? null : (typeof value === "string" ? value : String(value));
+  if (v !== null && v.length > KV_PIN_MAX) return false;
+  const ttlS = opts && Number(opts.expirationTtl) > 0 ? Math.floor(Number(opts.expirationTtl)) : 0;
+  try {
+    const r = await relayCall(env, "/kv/pin", { key: k, v, ttl_s: ttlS });
+    if (!(r && r.ok === true && r.pinned === 1)) return false;
+  } catch (_) { return false; }
+  const kv = env.FLEET_KV;
+  if (kv && typeof kv.__memoSet === "function") kv.__memoSet(k, v);   // 같은 요청의 다음 읽기도 새 값
+  return true;
+}
+
 async function kvWrite(env, op, key, value, opts) {
+  const val = op === "delete" ? null : value;
+  if (doPrimaryKey(key) && await doPin(env, key, val, opts)) { bustGlanceRev(); return; }
   try {
     if (op === "delete") await env.FLEET_KV.delete(key);
     else if (opts) await env.FLEET_KV.put(key, value, opts);
@@ -233,6 +260,8 @@ async function kvWrite(env, op, key, value, opts) {
   } catch (e) {
     const detail = scrubText(String((e && e.message) || e)).slice(0, 200);
     lastKvError = { ts: nowSec(), op, key: String(key).split(":")[0], detail, quota: kvQuotaError(detail) };
+    // T327 ② — 한도 초과면 DO 에 대신 적고 성공으로 돌려준다(호기 push 가 503 으로 끊기지 않게).
+    if (lastKvError.quota && await doPin(env, key, val, opts)) { lastKvError.overflow = true; bustGlanceRev(); return; }
     throw new KvWriteError(lastKvError);
   }
 }
@@ -289,7 +318,7 @@ function kvCacheEnv(env) {
           const got = await Promise.all(missed.map(async (k) => [k, await real.get(k)]));
           const vals = Object.fromEntries(got.map(([k, v]) => [k, v === undefined ? null : v]));
           remember(vals);
-          relayCall(env, "/kv/set", { values: vals, ttl_ms: ttl }).catch(() => null);
+          relayCall(env, "/kv/set", { values: vals, ttl_ms: ttl, fill: true }).catch(() => null);
         }
         return;
       }
@@ -311,6 +340,7 @@ function kvCacheEnv(env) {
   const facet = {
     __cached: true,
     __kv: real,          // 요청 사이 재사용 캐시(selfCache)가 같은 KV 를 알아보게
+    __memoSet(key, v) { memo.set(String(key), v === undefined ? null : v); },   // T327 DO 고정 쓰기 반영
     async get(key) {
       const k = String(key);
       if (memo.has(k)) return memo.get(k);
@@ -3444,7 +3474,7 @@ export class BrowserRelay {
     this.waiters = new Map();
     this.busy = new Map();
     this.kvMem = new Map();        // KV 메모리 사본: key → { v, at } — 2026-12-17 KV 읽기 한도 초과 대책
-    this.kvStats = { hits: 0, kvReads: 0, misses: 0, sets: 0 };
+    this.kvStats = { hits: 0, kvReads: 0, misses: 0, sets: 0, pins: 0 };
     try {
       if (typeof WebSocketRequestResponsePair !== "undefined") {
         state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -3485,6 +3515,7 @@ export class BrowserRelay {
       if (url.pathname === "/status") return json(await this.status());
       if (url.pathname === "/kv/get") return json(await this.kvGetMany(body || {}));
       if (url.pathname === "/kv/set") return json(await this.kvSetMany(body || {}));
+      if (url.pathname === "/kv/pin") return json(await this.kvPin(body || {}));
       if (url.pathname === "/kvw") return json(await this.kvwCount());
       if (url.pathname === "/kvw/bump") return json(await this.kvwBump());
     } catch (e) {
@@ -3958,6 +3989,11 @@ export class BrowserRelay {
           if (s && typeof s === "object" && typeof s.at === "number") { e = s; this.kvMem.set(key, e); }
         } catch (_) { /* 저장소 없음 */ }
       }
+      if (e && e.pin) {   // T327 — DO 가 원본인 값: TTL 로 버리지 않고 KV 로 내려가지도 않는다(만료 지정분만 null)
+        values[key] = e.exp && now >= Number(e.exp) ? null : (e.v === undefined ? null : e.v);
+        this.kvStats.hits++;
+        continue;
+      }
       if (e && now - Number(e.at || 0) < ttl) { values[key] = e.v === undefined ? null : e.v; this.kvStats.hits++; continue; }
       if (kv) {
         try {
@@ -3985,9 +4021,38 @@ export class BrowserRelay {
     if (body && body.values && typeof body.values === "object") {
       for (const [k, v] of Object.entries(body.values).slice(0, 64)) vals[k] = v;
     } else if (body && body.key !== undefined) vals[String(body.key)] = body.v;
-    for (const [k, v] of Object.entries(vals)) await this.kvRemember(k, v, now);
-    this.kvStats.sets += Object.keys(vals).length;
-    return { ok: true, stored: Object.keys(vals).length };
+    let n = 0;
+    for (const [k, v] of Object.entries(vals)) {
+      // T327 — KV 에서 채워 넣는 묶음(fill)은 DO 고정 사본을 옛 KV 값으로 덮지 않는다. 진짜 KV 쓰기 뒤 알림은 덮는다.
+      if (body && body.fill === true) {
+        const cur = this.kvMem.get(k) || await this.state.storage.get(KV_CACHE_PREFIX + k).catch(() => null);
+        if (cur && cur.pin) continue;
+      }
+      await this.kvRemember(k, v, now);
+      n++;
+    }
+    this.kvStats.sets += n;
+    return { ok: true, stored: n };
+  }
+
+  // T327 — DO 를 원본으로 쓰는 고정 쓰기. 저장소 쓰기가 실패하면 예외 → 워커는 KV 로 되돌아간다.
+  async kvPin(body) {
+    const key = String((body && body.key) || "");
+    if (!key || key.length > 512) return { ok: false, error: "bad_key" };
+    const v = body.v === undefined || body.v === null ? null : String(body.v);
+    if (v !== null && v.length > KV_PIN_MAX) return { ok: false, error: "too_large" };
+    const now = Date.now();
+    const entry = { v, at: now, pin: true };
+    const ttlS = Number(body.ttl_s);
+    if (Number.isFinite(ttlS) && ttlS > 0) entry.exp = now + Math.min(ttlS, 30 * 86400) * 1000;
+    await this.state.storage.put(KV_CACHE_PREFIX + key, entry);
+    if (!this.kvMem.has(key) && this.kvMem.size >= KV_CACHE_MAX) {
+      const first = this.kvMem.keys().next();
+      if (!first.done) this.kvMem.delete(first.value);
+    }
+    this.kvMem.set(key, entry);
+    this.kvStats.pins++;
+    return { ok: true, pinned: 1 };
   }
 
   async status() {
