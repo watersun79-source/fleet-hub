@@ -1,0 +1,52 @@
+# Worker 배포(무료 · 공개 저장소 GitHub Actions) — 수동 실행만.
+# 한 번만: 저장소 Settings → Secrets and variables → Actions 에 CF_API_TOKEN 등록
+#   (Cloudflare 대시보드 API 토큰 템플릿 "Edit Cloudflare Workers"). CF_ACCOUNT_ID 는 선택(없으면 자동 조회).
+# 실행: Actions → "Deploy Worker" → Run workflow, 또는 REST API workflow_dispatch.
+# cf_deploy.py --code-only 는 스크립트 · 바인딩 · cron 만 올리고 시크릿 · RENDER_URL · LLM_DAILY_CAP 은 지금 값을 유지한다.
+name: Deploy Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "배포 사유(보드 번호 등)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: 사전 점검(문법 · 배포 스크립트 오프라인 시험)
+        run: |
+          node --check worker/src/index.js
+          python3 deploy/test_cf_deploy.py
+      - name: 토큰 확인
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+        run: |
+          if [ -z "$CF_API_TOKEN" ]; then echo "::error::저장소 시크릿 CF_API_TOKEN 이 없다 — Settings → Secrets → Actions 에 등록"; exit 1; fi
+      - name: 배포(cf_deploy.py --code-only)
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: python3 deploy/cf_deploy.py --code-only
+      - name: 배포 뒤 확인(/health · /4ai/brief)
+        run: |
+          sleep 10
+          curl -fsS https://pickle-fleet-hub.watersun79.workers.dev/health
+          echo
+          curl -fsS https://pickle-fleet-hub.watersun79.workers.dev/4ai/brief | head -c 600
+          echo
