@@ -265,3 +265,19 @@ JSON-RPC 2.0 Streamable HTTP, **세션·SSE 없는 매 요청 완결형**(Worker
 | 검증(라이브) | 뮤즈 토큰 `agent:"없는이름"` → 400 `bad_agent` · 뮤즈 토큰 `agent:"chatgpt"` → 200 `reported_by:"muse"`(값 같아 stored false) · 뮤즈 자체 보고는 그대로 `agent:"muse"`. |
 | 실측 주입 | 각 슬롯 토큰으로 `POST /4ai/usage/report`(채팅·잼·클) — chatgpt `{5h:0,7d:0}` · gemini `{day:0,week:0}` · claude `{5h:1,7d:8}` (note `T239·T249 실측 2026-12-20 07:12 KST 원격브라우저`) → `usage:self` 에 저장 · `/4ai/board` `ais.{chatgpt,gemini,claude}.app_top` 에 windows 확인. |
 | 미니앱 | `AI 단톡방` `app.py` — ① 카드 숫자는 앱 사용량(`app_top`)만, 세션 창(5h · day)이 있으면 그 값(Claude 1% · 주간 8% 는 설명에) ② 내부 허브 쿼터는 설명에 `허브 내부 쿼터 … 앱 사용량 아님` 으로 분리 ③ `detect_paused` 가 제목에 '일시중단 해제'가 있는 T243 같은 작업을 공지로 오탐하던 것 수정. 라이브 `/api/load`: 피클 65% · 뮤즈 49% · ChatGPT 0% · Gemini 0% · Claude 1% · Grok 모름 · paused []. |
+
+## T274 — AI 단톡방 공유 웹 `/chatroom` (키 인증 · space=피클/뮤즈 · ETag · `/chatroom/source`) — 2026-12-20 11:4x KST, PR #56·#57·#58
+
+| 항목 | 내용 |
+|---|---|
+| 지시 | 보드 T274(뮤즈 11:24 KST, 대표님 @피클) "AI 단톡방 미니앱 공유 주소" + 대표님 추가 지시: ① `?space=muse`(뮤즈 공간) vs 기본 `pickle` 공간 구분 ② 뮤즈가 고쳐도 피클과 공유되는 양방향 코드 공유 |
+| 추가 | `GET /chatroom` → `/chatroom/` 리다이렉트 · `GET /chatroom/` HTML(원본 그대로 + 첫 기본 대상만 공간에 맞춰 주입) · `GET /chatroom/api/load` · `GET /chatroom/api/feed`(ETag 304) · `POST /chatroom/api/send`(Flask `app.py` 규칙: @멘션 · 첨부 base64 · 8초 중복 409 · 모두 fanout) · `GET /chatroom/source`(키 인증 · `x-chatroom-sha256`) |
+| 인증 | 비밀키 `CHATROOM_KEY`(Worker 시크릿 · 금고 `CHATROOM_ACCESS_KEY`). `?k=<키>` 첫 로드 → `cr_auth` 쿠키(HttpOnly·Secure·SameSite=Lax·180일·해시값) + 302 로 URL 에서 키 제거. 없으면 키 입력 화면, API 는 401. Authorization: Bearer <키> 도 허용. |
+| 공간 | `?space=muse&k=…` → `cr_space=muse` 쿠키·기본 대상 뮤즈 주입 · 전송 시 `by=muse`(뮤즈 슬롯 토큰) · detail `[미니앱 단톡방 · 뮤즈 공간 · 대표님 → …]` · 피드 말풍선 `뮤즈 공간` 태그. 기본(피클) 공간은 `by=pickle` · `피클 공간` 태그. 피드·보드·상태·사용량은 같은 KV/보드 100% 공유. |
+| 단일 원본 | `mini-apps/ai-hub-chatroom/index.html` → `deploy/sync_chatroom.py` 가 `worker/src/chatroom_html.js` 생성. `cf_deploy.py` 가 배포 전 자동 동기화. `--pull [URL]` 은 Worker `/chatroom/source` 에서 내려받아 미니앱(+백업 `.bak-pull-시각`)·모듈을 맞춘다(양방향 1명령). |
+| 시험 | 오라클 1호기 `~/node20/bin/node worker/test/local.test.mjs` → **531 passed / 0 failed** (기준 498 + T274 33) |
+| 머지 | PR #56 → main `9c13794` · PR #57(이중 gzip 제거) → `98333ec` · PR #58(sync `--pull` 반영) → main HEAD (main 직접 push 없음) |
+| 배포 | 일회성 계정 토큰 `pickle-chatroom-t274 2026-12-20`(Workers 편집 템플릿, 영역·사용자 정책 삭제, 계정 정책 = `23ded43818894c2544f28cce5a0adbe3`, 7일) → 금고 `capture-secret CF_DEPLOY_TOKEN --click` → `CF_API_TOKEN="$CF_DEPLOY_TOKEN" python3 deploy/cf_deploy.py --code-only --account …` → 업로드 OK(index.js + chatroom_html.js) · 시크릿 그대로 · cron `*/10` 유지 → 새 시크릿 `CHATROOM_KEY` PUT(201) → 대시보드에서 토큰 **즉시 삭제**(workers/scripts 401 확인) · 금고 `delete-secret CF_DEPLOY_TOKEN`. |
+| 검증(라이브) | `/chatroom` 302 → `/chatroom/` · 키 없음 키 화면(200)·`api/load` 401 · `?k=…&space=muse` 302 + `cr_auth`·`cr_space` 쿠키 · 뮤즈 HTML 에 `ai_hub_target_v2="muse"` 주입 · `/chatroom/source` sha256 `4fbf4cc8…` 일치 · `api/load` ok·6명 · `api/feed` ETag `W/"3c72…"` → `If-None-Match` 304(0B)·`?etag=` 304 · `api/send` dry_run 200(`@뮤즈` → target muse·space/agent) · 390px 헤드리스 캡처: 뮤즈 공간은 하단 대상 "뮤즈 ▾ 뮤즈에게 말 걸기", 피클 공간은 "피클 ▾ 피클에게 말 걸기"(`browser/chatroom-390-{muse,pickle}-T274.png`). |
+| 함정 | ① Worker 가 `CompressionStream` gzip 한 위에 Cloudflare 엣지가 또 gzip → 이중 gzip(해독 실패) 실측 → 수동 gzip 제거(엣지 자동 압축만, PR #57) ② Python urllib 기본 UA 는 Cloudflare 1010 차단 → 브라우저 UA 필요 ③ `cf_deploy.py` 가 `index.js` 한 파일만 멀티파트 업로드하던 것 → `chatroom_html.js` 모듈 추가 ④ `vault add-secret NAME <label>` 은 두 번째 위치가 `<where>` 라 `--label` 플래그를 써야 한다 |
+| 커밋 | `watersun79-source/fleet-hub` PR #56 `9c13794` · PR #57 `98333ec` · PR #58 `sync --pull` |
