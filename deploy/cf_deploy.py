@@ -29,6 +29,7 @@ from pathlib import Path
 API = "https://api.cloudflare.com/client/v4"
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "worker" / "src" / "index.js"
+CHATROOM_JS = ROOT / "worker" / "src" / "chatroom_html.js"   # T274: AI 단톡방 HTML 모듈(sync_chatroom.py 생성)
 TOKEN_FILE = ROOT / ".hub-token"
 WRANGLER = ROOT / "worker" / "wrangler.toml"
 NAME = "pickle-fleet-hub"
@@ -249,10 +250,26 @@ def main() -> int:
             metadata["migrations"] = mig
         print(f"중계 DO: {RELAY_CLASS} · 실시간 DO: {EVENTS_CLASS} (이주 {'추가 ' + mig['new_tag'] if mig else '이미 적용'})")
 
+    # T274: 배포 전에 피클 미니앱 AI 단톡방 HTML 원본을 Worker 모듈로 자동 동기화한다.
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import sync_chatroom  # noqa: E402
+        sr = sync_chatroom.sync()
+        if sr.get("ok"):
+            print(f"단톡방 HTML 동기화: {'갱신' if sr.get('changed') else '그대로'} sha256={sr.get('sha256','')[:12]} ({sr.get('bytes')}B)")
+        else:
+            print(f"단톡방 HTML 동기화 건너뜀: {sr.get('skipped')} (커밋된 chatroom_html.js 사용)")
+    except Exception as e:  # noqa: BLE001
+        print(f"단톡방 HTML 동기화 실패(무시하고 기존 모듈로 진행): {type(e).__name__}: {e}")
+    if not CHATROOM_JS.exists():
+        print(f"업로드 실패: {CHATROOM_JS} 가 없다 — python3 deploy/sync_chatroom.py 를 먼저 실행", file=sys.stderr)
+        return 1
+
     def upload(meta):
         body, ctype = multipart(
             {"metadata": (json.dumps(meta), "application/json")},
-            {"index.js": ("index.js", SCRIPT.read_bytes(), "application/javascript+module")},
+            {"index.js": ("index.js", SCRIPT.read_bytes(), "application/javascript+module"),
+             "chatroom_html.js": ("chatroom_html.js", CHATROOM_JS.read_bytes(), "application/javascript+module")},
         )
         return call("PUT", f"/accounts/{acct}/workers/scripts/{NAME}", token, ctype=ctype, raw=body)
 

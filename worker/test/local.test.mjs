@@ -2285,6 +2285,180 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     JSON.stringify(mres).slice(0, 220));
 }
 
+
+// 15) T274 — AI 단톡방 공유 웹(/chatroom): 키 인증 · 공간(피클/뮤즈) · 피드 ETag 304 · 보드 전송
+{
+  function makeDoState() {
+    const m = new Map();
+    return {
+      _m: m,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list({ prefix = "" } = {}) { return new Map([...m.entries()].filter(([k]) => k.startsWith(prefix)).sort()); },
+      },
+      acceptWebSocket() {}, getWebSockets() { return []; }, setWebSocketAutoResponse() {},
+    };
+  }
+  const st = makeDoState();
+  const relay = new BrowserRelay(st, {});
+  const CK = "chatroom-test-key-2026-12-20-abcdef123456";
+  const ckv = makeKV();
+  const cenv = {
+    FLEET_KV: ckv, RELAY: { idFromName: (n) => n, get: () => ({ fetch: (input, init) => relay.fetch(new Request(input, init)) }) },
+    HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456",
+    FOURAI_TOKEN_CHATGPT: "agent-chatgpt-1", FOURAI_TOKEN_GEMINI: "agent-gemini-1",
+    FOURAI_TOKEN_CLAUDE: "agent-claude-1", FOURAI_TOKEN_PICKLE: "agent-pickle-1",
+    FOURAI_TOKEN_MUSE: "agent-muse-1", CHATROOM_KEY: CK,
+  };
+  const get = (p, hdr = {}) => worker.fetch(new Request(base + p, { headers: hdr }), cenv);
+  const post = (p, body, hdr = {}) => worker.fetch(new Request(base + p, { method: "POST",
+    headers: { "content-type": "application/json", ...hdr }, body: JSON.stringify(body) }), cenv);
+
+  let rr = await get("/chatroom");
+  check("T274 /chatroom → /chatroom/ 로 302", rr.status === 302 && rr.headers.get("location") === "/chatroom/", `${rr.status} ${rr.headers.get("location")}`);
+  rr = await get("/chatroom/");
+  let tx = await rr.text();
+  check("T274 키 없으면 키 입력 화면(HTML) · 키 값 노출 없음", rr.status === 200 && rr.headers.get("content-type").includes("text/html") &&
+    tx.includes("접근 키") && !tx.includes(CK), tx.slice(0, 120));
+  rr = await get("/chatroom/api/load");
+  check("T274 키 없이 api/load 401", rr.status === 401 && (await rr.json()).error === "unauthorized");
+  rr = await post("/chatroom/api/send", { text: "x", target: "pickle" });
+  check("T274 키 없이 api/send 401", rr.status === 401, `${rr.status}`);
+  rr = await get("/chatroom/source");
+  check("T274 /chatroom/source 키 없이 401", rr.status === 401);
+  rr = await get("/chatroom/?k=wrong-key-000000");
+  tx = await rr.text();
+  check("T274 틀린 키 → 키 화면(에러 문구)", rr.status === 200 && tx.includes("키가 맞지 않아"));
+  rr = await get("/chatroom/?k=" + encodeURIComponent(CK));
+  const setCookie = rr.headers.get("set-cookie") || "";
+  const authCookie = (setCookie.match(/cr_auth=([^;]+)/) || [])[1] || "";
+  check("T274 맞는 키 → 302 /chatroom/ · cr_auth 쿠키(HttpOnly·Secure)", rr.status === 302 && rr.headers.get("location") === "/chatroom/" &&
+    /HttpOnly/.test(setCookie) && /Secure/.test(setCookie) && authCookie.length >= 16, setCookie.slice(0, 80));
+  check("T274 쿠키 값은 키 원문이 아니다", !setCookie.includes(CK) && authCookie !== CK);
+  const cookie = { cookie: "cr_auth=" + authCookie };
+  rr = await get("/chatroom/", cookie);
+  tx = await rr.text();
+  check("T274 쿠키로 HTML 200 · 원본 HTML + 공간 주입(피클 기본)", rr.status === 200 && tx.includes('id="people"') &&
+    tx.includes('var url = "api/feed"') && tx.includes('sessionStorage.setItem("ai_hub_target_v2","pickle")') && !tx.includes(CK), tx.slice(0, 80));
+  rr = await get("/chatroom/?k=" + encodeURIComponent(CK) + "&space=muse");
+  const sc2 = rr.headers.getSetCookie ? rr.headers.getSetCookie().join(" | ") : (rr.headers.get("set-cookie") || "");
+  check("T274 space=muse 키 로그인 → cr_space=muse 쿠키 · /chatroom/?space=muse 로 이동", rr.status === 302 &&
+    rr.headers.get("location") === "/chatroom/?space=muse" && /cr_space=muse/.test(sc2), `${rr.headers.get("location")} :: ${sc2.slice(0, 120)}`);
+  rr = await get("/chatroom/?space=muse", cookie);
+  tx = await rr.text();
+  check("T274 뮤즈 공간 HTML — 기본 대상 뮤즈 주입", rr.status === 200 && tx.includes('sessionStorage.setItem("ai_hub_target_v2","muse")') &&
+    rr.headers.getSetCookie().some((c) => c.startsWith("cr_space=muse")), JSON.stringify(rr.headers.getSetCookie()));
+  const museCookie = { cookie: "cr_auth=" + authCookie + "; cr_space=muse" };
+
+  rr = await get("/chatroom/source", cookie);
+  tx = await rr.text();
+  check("T274 /chatroom/source (키 인증) — 서빙 중 HTML 원본 · sha256 헤더", rr.status === 200 &&
+    rr.headers.get("content-type").includes("text/html") && tx.includes('id="people"') && /^[0-9a-f]{64}$/.test(rr.headers.get("x-chatroom-sha256") || ""));
+  rr = await get("/chatroom/source", { authorization: "Bearer " + CK });
+  check("T274 /chatroom/source Bearer 키도 통과", rr.status === 200);
+
+  rr = await get("/chatroom/api/load", cookie);
+  let j = await rr.json();
+  check("T274 api/load 200 · 6명 · feed 배열 · ok", rr.status === 200 && j.ok === true && j.people.length === 6 &&
+    Array.isArray(j.feed) && j.people[0].key === "pickle" && j.people[1].key === "muse", JSON.stringify(j).slice(0, 160));
+  rr = await get("/chatroom/api/load", { authorization: "Bearer " + CK });
+  check("T274 api/load Authorization Bearer 키", rr.status === 200 && (await rr.json()).ok === true);
+
+  rr = await get("/chatroom/api/feed", cookie);
+  j = await rr.json();
+  const etag = j.etag || "";
+  const hdrTag = rr.headers.get("etag") || "";
+  check("T274 api/feed 200 · ETag(W/\"…\") · 본문 etag", rr.status === 200 && /^W\/"[0-9a-f]{20}"$/.test(hdrTag) && etag.length === 20 &&
+    rr.headers.get("cache-control") === "no-cache", `${rr.status} ${hdrTag}`);
+  rr = await get("/chatroom/api/feed", { ...cookie, "if-none-match": hdrTag });
+  const body304 = await rr.text();
+  check("T274 api/feed If-None-Match 같으면 304 · 본문 0", rr.status === 304 && body304.length === 0 && rr.headers.get("etag") === hdrTag, `${rr.status} ${body304.length}`);
+  rr = await get("/chatroom/api/feed?etag=" + encodeURIComponent(etag), cookie);
+  check("T274 api/feed ?etag= 같으면 304", rr.status === 304);
+  rr = await get("/chatroom/api/feed", { ...cookie, "accept-encoding": "gzip" });
+  const gzOk = rr.status === 200 && rr.headers.get("content-encoding") === "gzip";
+  let gzText = "";
+  if (gzOk) {
+    const ab = await rr.arrayBuffer();
+    gzText = await new Response(new Response(ab).body.pipeThrough(new DecompressionStream("gzip"))).text();
+  } else { gzText = await rr.text(); }
+  check("T274 api/feed gzip(N≥512) 압축 해제 가능", (gzOk || rr.status === 200) && gzText.includes('"people"'), `${rr.status} ${rr.headers.get("content-encoding")}`);
+
+  rr = await post("/chatroom/api/send", { text: "@뮤즈 테스트 지시", target: "pickle", dry_run: true }, cookie);
+  j = await rr.json();
+  check("T274 send dry_run 200 · 멘션 @뮤즈 가 target 덮음 · 보드 미등록", rr.status === 200 && j.ok === true && j.dry_run === true &&
+    j.target === "muse" && j.owner === "muse" && j.space === "pickle" && j.agent === "pickle" &&
+    j.board_payload.action === "add" && j.board_payload.title === "[즉시] 테스트 지시" && !st._m.has("bt"), JSON.stringify(j).slice(0, 240));
+
+  // 실제 전송(피클 공간 → by=pickle · 피클 10초 감시 문구)
+  rr = await post("/chatroom/api/send", { text: "피클아 테스트", target: "pickle" }, cookie);
+  j = await rr.json();
+  const bt1 = st._m.get("bt") || [];
+  check("T274 피클 공간 전송 → 보드 T1 by=pickle · owner=pickle · 10초 감시 문구 · task_id", rr.status === 200 && j.ok === true &&
+    j.space === "pickle" && j.agent === "pickle" && j.task_id === "T1" && bt1.length === 1 && bt1[0].by === "pickle" &&
+    bt1[0].owner === "pickle" && bt1[0].title === "[즉시] 피클아 테스트" && bt1[0].detail.includes("[미니앱 단톡방 · 대표님 → 피클]") &&
+    bt1[0].detail.includes("10초 감시가 피클을 깨워"), JSON.stringify(j).slice(0, 200) + JSON.stringify(bt1[0] || {}).slice(0, 200));
+  const sent1 = JSON.parse(ckv._m.get("chatroom:sent") || "[]");
+  check("T274 sent KV 기록 · space=pickle", sent1.length === 1 && sent1[0].space === "pickle" && sent1[0].text === "피클아 테스트");
+  rr = await post("/chatroom/api/send", { text: "피클아 테스트", target: "pickle" }, cookie);
+  j = await rr.json();
+  check("T274 8초 안 같은 내용 재전송 409", rr.status === 409 && j.ok === false && j.error.includes("방금 보낸"));
+
+  // 뮤즈 공간 전송 → by=muse · 뮤즈 공간 태그 · 기본 대상(안 주면) muse
+  rr = await post("/chatroom/api/send", { text: "뮤즈야 테스트" }, museCookie);
+  j = await rr.json();
+  const bt2 = st._m.get("bt") || [];
+  const t2 = bt2.find((x) => x.id === j.task_id) || {};
+  check("T274 뮤즈 공간 전송 → by=muse · 기본 대상 뮤즈 · detail '뮤즈 공간' 태그", rr.status === 200 && j.ok === true &&
+    j.space === "muse" && j.agent === "muse" && j.target === "muse" && t2.by === "muse" && t2.owner === "muse" &&
+    t2.title === "[즉시] 뮤즈야 테스트" && t2.detail.includes("[미니앱 단톡방 · 뮤즈 공간 · 대표님 → 뮤즈]") && t2.detail.includes("실시간으로 깨서 답해"),
+    JSON.stringify(j).slice(0, 200) + JSON.stringify(t2).slice(0, 300));
+  rr = await post("/chatroom/api/send", { text: "뮤즈 공간 dry", target: "muse", dry_run: true }, museCookie);
+  j = await rr.json();
+  check("T274 뮤즈 공간 dry_run — fanout 없음 · notice", rr.status === 200 && j.dry_run === true && j.space === "muse" && j.agent === "muse" && j.notice.includes("뮤즈"));
+
+  // 모두 대상 → 동반 지시(fanout) 피클·뮤즈
+  rr = await post("/chatroom/api/send", { text: "모두야 테스트", target: "all", dry_run: true }, cookie);
+  j = await rr.json();
+  check("T274 모두 dry_run fanout_plan = pickle·muse", j.ok === true && Array.isArray(j.fanout_plan) &&
+    j.fanout_plan.map((x) => x.owner).join(",") === "pickle,muse" && j.fanout_plan[0].title.startsWith("[즉시] [모두→피클]"), JSON.stringify(j.fanout_plan));
+
+  // 첨부(JSON base64) 전송 → KV 저장 · 피드 말풍선 첨부 표시
+  const b64 = Buffer.from("hello-attach").toString("base64");
+  rr = await post("/chatroom/api/send", { text: "첨부 보내기", target: "pickle",
+    attachments: [{ name: "a.txt", type: "text/plain", size: 12, data_b64: b64 }] }, cookie);
+  j = await rr.json();
+  const fileKeys = [...ckv._m.keys()].filter((k) => k.startsWith("chatroom:file:"));
+  check("T274 첨부 전송 → 200 · attachments 1 · KV chatroom:file: 저장", rr.status === 200 && j.ok === true &&
+    j.attachments.length === 1 && j.attachments[0].name === "a.txt" && fileKeys.length === 1, JSON.stringify(j).slice(0, 200));
+
+  rr = await get("/chatroom/api/feed", cookie);
+  j = await rr.json();
+  const chatMsgs = j.feed.filter((m) => m.kind === "chat");
+  const museSent = chatMsgs.find((m) => m.text === "뮤즈야 테스트");
+  const taskMsg = j.feed.find((m) => m.kind === "task" && m.text === "[즉시] 뮤즈야 테스트");
+  const attMsg = chatMsgs.find((m) => m.text === "첨부 보내기");
+  check("T274 피드에 피클/뮤즈 공간 태그 · 보드 지시(by=muse) · 첨부 말풍선", chatMsgs.length === 3 &&
+    chatMsgs.find((m) => m.text === "피클아 테스트").tag === "피클 공간" && museSent && museSent.tag === "뮤즈 공간" &&
+    taskMsg && taskMsg.who === "muse" && taskMsg.to === "muse" && attMsg && attMsg.attach && attMsg.attach[0].name === "a.txt",
+    JSON.stringify(chatMsgs.map((m) => [m.text, m.tag])).slice(0, 200));
+
+  rr = await post("/chatroom/api/load", {}, cookie);
+  check("T274 api/load POST 405", rr.status === 405);
+  rr = await get("/chatroom/api/send", cookie);
+  check("T274 api/send GET 405", rr.status === 405);
+  rr = await post("/chatroom/api/send", { text: "x", target: "nobody" }, cookie);
+  check("T274 없는 대상 400", rr.status === 400);
+  rr = await post("/chatroom/api/send", { text: "   " }, cookie);
+  check("T274 빈 내용 400", rr.status === 400);
+
+  // 키 값이 어떤 응답에도 새지 않는다
+  const allResp = [await (await get("/chatroom/api/load", cookie)).text(), JSON.stringify(j)];
+  check("T274 응답에 CHATROOM_KEY 원문 없음", allResp.every((x) => !x.includes(CK)));
+}
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);
