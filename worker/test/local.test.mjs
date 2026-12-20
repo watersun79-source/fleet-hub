@@ -2696,6 +2696,152 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   check("T275 응답 본문에 CHATROOM_KEY 원문 없음", [tx, feedTx, JSON.stringify(j)].every((x) => !x.includes(CK)));
 }
 
+// 17) T319 — 앱 재실행·공간 갱신 뒤 자동 입장 유지: 키 원문 없는 서명 토큰(URL fragment #cr= · Bearer)
+{
+  function makeDoState() {
+    const m = new Map();
+    return {
+      _m: m,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list({ prefix = "" } = {}) { return new Map([...m.entries()].filter(([k]) => k.startsWith(prefix)).sort()); },
+      },
+      acceptWebSocket() {}, getWebSockets() { return []; }, setWebSocketAutoResponse() {},
+    };
+  }
+  function isTok(t) {
+    const p = String(t || "").split(".");
+    return p.length === 3 && p[0] === "v1" && /^[0-9]{9,12}$/.test(p[1]) && /^[0-9a-f]{32}$/.test(p[2]);
+  }
+  function tokFromHtml(h) {
+    const tag = 'var CR_T="';
+    const i = h.indexOf(tag);
+    if (i < 0) return "";
+    const a = i + tag.length;
+    const b = h.indexOf('"', a);
+    return b > a ? h.slice(a, b) : "";
+  }
+  function scriptsOf(h) {
+    const out = []; let i = 0;
+    while (true) {
+      const a = h.indexOf("<script>", i); if (a < 0) break;
+      const b = h.indexOf("</script>", a + 8); if (b < 0) break;
+      out.push(h.slice(a + 8, b)); i = b + 9;
+    }
+    return out;
+  }
+  function syntaxOk(code) { try { new Function(code); return true; } catch (e) { return String(e); } }
+  const st = makeDoState();
+  const relay = new BrowserRelay(st, {});
+  const CK = "chatroom-test-key-2026-12-21-t319-abcdef123456";
+  const ckv = makeKV();
+  const cenv = {
+    FLEET_KV: ckv, RELAY: { idFromName: (n) => n, get: () => ({ fetch: (input, init) => relay.fetch(new Request(input, init)) }) },
+    HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456",
+    FOURAI_TOKEN_CHATGPT: "agent-chatgpt-1", FOURAI_TOKEN_GEMINI: "agent-gemini-1",
+    FOURAI_TOKEN_CLAUDE: "agent-claude-1", FOURAI_TOKEN_PICKLE: "agent-pickle-1",
+    FOURAI_TOKEN_MUSE: "agent-muse-1", CHATROOM_KEY: CK,
+  };
+  const get = (pth, hdr = {}) => worker.fetch(new Request(base + pth, { headers: hdr }), cenv);
+  const post = (pth, body, hdr = {}) => worker.fetch(new Request(base + pth, { method: "POST",
+    headers: { "content-type": "application/json", ...hdr }, body: JSON.stringify(body) }), cenv);
+
+  // ① 게이트 HTML — fragment #cr= 서명 토큰을 읽어 자동 입장 · 원문 키를 저장/해시에 넣지 않는다
+  let rr = await get("/chatroom/?space=muse");
+  let tx = await rr.text();
+  check("T319 게이트 HTML — #cr fragment 파싱·토큰 형식 검증·저장(원문 키 저장 금지)·부모 postMessage·자동 입장",
+    rr.status === 200 && tx.includes('id="gateForm"') &&
+    tx.includes("fromHash()") && tx.includes("#cr=") && tx.includes("okTok(") &&
+    tx.includes('if(!okTok(t))return') && tx.includes('type==="chatroom-token"') &&
+    tx.includes("fromHash()") && tx.includes("enter(saved,true)") &&
+    !tx.includes('save(qk)') && !tx.includes("location.replace(\"/chatroom/?k=\"") && !tx.includes(CK),
+    tx.slice(0, 200));
+
+  check("T319 게이트 HTML 스크립트 문법 정상(new Function)", scriptsOf(tx).length > 0 && scriptsOf(tx).every((c) => syntaxOk(c) === true), scriptsOf(tx).map(syntaxOk).join(" | ").slice(0, 200));
+
+  // ② ?k= 로 들어오면 HTML 안에 서명 토큰(CR_T)을 심는다 — 키 원문 아님
+  rr = await get("/chatroom/?k=" + encodeURIComponent(CK) + "&space=muse");
+  tx = await rr.text();
+  const TOK = tokFromHtml(tx);
+  const sc = rr.headers.getSetCookie ? rr.headers.getSetCookie().join(" | ") : (rr.headers.get("set-cookie") || "");
+  check("T319 ?k= HTML — CR_T 는 v1.<만료>.<32hex> 서명 토큰 · 키 원문 없음 · 응답 어디에도 CK 원문 없음",
+    rr.status === 200 && tx.includes('id="people"') && isTok(TOK) && TOK !== CK && !TOK.includes(CK) &&
+    !tx.includes(CK) && !sc.includes(CK), TOK);
+  const nowS = Math.floor(Date.now() / 1000);
+  const expS = Number(TOK.split(".")[1] || 0);
+  check("T319 토큰 만료는 지금부터 약 180일 뒤(15552000초)", expS > nowS + 15552000 - 600 && expS <= nowS + 15552000 + 60, `${expS - nowS}`);
+  check("T319 부트스트랩 — #cr 저장·주소에 #cr 추가(replaceState) · 부모 postMessage · ?k 제거 · fetch 래퍼 유지",
+    tx.includes('var CR_T="' + TOK + '"') && tx.includes("fromHash()") && tx.includes('history.replaceState(null,"",location.pathname+location.search+"#cr="+CR_T)') &&
+    tx.includes('window.parent.postMessage({type:"chatroom-token",token:CR_T},"*")') &&
+    tx.includes('searchParams.delete("k")') && tx.includes('var K="cr_token",S="muse"') &&
+    tx.includes('window.fetch=function') && tx.includes('h.set("Authorization","Bearer "+t)') &&
+    tx.includes('h.set("X-Chatroom-Space",S)') && tx.includes('ai_hub_target_v3_reset') &&
+    !tx.includes('save(qk)') && !tx.includes(CK), tx.slice(0, 200));
+
+  check("T319 단톡방 부트스트랩 스크립트 문법 정상(new Function)", scriptsOf(tx).length > 0 && scriptsOf(tx).every((c) => syntaxOk(c) === true), scriptsOf(tx).map(syntaxOk).join(" | ").slice(0, 200));
+
+  // ③ 같은 시각이면 같은 토큰(결정적) — 페이지를 열 때마다 새로 발급해도 하루 안엔 동일
+  rr = await get("/chatroom/?k=" + encodeURIComponent(CK));
+  const TOK2 = tokFromHtml(await rr.text());
+  check("T319 같은 만료 시각이면 같은 토큰(결정적)", TOK2 === TOK || Math.abs(Number(TOK2.split(".")[1]) - expS) <= 2, `${TOK2} vs ${TOK}`);
+
+  // ④ 쿠키 없이 서명 토큰 Bearer 만으로 HTML·api/load·api/feed·api/send·/chatroom/source 통과
+  const tb = { authorization: "Bearer " + TOK };
+  rr = await get("/chatroom/", tb);
+  tx = await rr.text();
+  check("T319 쿠키 없이 토큰 Bearer 로 단톡방 HTML 200 · 새 CR_T 주입 · CK 원문 없음", rr.status === 200 &&
+    tx.includes('id="people"') && isTok(tokFromHtml(tx)) && tx.includes('ai_hub_target_v3_reset') && !tx.includes(CK), tx.slice(0, 120));
+  rr = await get("/chatroom/api/load", tb);
+  let j = await rr.json();
+  check("T319 토큰 Bearer 로 api/load 200 · 5명 · feed", rr.status === 200 && j.ok === true && j.people.length === 5 && Array.isArray(j.feed));
+  rr = await get("/chatroom/api/feed", tb);
+  check("T319 토큰 Bearer 로 api/feed 200 · ETag", rr.status === 200 && /^W\/"[0-9a-f]{20}"$/.test(rr.headers.get("etag") || ""));
+  rr = await get("/chatroom/source", tb);
+  check("T319 토큰 Bearer 로 /chatroom/source 200", rr.status === 200);
+  rr = await post("/chatroom/api/send", { text: "토큰 전송", target: "pickle", dry_run: true }, tb);
+  j = await rr.json();
+  check("T319 토큰 Bearer 로 api/send dry_run 200 · 피클 공간", rr.status === 200 && j.ok === true && j.dry_run === true && j.space === "pickle");
+  rr = await post("/chatroom/api/send", { text: "토큰 뮤즈", target: "muse" }, { ...tb, "x-chatroom-space": "muse" });
+  j = await rr.json();
+  check("T319 토큰 Bearer + X-Chatroom-Space: muse → 200 · by=muse", rr.status === 200 && j.ok === true && j.space === "muse" && j.agent === "muse");
+  rr = await get("/chatroom/api/load", { "x-chatroom-token": TOK });
+  check("T319 X-Chatroom-Token 헤더도 토큰 인증 통과", rr.status === 200);
+  rr = await get("/chatroom/api/load", { "x-chatroom-key": TOK });
+  check("T319 X-Chatroom-Key 헤더에 토큰도 통과", rr.status === 200);
+
+  // ⑤ 변조·다른 서명·만료 토큰은 401
+  const parts = TOK.split(".");
+  const badSig = parts[0] + "." + parts[1] + "." + (parts[2].slice(0, -1) + (parts[2].endsWith("0") ? "1" : "0"));
+  rr = await get("/chatroom/api/load", { authorization: "Bearer " + badSig });
+  check("T319 서명 1글자 변조 토큰 401", rr.status === 401);
+  rr = await get("/chatroom/api/load", { authorization: "Bearer v1.1000000000." + parts[2] });
+  check("T319 만료 시각 지난(과거) 토큰 401", rr.status === 401);
+  rr = await get("/chatroom/api/load", { authorization: "Bearer " + CK + "-x" });
+  check("T319 틀린 원문 키 401", rr.status === 401);
+  rr = await get("/chatroom/api/send", { authorization: "Bearer " + TOK });
+  check("T319 토큰으로 POST 아닌 api/send 는 405(인증은 통과)", rr.status === 405);
+
+  // ⑥ 쿠키로 들어온 클라이언트 HTML 에도 CR_T 를 심는다(슬라이딩 갱신)
+  const authCookie = (sc.match(/cr_auth=([^;]+)/) || [])[1] || "";
+  check("T319 cr_auth 쿠키 발급(값은 키 원문 아님)", authCookie.length >= 16 && authCookie !== CK && !authCookie.includes(CK));
+  rr = await get("/chatroom/?space=muse", { cookie: "cr_auth=" + authCookie });
+  tx = await rr.text();
+  check("T319 쿠키로 들어와도 HTML 에 CR_T 주입 → 주소 #cr= 로 옮겨 저장소가 비워져도 유지", rr.status === 200 &&
+    tx.includes('id="people"') && isTok(tokFromHtml(tx)) && tx.includes("#cr=") && !tx.includes(CK));
+
+  // ⑦ 180일 지나면(Date.now 이동) 토큰 401
+  const realNow = Date.now;
+  Date.now = () => realNow() + (15552000 + 5) * 1000;
+  try { rr = await get("/chatroom/api/load", tb); } finally { Date.now = realNow; }
+  check("T319 180일 지난 토큰 401", rr.status === 401);
+
+  // ⑧ 어떤 응답에도 CHATROOM_KEY 원문은 없다
+  const feedTx = await (await get("/chatroom/api/feed", tb)).text();
+  check("T319 응답 본문·토큰에 CHATROOM_KEY 원문 없음", [tx, feedTx, TOK, TOK2].every((x) => !String(x).includes(CK)));
+}
+
 // 19) T327 — KV 무료 쓰기 1,000/일 초과(1045/900) → h1·h2 node_silent. 텔레메트리 키는 DO SQLite 원본 · 한도 초과 시 DO 대신 저장
 {
   function makeDoState() {

@@ -5835,6 +5835,22 @@ function crEtagMatch(inm, etag) {
 async function crCookieVal(key) {
   return (await crSha1Hex("pickle-chatroom-v1|" + String(key) + "|cookie")).slice(0, 32);
 }
+// T319: 앱 재실행·공간 갱신으로 localStorage·쿠키가 비워져도 자동 입장 유지 — 키 원문 없는 서명 토큰(URL fragment #cr=… / Bearer).
+//   형식 v1.<만료 unix초>.<서명 32hex>. CHATROOM_KEY 로 서명해 키 원문과 무관하고, 페이지를 열 때마다 180일로 갱신한다.
+const CR_TOKEN_TTL_S = 15552000;
+const CR_TOKEN_RE = /^v1\.(\d{9,12})\.([0-9a-f]{32})$/;
+async function crIssueToken(key, exp) {
+  const e = Number(exp) || (nowSec() + CR_TOKEN_TTL_S);
+  const sig = (await crSha1Hex("pickle-chatroom-token-v1|" + String(key) + "|" + e)).slice(0, 32);
+  return "v1." + e + "." + sig;
+}
+async function crVerifyToken(token, key) {
+  const s = String(token || "").trim();
+  const m = CR_TOKEN_RE.exec(s);
+  if (!m || !key) return false;
+  if (!(Number(m[1]) > nowSec())) return false;
+  return safeEqual(s, await crIssueToken(key, Number(m[1])));
+}
 // T275: 뮤즈 iOS 앱 Webview(서드파티/샌드박스 쿠키 차단) 대응 — 쿠키는 SameSite=None; Secure 로 심고,
 //       쿠키가 막히는 곳은 localStorage cr_token + Authorization: Bearer 헤더로 통과한다.
 function crAuthCookie(ck) {
@@ -5852,8 +5868,14 @@ function crParseCookies(header) {
 async function crAuthed(request, env) {
   const key = String(env.CHATROOM_KEY || "");
   if (!key) return false;
-  if (tokenOk(request.headers.get("authorization") || "", key)) return true;
-  if (tokenOk("Bearer " + (request.headers.get("x-chatroom-key") || ""), key)) return true;
+  // T319: Authorization: Bearer <키 원문 또는 서명 토큰> · X-Chatroom-Key/Token · 쿠키 cr_auth
+  const auth = String(request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+  const alt = String(request.headers.get("x-chatroom-key") || request.headers.get("x-chatroom-token") || "").trim();
+  for (const t of [auth, alt]) {
+    if (!t) continue;
+    if (tokenOk("Bearer " + t, key)) return true;
+    if (await crVerifyToken(t, key)) return true;
+  }
   const ck = crParseCookies(request.headers.get("cookie") || "")["cr_auth"] || "";
   if (ck) {
     const want = await crCookieVal(key);
@@ -5881,21 +5903,24 @@ function crGateHtml(error) {
     + `function clearErr(){if(errEl){errEl.hidden=true;errEl.textContent="";}}`
     + `function ls(){try{return window.localStorage}catch(e){return null}}`
     + `function ss(){try{return window.sessionStorage}catch(e){return null}}`
-    + `function save(t){if(!t)return;try{ls()&&ls().setItem(K,t)}catch(e){}try{ss()&&ss().setItem(K,t)}catch(e){}try{window.__crToken=t}catch(e){}try{window.name="cr_token="+t}catch(e){}}`
+    + `function okTok(t){return /^v1\\.\\d{9,12}\\.[0-9a-f]{32}$/.test(String(t||""));}`
+    + `function fromHash(){try{var m=String(location.hash||"").match(/(?:^#|&)cr=([^&]+)/);return m?decodeURIComponent(m[1]):"";}catch(e){return "";}}`
+    + `function save(t){if(!okTok(t))return;try{ls()&&ls().setItem(K,t)}catch(e){}try{ss()&&ss().setItem(K,t)}catch(e){}try{window.__crToken=t}catch(e){}try{window.name="cr_token="+t}catch(e){}}`
     + `function load(){var t="";try{t=(ls()&&ls().getItem(K))||(ss()&&ss().getItem(K))||""}catch(e){}if(!t){try{t=window.__crToken||""}catch(e){}}if(!t){try{if(String(window.name||"").indexOf("cr_token=")===0)t=window.name.slice(9)}catch(e){}}return t||"";}`
-    + `function forget(){try{ls()&&ls().removeItem(K)}catch(e){}try{ss()&&ss().removeItem(K)}catch(e){}try{window.__crToken=""}catch(e){}try{window.name=""}catch(e){}}`
+    + `function forget(){try{ls()&&ls().removeItem(K)}catch(e){}try{ss()&&ss().removeItem(K)}catch(e){}try{window.__crToken=""}catch(e){}try{window.name=""}catch(e){}try{if(/[#&]cr=/.test(String(location.hash||"")))history.replaceState(null,"",location.pathname+location.search);}catch(e){}}`
     + `function targetUrl(){return "/chatroom/"+(space?("?space="+encodeURIComponent(space)):"");}`
     + `function fail(e,auto){btn.disabled=false;if(e&&e.status===401){if(auto){forget();return;}showErr("키가 틀렸어. 다시 확인해 줘.");}else if(e&&e.status===503){showErr("접근 키가 아직 설정되지 않았어.");}else{showErr("연결에 문제가 있어. 잠시 뒤 다시 시도해 줘.");}try{inp.focus();}catch(x){}}`
     + `function enter(k,auto){clearErr();btn.disabled=true;`
     + `var h={"Authorization":"Bearer "+k,"Accept":"application/json"};`
     + `var p;try{p=fetch("/chatroom/api/load",{headers:h,cache:"no-store"});}catch(e){btn.disabled=false;showErr("연결에 문제가 있어. 잠시 뒤 다시 시도해 줘.");return;}`
     + `p.then(function(r){if(r.status!==200){var e=new Error("http");e.status=r.status;throw e;}return r.json();})`
-    + `.then(function(j){if(!j||j.ok===false){var e=new Error("bad");e.status=401;throw e;}save(k);return fetch(targetUrl(),{headers:{"Authorization":"Bearer "+k,"Accept":"text/html"},cache:"no-store"});})`
+    + `.then(function(j){if(!j||j.ok===false){var e=new Error("bad");e.status=401;throw e;}if(okTok(k))save(k);return fetch(targetUrl(),{headers:{"Authorization":"Bearer "+k,"Accept":"text/html"},cache:"no-store"});})`
     + `.then(function(r){if(!r.ok){var e=new Error("html");e.status=r.status;throw e;}return r.text();})`
-    + `.then(function(html){if(!html||html.indexOf('id="people"')<0)throw new Error("bad html");var ok=false;try{document.open();document.write(html);document.close();ok=!!document.getElementById("people");}catch(e){}if(!ok){location.replace("/chatroom/?k="+encodeURIComponent(k)+(space?("&space="+encodeURIComponent(space)):""));}})`
+    + `.then(function(html){if(!html||html.indexOf('id="people"')<0)throw new Error("bad html");var ok=false;try{document.open();document.write(html);document.close();ok=!!document.getElementById("people");}catch(e){}if(!ok){var mt=html.match(/CR_T="(v1\\.[0-9]{9,12}\\.[0-9a-f]{32})"/);if(mt&&okTok(mt[1])){save(mt[1]);location.replace(targetUrl()+"#cr="+encodeURIComponent(mt[1]));}else{btn.disabled=false;showErr("연결에 문제가 있어. 잠시 뒤 다시 시도해 줘.");}}})`
     + `.catch(function(e){fail(e,auto);});}`
     + `form.addEventListener("submit",function(ev){ev.preventDefault();var k=(inp.value||"").trim();if(!k){showErr("접근 키를 넣어 줘.");try{inp.focus();}catch(e){}return;}enter(k,false);});`
-    + `var saved=load();if(saved){inp.value=saved;enter(saved,true);}`
+    + `window.addEventListener("message",function(ev){try{var d=ev&&ev.data;if(d&&d.type==="chatroom-token"&&okTok(d.token)&&!btn.disabled){inp.value=d.token;enter(d.token,true);}}catch(e){}});`
+    + `var saved=load(),ht=fromHash();if(!saved&&okTok(ht)){saved=ht;save(ht);}if(saved){inp.value=saved;enter(saved,true);}`
     + `})();`;
   return `<!doctype html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -6221,22 +6246,32 @@ function crSpaceOf(url, request) {
 function crSpaceCookie(space) {
   return `cr_space=${space === "muse" ? "muse" : "pickle"}; Path=/chatroom; Max-Age=15552000; Secure; SameSite=None`;
 }
-function crInjectBoot(html, space) {
+function crInjectBoot(html, space, token) {
   // HTML 원본은 mini-apps/ai-hub-chatroom/index.html 그대로 두고, 서빙할 때만 부트스트랩을 주입한다.
   //  · 기본 대상은 양쪽 공간 모두 '모두'(all) — 공간으로 기본 대상을 덮어쓰지 않는다(T288).
   //    예전 부트스트랩이 sessionStorage 에 심어 둔 muse/pickle 값만 한 번 되돌린다.
-  //  · URL 에 ?k=... 가 있으면 cr_token(localStorage·sessionStorage)에 저장하고 주소에서 ?k= 를 지운다.
-  //  · window.fetch 를 감싸 /chatroom/api/* 요청에 Authorization: Bearer <cr_token> 과
+  //  · T275: URL 에 ?k=... 가 있으면 주소에서 ?k= 를 지운다(키 원문은 저장·해시에 남기지 않는다).
+  //  · T319: 서버가 인증된 HTML 에만 실어 보내는 서명 토큰(CR_T, 키 원문 아님)을 저장하고 주소 fragment(#cr=…)에 적는다.
+  //    앱 재실행·공간 갱신으로 localStorage·쿠키가 비어도 fragment 만 남으면 자동 입장한다(게이트가 #cr 을 읽어 검증).
+  //    iframe(뮤즈 공간 래퍼)에는 postMessage({type:"chatroom-token",token}) 로 알려 부모가 보관·재전달하게 한다.
+  //  · window.fetch 를 감싸 /chatroom/api/* 요청에 Authorization: Bearer <토큰> 과
   //    X-Chatroom-Space 를 자동으로 붙인다 — 쿠키가 막힌 뮤즈 앱 Webview 에서도 API 가 통과한다.
   //    (이 주입은 Worker /chatroom/ 서빙에만 있다 — 피클 미니앱 HTML 은 그대로다.)
   const sp = space === "muse" ? "muse" : "pickle";
+  const tok = CR_TOKEN_RE.test(String(token || "")) ? String(token) : "";
   const boot = `<script>(function(){`
     + `var K="cr_token",S=${JSON.stringify(sp)};`
     + `function ls(){try{return window.localStorage}catch(e){return null}}`
     + `function ss(){try{return window.sessionStorage}catch(e){return null}}`
-    + `function save(t){if(!t)return;try{ls()&&ls().setItem(K,t)}catch(e){}try{ss()&&ss().setItem(K,t)}catch(e){}try{window.__crToken=t}catch(e){}try{window.name="cr_token="+t}catch(e){}}`
+    + `function okTok(t){return /^v1\\.\\d{9,12}\\.[0-9a-f]{32}$/.test(String(t||""));}`
+    + `function fromHash(){try{var m=String(location.hash||"").match(/(?:^#|&)cr=([^&]+)/);return m?decodeURIComponent(m[1]):"";}catch(e){return "";}}`
+    + `function save(t){if(!okTok(t))return;try{ls()&&ls().setItem(K,t)}catch(e){}try{ss()&&ss().setItem(K,t)}catch(e){}try{window.__crToken=t}catch(e){}try{window.name="cr_token="+t}catch(e){}}`
     + `function load(){var t="";try{t=(ls()&&ls().getItem(K))||(ss()&&ss().getItem(K))||""}catch(e){}if(!t){try{t=window.__crToken||""}catch(e){}}if(!t){try{if(String(window.name||"").indexOf("cr_token=")===0)t=window.name.slice(9)}catch(e){}}return t||"";}`
-    + `try{var u=new URL(location.href),qk=u.searchParams.get("k");if(qk){save(qk);u.searchParams.delete("k");var qs=u.searchParams.toString();try{history.replaceState(null,"",u.pathname+(qs?"?"+qs:"")+u.hash)}catch(e){}}}catch(e){}`
+    + `var HT=fromHash();if(okTok(HT))save(HT);`
+    + `var CR_T=${JSON.stringify(tok)};`
+    + `try{var u=new URL(location.href),qk=u.searchParams.get("k");if(qk){u.searchParams.delete("k");var qs=u.searchParams.toString();try{history.replaceState(null,"",u.pathname+(qs?"?"+qs:"")+u.hash)}catch(e){}}}catch(e){}`
+    + `if(okTok(CR_T)){save(CR_T);try{if(fromHash()!==CR_T)history.replaceState(null,"",location.pathname+location.search+"#cr="+CR_T);}catch(e){}try{if(window.parent&&window.parent!==window)window.parent.postMessage({type:"chatroom-token",token:CR_T},"*");}catch(e){}}`
+    + `window.addEventListener("message",function(ev){try{var d=ev&&ev.data;if(d&&d.type==="chatroom-token"&&okTok(d.token)&&d.token!==CR_T)save(d.token);}catch(e){}});`
     + `/* T288: 기본 대상은 양쪽 공간 모두 '모두'(all) — 공간으로 기본 대상을 덮어쓰지 않는다(주입 없음 → index.html 기본값 all). 예전 부트스트랩이 심은 muse/pickle 은 한 번만 되돌린다. */`
     + `try{if(!sessionStorage.getItem("ai_hub_target_v3_reset")){sessionStorage.setItem("ai_hub_target_v3_reset","1");var tv=sessionStorage.getItem("ai_hub_target_v2");if(tv==="muse"||tv==="pickle")sessionStorage.setItem("ai_hub_target_v2","all");}}catch(e){}`
     + `var of=window.fetch;if(of){window.fetch=function(i,init){try{var t=load(),a=null;try{a=new URL(typeof i==="string"?i:(i&&i.url)||"",location.href)}catch(e){}`
@@ -6304,7 +6339,7 @@ async function handleChatroom(request, env, ctx, url) {
         const ck = await crCookieVal(key);
         const cookies = [crAuthCookie(ck)];
         if (qSpace) cookies.push(crSpaceCookie(qSpace));
-        return crHtmlRes(crInjectBoot(CHATROOM_HTML, space), 200, cookies);
+        return crHtmlRes(crInjectBoot(CHATROOM_HTML, space, await crIssueToken(key)), 200, cookies);
       }
       return crHtmlRes(crGateHtml("키가 틀렸어. 다시 확인해 줘."), 200);
     }
@@ -6314,7 +6349,7 @@ async function handleChatroom(request, env, ctx, url) {
     if (qSpace) cookies.push(crSpaceCookie(qSpace));
     const ck = await crCookieVal(key);
     cookies.push(crAuthCookie(ck));
-    return crHtmlRes(crInjectBoot(CHATROOM_HTML, space), 200, cookies);
+    return crHtmlRes(crInjectBoot(CHATROOM_HTML, space, await crIssueToken(key)), 200, cookies);
   }
   return json({ error: "not_found" }, 404);
 }
