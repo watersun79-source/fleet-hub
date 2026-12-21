@@ -1,0 +1,46 @@
+# pickle-fleet-hub 자동 배포 (main push: worker/·deploy/ 변경) — 시크릿 CF_API_TOKEN 필요(저장소 Settings→Secrets→Actions)
+name: Deploy Worker
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "worker/**"
+      - "deploy/cf_deploy.py"
+      - "deploy/sync_chatroom.py"
+      - "deploy/test_cf_deploy.py"
+      - ".github/workflows/deploy-worker.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: 사전 점검
+        run: |
+          node --check worker/src/index.js
+          python3 deploy/test_cf_deploy.py
+      - name: 배포 (cf_deploy.py --code-only)
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: |
+          test -n "$CF_API_TOKEN" || { echo "::error::시크릿 CF_API_TOKEN 없음"; exit 1; }
+          python3 deploy/cf_deploy.py --code-only
+      - name: 배포 뒤 확인
+        run: |
+          for i in 1 2 3 4 5 6; do
+            c=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' https://pickle-fleet-hub.watersun79.workers.dev/health || true)
+            if [ "$c" = "200" ]; then echo "/health 200 OK"; exit 0; fi
+            echo "대기 ($i/6) /health=$c"; sleep 5
+          done
+          echo "::error::/health 200 아님"; exit 1
