@@ -2069,6 +2069,174 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   hub.stopTimer();
 }
 
+// 16-WS) WebSocket Hibernation 경로 — /ai/events/ws · ping→pong · publish 가 SSE·WS 양쪽으로 · last_id 메꾸기 · hibernation 뒤 복원
+{
+  class WsFake {
+    constructor() { this.att = null; this.sent = []; this.closed = false; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att; }
+    send(s) { if (this.closed) throw new Error("closed"); this.sent.push(s); }
+    close(code, reason) { this.closed = true; this.closeCode = code; this.closeReason = reason; }
+  }
+  function wsState() {
+    const m = new Map();
+    const sockets = [];
+    return {
+      _m: m, _sockets: sockets,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+      },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); },
+      getWebSockets() { return sockets.filter((w) => !w.closed); },
+      setWebSocketAutoResponse(p) { this._auto = p; },
+    };
+  }
+  const st = wsState();
+  const hub = new FleetEventHub(st, { EVENTS_PING_MS: "1000" });
+  const relayWs = new BrowserRelay(wsState(), {});
+  const senv = { ...fenv, FLEET_KV: makeKV(),
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => relayWs.fetch(new Request(i, init)) }) },
+    EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hub.fetch(new Request(i, init)) }) } };
+  const pending = [];
+  const sctx = { waitUntil: (p) => { pending.push(p); } };
+  const drain = async () => { const all = pending.splice(0); await Promise.all(all.map((p) => p.catch(() => null))); };
+
+  // 16-WS-1) 업그레이드 헤더가 없으면 426 — SSE 와 같은 주소는 그대로 SSE 로 간다
+  r = await worker.fetch(new Request(base + "/4ai/events/ws?slot=ws1"), senv, sctx);
+  j = await r.json();
+  check("WS: 업그레이드 없으면 426 websocket_only", r.status === 426 && j.error === "websocket_only", `${r.status} ${JSON.stringify(j)}`);
+
+  // 16-WS-2) EVENTS 바인딩 없으면 503
+  r = await worker.fetch(new Request(base + "/4ai/events/ws?slot=ws1", { headers: { upgrade: "websocket" } }), fenv, sctx);
+  j = await r.json();
+  check("WS: EVENTS 없으면 503 events_not_deployed", r.status === 503 && j.error === "events_not_deployed", `${r.status} ${JSON.stringify(j)}`);
+
+  // Node 는 101 응답과 WebSocketPair 가 없어 그 자리만 흉내 낸다(DO 코드는 그대로 돈다)
+  const RealResponse = globalThis.Response;
+  const hadPair = Object.prototype.hasOwnProperty.call(globalThis, "WebSocketPair");
+  const RealPair = globalThis.WebSocketPair;
+  class NodeResponse101 extends RealResponse {
+    constructor(body, init) {
+      if (init && Number(init.status) === 101) {
+        super(null, { headers: init.headers || {} });
+        this._wsStatus = 101;
+        this.webSocket = init.webSocket || null;
+      } else super(body, init);
+    }
+    get status() { return this._wsStatus || super.status; }
+  }
+  globalThis.Response = NodeResponse101;
+  globalThis.WebSocketPair = class {
+    constructor() { this[0] = { side: "client" }; this[1] = new WsFake(); this[1].side = "server"; }
+  };
+  try {
+    // 16-WS-3) worker.fetch(/ai/events/ws) → DO acceptWebSocket · 101 · 첫 마디 hello(SSE 와 같은 rev)
+    r = await worker.fetch(new Request(base + "/ai/events/ws?slot=ws1", { headers: { upgrade: "websocket" } }), senv, sctx);
+    check("WS: 업그레이드 101 + webSocket", r.status === 101 && !!r.webSocket, `${r.status}`);
+    const server = st._sockets[st._sockets.length - 1];
+    check("WS: acceptWebSocket 으로 넘겼다(태그=slot) · 첨부(slot·since)", !!server && server.tags && server.tags[0] === "ws1" &&
+      server.att && server.att.slot === "ws1" && server.att.since > 0, JSON.stringify(server && server.att));
+    check("WS: 첫 마디 event: hello (SSE 와 같은 모양)", server.sent.length === 1 && server.sent[0].startsWith("event: hello\ndata: ") &&
+      server.sent[0].endsWith("\n\n"), JSON.stringify(server.sent).slice(0, 160));
+    const wsHello = JSON.parse(server.sent[0].split("data: ")[1].trim());
+    const revNow = await (await worker.fetch(new Request(base + "/4ai/glance/rev"), senv, sctx)).json();
+    check("WS: hello rev = /4ai/glance/rev rev", typeof wsHello.rev === "string" && wsHello.rev === revNow.rev, `${wsHello.rev} vs ${revNow.rev}`);
+
+    // 16-WS-4) ping → pong (자동 응답이 없을 때 webSocketMessage 폴백) · hello JSON 은 첨부 갱신
+    await hub.webSocketMessage(server, "ping");
+    check("WS: ping → pong", server.sent.includes("pong"), JSON.stringify(server.sent.slice(-2)));
+    await hub.webSocketMessage(server, JSON.stringify({ type: "hello", slot: "ws2" }));
+    check("WS: {type:hello} 가 slot 갱신", server.att.slot === "ws2", JSON.stringify(server.att));
+
+    // 16-WS-5) 판 쓰기 publish 가 WS 소켓으로도 같은 글(SSE 한 덩이)을 보낸다
+    r = await worker.fetch(new Request(base + "/4ai/board", { method: "POST", headers: { authorization: "Bearer " + fenv.FOURAI_TOKEN_PICKLE },
+      body: JSON.stringify({ action: "add", title: "WS Hibernation 실측", owner: "pickle", state: "doing" }) }), senv, sctx);
+    j = await r.json();
+    await drain();
+    check("WS: 판 쓰기 200", r.status === 200 && j.ok === true, JSON.stringify(j));
+    const wsUpd = server.sent.find((s) => s.includes("event: update"));
+    const wsUpdData = wsUpd ? JSON.parse(/data: (.+)\n/.exec(wsUpd)[1]) : null;
+    check("WS: publish → 소켓에 event: update (board·id·owner·state·rev)", !!wsUpdData && wsUpdData.type === "board" && wsUpdData.id === j.id &&
+      wsUpdData.owner === "pickle" && wsUpdData.state === "doing" && typeof wsUpdData.rev === "string", wsUpd ? wsUpd.slice(0, 200) : "none");
+    const wsEvId = Number((/id: (\d+)\nevent: update/.exec(wsUpd || "") || [])[1] || 0);
+    check("WS: update id 가 숫자", wsEvId > 0, String(wsEvId));
+
+    // 16-WS-6) SSE 연결도 같은 publish 를 그대로 받는다(공존)
+    const sres = await worker.fetch(new Request(base + "/4ai/events?slot=sse-side"), senv, sctx);
+    const dec = new TextDecoder();
+    const sbox = { buf: "" };
+    const srd = sres.body.getReader();
+    (async () => { try { for (;;) { const x = await srd.read(); if (x.done) break; sbox.buf += dec.decode(x.value, { stream: true }); } } catch (_) { /* 닫힘 */ } })();
+    for (let t0 = Date.now(); !sbox.buf.includes("event: hello") && Date.now() - t0 < 2000;) await new Promise((rr) => setTimeout(rr, 10));
+    r = await worker.fetch(new Request(base + "/memory/note", { method: "POST", headers: { authorization: "Bearer " + fenv.FOURAI_TOKEN_PICKLE },
+      body: JSON.stringify({ text: "WS·SSE 공존", type: "note" }) }), senv, sctx);
+    await drain();
+    for (let t0 = Date.now(); !sbox.buf.includes('"type":"note"') && Date.now() - t0 < 2000;) await new Promise((rr) => setTimeout(rr, 10));
+    check("WS+SSE: 같은 publish 가 양쪽 모두 도착", server.sent.some((s) => s.includes('"type":"note"')) && sbox.buf.includes('"type":"note"'), sbox.buf.slice(-160));
+    for (const id of [...hub.clients.keys()]) hub.drop(id, "test");
+    hub.stopTimer();
+
+    // 16-WS-7) stats — ws_clients · ws_labels · SSE clients 는 따로
+    r = await worker.fetch(new Request(base + "/4ai/events?stats=1"), senv, sctx);
+    j = await r.json();
+    check("WS: stats ws_clients 1 · ws_labels ws2 · clients 0", j.ok === true && j.ws_clients === 1 && j.clients === 0 &&
+      (j.ws_labels || []).includes("ws2") && j.total_clients === 1, JSON.stringify(j));
+
+    // 16-WS-8) {type:resume, last_id} 메꾸기
+    const sentBefore = server.sent.length;
+    await hub.webSocketMessage(server, JSON.stringify({ type: "resume", last_id: wsEvId - 100000 }));
+    const replayed = server.sent.slice(sentBefore).filter((s) => s.includes("event: update"));
+    check("WS: resume last_id → 끊긴 사이 이벤트를 메꾼다", replayed.length >= 2 && replayed.some((s) => s.includes('"type":"note"')),
+      JSON.stringify(replayed.map((s) => s.slice(0, 40))));
+
+    // 16-WS-9) ?last_id= 로 붙으면 연결하자마자 메꾸기(hello 다음)
+    const before = st._sockets.length;
+    r = await worker.fetch(new Request(base + "/4ai/events/ws?slot=ws3&last_id=" + (wsEvId - 100000), { headers: { upgrade: "websocket" } }), senv, sctx);
+    const server3 = st._sockets[st._sockets.length - 1];
+    check("WS: ?last_id= 연결 직후 hello → 메꾸기 순서", st._sockets.length === before + 1 && server3.sent[0].startsWith("event: hello") &&
+      server3.sent.some((s) => s.includes("event: update")), JSON.stringify(server3.sent.map((s) => s.slice(0, 30))));
+
+    // 16-WS-10) hibernation 흉내 — 메모리가 비워진 새 인스턴스가 같은 저장소에서 n · recent 를 되살린다
+    const stPersist = st._m.get("ev:state");
+    check("WS: publish 마다 ev:state 저장(n·recent)", !!stPersist && stPersist.n >= wsEvId && Array.isArray(stPersist.recent) && stPersist.recent.length > 0,
+      JSON.stringify(stPersist && { n: stPersist.n, recent: stPersist.recent.length }));
+    const hub2 = new FleetEventHub(st, { EVENTS_PING_MS: "1000" });
+    r = await worker.fetch(new Request(base + "/4ai/events?stats=1"), { ...senv,
+      EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hub2.fetch(new Request(i, init)) }) } }, sctx);
+    j = await r.json();
+    check("WS: 새 인스턴스(잠에서 깸)도 소켓·최근 이벤트를 안다", j.ok === true && j.ws_clients >= 2 && j.last_id === stPersist.n, JSON.stringify(j));
+    const rep = await hub2.publish({ type: "note", text: "after wake", agent: "pickle" });
+    check("WS: 새 인스턴스 publish id 가 저장된 n 다음 값", rep.ok === true && rep.id > stPersist.n && rep.ws >= 2, JSON.stringify(rep));
+
+    // 16-WS-11) 소켓이 닫히면 getWebSockets 에서 빠진다 · webSocketClose/Error 는 조용히 닫는다
+    server.close(1000, "bye");
+    check("WS: 닫힌 소켓은 목록에서 빠진다", st.getWebSockets().every((w) => w !== server));
+    const quiet = new WsFake();
+    await hub2.webSocketClose(quiet);
+    await hub2.webSocketError(quiet);
+    check("WS: webSocketClose · webSocketError 처리", quiet.closed === true);
+
+    // 16-WS-12) 같은 주소(/ai/events) + Upgrade: websocket 도 WS 로 간다(SSE 클라이언트는 그대로 SSE)
+    const nSock = st._sockets.length;
+    r = await worker.fetch(new Request(base + "/ai/events?slot=wsx", { headers: { upgrade: "websocket" } }), senv, sctx);
+    check("WS: /ai/events + Upgrade → 101", r.status === 101 && st._sockets.length === nSock + 1 && st._sockets[st._sockets.length - 1].tags[0] === "wsx", `${r.status}`);
+
+    // 16-WS-13) 연결 상한 — SSE·WS 합계가 EVENTS_MAX_CLIENTS 면 가장 오래된 WS 소켓을 1012 로 내보낸다
+    const st3 = wsState();
+    for (let i = 0; i < 64; i++) { const w = new WsFake(); w.serializeAttachment({ slot: "s" + i, since: 1000 + i }); st3.acceptWebSocket(w, ["s" + i]); }
+    const hub3 = new FleetEventHub(st3, {});
+    hub3.evictOldest();
+    check("WS: 상한이면 가장 오래된 소켓을 1012 replaced", st3._sockets[0].closed === true && st3._sockets[0].closeCode === 1012 && st3._sockets[63].closed === false,
+      `${st3._sockets[0].closeCode} ${st3._sockets[63].closed}`);
+  } finally {
+    globalThis.Response = RealResponse;
+    if (hadPair) globalThis.WebSocketPair = RealPair; else delete globalThis.WebSocketPair;
+  }
+}
+
 // 17) T228 — ④ 일시중단 pause 분리 표시 · ③ board ais 묵은 사본 교체 · KV 쓰기 절약 모드(DO 계수) · DO kvw
 {
   const H = (tok) => ({ authorization: `Bearer ${tok}`, "content-type": "application/json" });
