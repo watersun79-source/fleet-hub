@@ -5314,6 +5314,8 @@ function publishEvent(env, ctx, ev) {
 
 async function eventsResponse(request, env, ctx) {
   if (request.method !== "GET") return json({ ok: false, error: "use GET" }, 405);
+  // 같은 주소에 Upgrade: websocket 으로 들어오면 Hibernation WebSocket 경로로 넘긴다(SSE 클라이언트는 그대로).
+  if ((request.headers.get("upgrade") || "").toLowerCase() === "websocket") return eventsWsResponse(request, env);
   const stub = eventsStub(env);
   if (!stub) return json({ ok: false, error: "events_not_deployed",
     hint: "Durable Object EVENTS 바인딩이 없다 — 쓰기 폴링(/4ai/glance/rev)으로 돌아간다" }, 503);
@@ -5342,7 +5344,42 @@ async function eventsResponse(request, env, ctx) {
   return out;
 }
 
+// GET /4ai/events/ws (또는 /4ai/events + Upgrade: websocket) → FleetEventHub WebSocket Hibernation.
+// SSE 와 같은 이벤트(hello → update …, 같은 rev · sig · muse_changed)를 같은 글(`id/event/data` + 빈 줄)로 보낸다.
+// 클라이언트 → 서버: 글자 `ping` → `pong`(DO 를 깨우지 않는 자동 응답) · {"type":"resume","last_id":N} 로 메꾸기.
+// ?last_id= · Last-Event-ID 헤더 둘 다 받는다. 접근 규칙은 SSE 와 같은 공개 읽기(PUBLIC_READ).
+async function eventsWsResponse(request, env) {
+  if (request.method !== "GET") return json({ ok: false, error: "use GET" }, 405);
+  if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket") {
+    return json({ ok: false, error: "websocket_only", hint: "GET /ai/events/ws?slot=<name> (Upgrade: websocket)" }, 426);
+  }
+  const stub = eventsStub(env);
+  if (!stub) return json({ ok: false, error: "events_not_deployed",
+    hint: "Durable Object EVENTS 바인딩이 없다 — 쓰기 폴링(/4ai/glance/rev)으로 돌아간다" }, 503);
+  const url = new URL(request.url);
+  let snap = null;
+  try { snap = await revSnapshot(env); } catch (_) { snap = null; }
+  const b = (snap && snap.body) || {};
+  const hello = JSON.stringify({ ok: true, rev: (snap && snap.rev) || null, ts: nowSec(), level: b.level || null,
+    why: b.why || null, alerts: (b.alerts || []).slice(0, 3), hub: HUB_URL });
+  const q = new URLSearchParams({ hello });
+  const slot = String(url.searchParams.get("slot") || "").replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 24);
+  if (slot) q.set("slot", slot);
+  const last = String(request.headers.get("last-event-id") || url.searchParams.get("last_id") || "").slice(0, 24);
+  // 101 응답은 webSocket 속성이 붙어야 하므로 SSE 처럼 새 Response 로 감싸지 않고 그대로 돌려준다.
+  // 업그레이드 요청은 원래 request 를 이어받아 새 주소로만 바꿔 넘긴다(Upgrade · Sec-WebSocket-* 헤더 보존).
+  const out = new Request("https://events/ws?" + q.toString(), request);
+  if (last) { try { out.headers.set("last-event-id", last); } catch (_) { /* 헤더 고정 */ } }
+  return stub.fetch(out);
+}
+
 // ── FleetEventHub — 연결을 들고 있는 Durable Object 하나(이름 "main") ──
+// 2026-12-23: WebSocket Hibernation 경로(/ws)를 더했다. SSE(/stream)는 한 글자도 그대로다.
+//  · SSE 연결은 응답이 열려 있는 동안 DO 가 깨어 있어야 해서 24시간 duration 과금(11,000/13,000 GB-s).
+//  · WS 연결은 state.acceptWebSocket 으로 넘겨 두면 DO 가 잠들어(hibernation) 과금이 멈추고,
+//    publish · 클라이언트 메시지가 올 때만 깨어난다. `ping` → `pong` 은 DO 를 깨우지 않는다(자동 응답).
+//  · 잠든 사이 메모리(this.n · this.recent)는 사라지므로 ev:state 한 줄에 최근 이벤트를 저장했다가 첫 요청에 되살린다.
+//  · 보내는 프레임은 SSE 한 덩이와 같은 글(`id: …\nevent: …\ndata: …\n\n`) — 기존 SSE 파서를 그대로 쓴다.
 export class FleetEventHub {
   constructor(state, env) {
     this.state = state;
@@ -5351,12 +5388,19 @@ export class FleetEventHub {
     this.cid = 0;
     this.n = 0;            // 이벤트 번호(밀리초 기준 증가) — Last-Event-ID 메꾸기에 쓴다
     this.recent = [];
+    this.loaded = false;   // hibernation 뒤 저장소에서 n · recent 를 한 번만 읽는다
+    try {
+      if (typeof WebSocketRequestResponsePair !== "undefined" && state && typeof state.setWebSocketAutoResponse === "function") {
+        state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+      }
+    } catch (_) { /* 자동 응답이 없으면 webSocketMessage 가 pong 한다 */ }
   }
 
   async fetch(request) {
     const url = new URL(request.url);
     try {
       if (url.pathname === "/stream") return this.stream(request, url);
+      if (url.pathname === "/ws") return this.wsConnect(request, url);
       if (url.pathname === "/publish") {
         if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
         const raw = await request.text();
@@ -5364,17 +5408,82 @@ export class FleetEventHub {
         let body = null;
         try { body = JSON.parse(raw); } catch (_) { return json({ ok: false, error: "bad_json" }, 400); }
         if (!body || typeof body !== "object") return json({ ok: false, error: "bad_body" }, 400);
-        return json(this.publish(body));
+        return json(await this.publish(body));
       }
       if (url.pathname === "/stats") {
-        return json({ ok: true, clients: this.clients.size, recent: this.recent.length,
+        await this.ensureLoaded();
+        const ws = this.wsSocketInfo();
+        return json({ ok: true, clients: this.clients.size, ws_clients: ws.length, total_clients: this.clients.size + ws.length,
+          recent: this.recent.length,
           last_id: this.recent.length ? this.recent[this.recent.length - 1].n : null,
-          labels: [...this.clients.values()].map((c) => c.label).filter(Boolean).slice(0, 64) });
+          labels: [...this.clients.values()].map((c) => c.label).filter(Boolean).slice(0, 64),
+          ws_labels: ws.map((x) => x.label).filter(Boolean).slice(0, 64) });
       }
     } catch (e) {
       return json({ ok: false, error: "events_exception", detail: scrubText(String((e && e.message) || e)).slice(0, 160) }, 500);
     }
     return json({ ok: false, error: "not_found" }, 404);
+  }
+
+  // hibernation 으로 메모리가 비워진 뒤 첫 요청에서 n · recent 를 저장소에서 되살린다(한 번만).
+  async ensureLoaded() {
+    if (this.loaded) return;
+    this.loaded = true;
+    const st = this.state && this.state.storage;
+    if (!st || typeof st.get !== "function") return;
+    try {
+      const saved = await st.get("ev:state");
+      if (!saved || typeof saved !== "object") return;
+      const n = Number(saved.n) || 0;
+      if (n > this.n) this.n = n;
+      if (Array.isArray(saved.recent) && !this.recent.length) {
+        this.recent = saved.recent.filter((e) => e && Number.isFinite(Number(e.n))).slice(-EVENTS_KEEP);
+      }
+    } catch (_) { /* 저장소를 못 읽어도 실시간 푸시는 그대로 */ }
+  }
+
+  // 살아 있는 WS 소켓과 첨부(slot · since) — state.getWebSockets() 는 hibernation 중에도 남는다.
+  wsSocketInfo() {
+    const out = [];
+    let list = [];
+    try { list = this.state && typeof this.state.getWebSockets === "function" ? this.state.getWebSockets() : []; } catch (_) { list = []; }
+    for (const ws of list || []) {
+      let a = {};
+      try { a = ws.deserializeAttachment() || {}; } catch (_) { a = {}; }
+      out.push({ ws, label: typeof a.slot === "string" ? a.slot : "", since: Number(a.since) || 0 });
+    }
+    return out;
+  }
+
+  // 연결 상한 — SSE·WS 를 합쳐 EVENTS_MAX_CLIENTS, 넘으면 가장 오래된 연결 하나를 내보낸다.
+  evictOldest(wsNow) {
+    const oldestSse = [...this.clients.values()].sort((a, b) => a.since - b.since)[0];
+    const oldestWs = (wsNow || this.wsSocketInfo()).filter((x) => x.since).sort((a, b) => a.since - b.since)[0];
+    if (oldestSse && (!oldestWs || oldestSse.since <= oldestWs.since)) { this.drop(oldestSse.id, "replaced"); return; }
+    if (oldestWs) { try { oldestWs.ws.close(1012, "replaced"); } catch (_) { /* 이미 닫힘 */ } }
+  }
+
+  // WebSocket 업그레이드 — state.acceptWebSocket 으로 넘기고 101 응답을 그대로 돌려준다.
+  // hello · last_id 메꾸기는 SSE stream() 과 같은 순서(hello → 끊긴 사이 이벤트)로 보낸다.
+  async wsConnect(request, url) {
+    if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket") {
+      return json({ ok: false, error: "websocket_only", hint: "GET /ai/events/ws?slot=<name> (Upgrade: websocket)" }, 426);
+    }
+    await this.ensureLoaded();
+    const slot = (url.searchParams.get("slot") || "").replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 24);
+    const hello = (url.searchParams.get("hello") || "").slice(0, 700);
+    const lastId = Number(request.headers.get("last-event-id") || url.searchParams.get("last_id") || 0) || 0;
+    const wsNow = this.wsSocketInfo();
+    if (this.clients.size + wsNow.length >= EVENTS_MAX_CLIENTS) this.evictOldest(wsNow);
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    if (slot) this.state.acceptWebSocket(server, [slot]); else this.state.acceptWebSocket(server);
+    try { server.serializeAttachment({ slot, since: Date.now() }); } catch (_) { /* 없음 */ }
+    try {
+      if (hello) server.send(`event: hello\ndata: ${hello}\n\n`);
+      if (lastId) for (const e of this.recent) if (e.n > lastId) server.send(renderSse(e));
+    } catch (_) { /* 방금 연 소켓 */ }
+    return new Response(null, { status: 101, webSocket: client });
   }
 
   nextId() {
@@ -5388,10 +5497,7 @@ export class FleetEventHub {
     const hello = (url.searchParams.get("hello") || "").slice(0, 700);
     const label = (url.searchParams.get("slot") || "").slice(0, 24);
     const lastId = Number(request.headers.get("last-event-id") || url.searchParams.get("last_id") || 0) || 0;
-    if (this.clients.size >= EVENTS_MAX_CLIENTS) {
-      const oldest = [...this.clients.values()].sort((a, b) => a.since - b.since)[0];
-      if (oldest) this.drop(oldest.id, "replaced");
-    }
+    if (this.clients.size + this.wsSocketInfo().length >= EVENTS_MAX_CLIENTS) this.evictOldest();
     const { readable, writable } = new TransformStream();
     const writer = writable.getWriter();
     const enc = new TextEncoder();
@@ -5444,15 +5550,62 @@ export class FleetEventHub {
     this.timer = null;
   }
 
-  publish(ev) {
+  async publish(ev) {
+    await this.ensureLoaded();
     const n = this.nextId();
     const e = { ...ev, n };
     this.recent.push(e);
     while (this.recent.length > EVENTS_KEEP) this.recent.shift();
     const text = renderSse(e);
+    const ws = this.wsSocketInfo();
+    for (const x of ws) {
+      try { x.ws.send(text); } catch (_) { try { x.ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
+    }
     for (const c of [...this.clients.values()]) c.send(text);
-    return { ok: true, id: n, clients: this.clients.size };
+    const st = this.state && this.state.storage;
+    if (st && typeof st.put === "function") {
+      try {
+        // DO 저장 값 하나는 128KiB 까지 — 최근 이벤트를 오래된 것부터 덜어 32k 글자 아래로 맞춘다.
+        let recent = this.recent;
+        let size = JSON.stringify({ n, recent }).length;
+        while (recent.length > 1 && size > 32000) {
+          recent = recent.slice(1);
+          size = JSON.stringify({ n, recent }).length;
+        }
+        await st.put("ev:state", { n, recent });
+      } catch (_) { /* 저장 실패는 푸시를 막지 않는다 */ }
+    }
+    return { ok: true, id: n, clients: this.clients.size, ws: ws.length };
   }
+
+  // ── Hibernation WebSocket 이벤트 — DO 가 잠들었다 깨어날 때마다 불린다 ──
+  // 클라이언트가 보내는 것은 두 가지뿐: 글자 `ping`(자동 응답 pong — 여기까지 오지 않는다)과
+  // JSON {type:"hello", slot} · {type:"resume", last_id}. 그 밖은 조용히 무시한다.
+  async webSocketMessage(ws, message) {
+    if (typeof message !== "string") return;
+    if (message === "ping") { try { ws.send("pong"); } catch (_) { /* 닫힘 */ } return; }
+    let m = null;
+    try { m = JSON.parse(message); } catch (_) { return; }
+    if (!m || typeof m !== "object") return;
+    if (m.type === "hello") {
+      const slot = String(m.slot || "").replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 24);
+      let a = {};
+      try { a = ws.deserializeAttachment() || {}; } catch (_) { a = {}; }
+      if (slot) a.slot = slot;
+      a.hello = nowSec();
+      try { ws.serializeAttachment(a); } catch (_) { /* 없음 */ }
+      return;
+    }
+    if (m.type === "resume") {
+      await this.ensureLoaded();
+      const lastId = Number(m.last_id || m.lastId || 0) || 0;
+      if (!lastId) return;
+      for (const e of this.recent) if (e.n > lastId) { try { ws.send(renderSse(e)); } catch (_) { break; } }
+    }
+  }
+
+  async webSocketClose(ws) { try { ws.close(1000, "bye"); } catch (_) { /* 이미 닫힘 */ } }
+  async webSocketError(ws) { try { ws.close(1011, "error"); } catch (_) { /* 이미 닫힘 */ } }
 }
 
 // SSE 한 덩이 — id 는 이벤트 번호, event 는 update(첫 마디는 hello 는 stream 이 직접 쓴다).
@@ -6696,6 +6849,7 @@ async function route(request, env, ctx) {
     if (path === "/4ai/glance/rev" || path === "/4ai/rev") return glanceRevResponse(request, env, ctx);
     // T29 실시간 푸시 — text/event-stream. 첫 마디에 지금 rev, 쓰기마다 event: update.
     if (path === "/4ai/events" || path === "/events") return eventsResponse(request, env, ctx);
+    if (path === "/4ai/events/ws" || path === "/events/ws") return eventsWsResponse(request, env);
     if (path === "/4ai/pair") {
       if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
       return handlePair(request, env);
@@ -6980,7 +7134,7 @@ async function route(request, env, ctx) {
 
 // 인증 없는 읽기 끝점 — 다른 주소의 앱(피클 미니 앱 · 아이폰 홈 화면 웹앱)이 브라우저에서 바로 읽게 CORS 를 연다.
 // 쿠키 · 인증 헤더는 쓰지 않으므로 * 로 충분하다(쓰기 · 인증 끝점은 그대로).
-const PUBLIC_READ = new Set(["/status", "/4ai/brief", "/4ai/board", "/board", "/4ai/glance", "/4ai/glance/rev", "/4ai/rev", "/4ai/events", "/events", "/4ai/series", "/4ai/dash.json", "/usage", "/4ai/usage",
+const PUBLIC_READ = new Set(["/status", "/4ai/brief", "/4ai/board", "/board", "/4ai/glance", "/4ai/glance/rev", "/4ai/rev", "/4ai/events", "/events", "/4ai/events/ws", "/events/ws", "/4ai/series", "/4ai/dash.json", "/usage", "/4ai/usage",
   "/4ai/state", "/4ai/history", "/4ai/health", "/memory", "/relay/status", "/last-tick", "/4ai/pause", "/pause",
   "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource", "/.well-known/openid-configuration"]);
 
