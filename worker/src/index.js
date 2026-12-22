@@ -3499,6 +3499,9 @@ export class BrowserRelay {
       const body = request.method === "POST" ? await request.json().catch(() => ({})) : {};
       if (url.pathname === "/job") return json(await this.job(body || {}));
       if (url.pathname === "/note") return json(await this.addNote(body || {}));
+      if (url.pathname === "/gh/enqueue") return json(await this.ghEnqueue(body || {}));
+      if (url.pathname === "/gh/list") return json(await this.ghList(body || {}));
+      if (url.pathname === "/gh/ack") return json(await this.ghAck(body || {}));
       if (url.pathname === "/notes") return json(await this.notes(body || {}));
       if (url.pathname === "/board") return json(await this.board());
       if (url.pathname === "/series") return json(await this.series());
@@ -3718,6 +3721,74 @@ export class BrowserRelay {
       if (n && !n.delivered) pend.push(n);
     }
     if (pend.length) { try { ws.send(JSON.stringify({ type: "memory", notes: pend.slice(-20) })); } catch (_) { /* 다음 hello 에 */ } }
+  }
+
+  // ── GitHub 웹훅 큐(2026-12-23) — 워커가 서명을 확인한 요약만 들어온다. DO SQLite 저장(KV 쓰기 0) ──
+  ghNode() {
+    const c = this.nodes().filter(({ a }) => Array.isArray(a.caps) && a.caps.includes("gh"));
+    c.sort((x, y) => String(x.a.node).localeCompare(String(y.a.node)));  // 1호기 먼저
+    return c[0] || null;
+  }
+
+  async ghEnqueue(body) {
+    const delivery = String(body.delivery || "").replace(/[^0-9a-f-]/gi, "").slice(0, 64);
+    if (!delivery) return { ok: false, error: "no_delivery" };
+    const seen = await this.state.storage.get("ghd:" + delivery);
+    if (seen) return { ok: true, id: seen, duplicate: true };   // GitHub 재전송 — 한 번만
+    const nowMs = Date.now();
+    const id = `${String(nowMs).padStart(13, "0")}-${crypto.randomUUID().slice(0, 6)}`;
+    const item = ghClean(body);
+    Object.assign(item, { id, delivery, ts: Math.floor(nowMs / 1000), delivered: false });
+    await this.state.storage.put("gq:" + id, item);
+    await this.state.storage.put("ghd:" + delivery, id);
+    const idx = (await this.state.storage.get("gqidx")) || [];
+    idx.push(id);
+    while (idx.length > GH_KEEP) {
+      const old = idx.shift();
+      const o = await this.state.storage.get("gq:" + old);
+      await this.state.storage.delete("gq:" + old);
+      if (o && o.delivery) await this.state.storage.delete("ghd:" + o.delivery);
+    }
+    await this.state.storage.put("gqidx", idx);
+    const target = this.ghNode();   // 허브 깨우기 — 붙어 있는 호기에 바로 민다(없으면 hello 때 · 폴링 백업)
+    let sent = null;
+    if (target) {
+      try { target.ws.send(JSON.stringify({ type: "gh", items: [item] })); sent = target.a.node; } catch (_) { sent = null; }
+    }
+    return { ok: true, id, sent_to: sent };
+  }
+
+  async ghList(body) {
+    const limit = clampInt(body.limit, 1, 50, 20);
+    const pendingOnly = body.pending !== false;
+    const idx = (await this.state.storage.get("gqidx")) || [];
+    const out = [];
+    for (const id of idx.slice(-100)) {   // 오래된 것부터 — 받는 쪽이 순서대로 처리
+      const it = await this.state.storage.get("gq:" + id);
+      if (it && (!pendingOnly || !it.delivered)) out.push(it);
+    }
+    return { ok: true, total: idx.length, items: out.slice(-limit) };
+  }
+
+  async ghAck(body) {
+    const ids = Array.isArray(body.ids) ? body.ids.slice(0, 50) : [];
+    let n = 0;
+    for (const raw of ids) {
+      const key = "gq:" + String(raw).slice(0, 40);
+      const it = await this.state.storage.get(key);
+      if (it && !it.delivered) {
+        it.delivered = true;
+        it.delivered_to = String(body.node || "").replace(/[^a-z0-9]/gi, "").slice(0, 4) || null;
+        await this.state.storage.put(key, it);
+        n++;
+      }
+    }
+    return { ok: true, acked: n };
+  }
+
+  async flushGh(ws) {
+    const r = await this.ghList({ limit: 20 });
+    if (r.items.length) { try { ws.send(JSON.stringify({ type: "gh", items: r.items })); } catch (_) { /* 다음 hello 에 */ } }
   }
 
   // ── 하루 KV 쓰기 계수(T228) — 한도(1,000/일)에 가까워지면 워커가 간격을 자동으로 되돌리게(절약 모드) ──
@@ -4082,6 +4153,7 @@ export class BrowserRelay {
       ws.serializeAttachment({ ...a, caps, mem_mb: Number.isFinite(m.mem_mb) ? m.mem_mb : null,
         code: String(m.code || "").slice(0, 16), hello: nowSec() });
       if (caps.includes("memory")) await this.flushNotes(ws);
+      if (caps.includes("gh")) await this.flushGh(ws);
       return;
     }
     if (m.type === "result") {
@@ -4089,6 +4161,10 @@ export class BrowserRelay {
       const id = String(m.id || "");
       const w = this.waiters.get(id);
       if (w) { clearTimeout(w.timer); this.waiters.delete(id); w.resolve(m); }
+      return;
+    }
+    if (m.type === "gh_ack" && Array.isArray(m.ids)) {
+      await this.ghAck({ ids: m.ids, node: m.node || a.node });
       return;
     }
     if (m.type === "memory_ack" && Array.isArray(m.ids)) {
@@ -4965,6 +5041,110 @@ async function revSnapshot(env) {
   if (c && now - c.at <= fresh) return c;
   try { return await refreshGlanceRev(env, now, glanceRevGen); }
   catch (_) { return { at: now, rev: null, body: { ok: false, rev: null, level: "warn", color: "yellow", why: "rev 없음", alerts: [] } }; }
+}
+
+// ── GitHub 웹훅 큐(2026-12-23 · 대표님 승인) ──────────────────────────────────────────────
+// POST /gh/webhook: X-Hub-Signature-256(HMAC-SHA256, 시크릿 GITHUB_WEBHOOK_SECRET)을 확인한 뒤 요약만 DO 큐에 넣고 202.
+//   시크릿이 없으면 503(아무것도 받지 않는다). 본문 원문은 저장하지 않는다 — 저장소 · ref · sha · PR 번호 · 동작만.
+//   큐에 들어가면 DO 가 붙어 있는 호기(caps 'gh')에 바로 밀어 허브를 깨운다. 못 받은 것은 hello 때 다시 · 폴링 백업:
+//   GET /gh/queue · POST /gh/queue/ack(오라클 토큰). 기존 크론 폴링(저장소 동기화 · selfupdate)은 그대로 둔다.
+const GH_EVENTS = new Set(["push", "pull_request"]);
+const GH_BODY_MAX = 1024 * 1024;
+const GH_KEEP = 200;
+
+function ghStr(v, n) { return typeof v === "string" ? scrubText(v).replace(/\s+/g, " ").trim().slice(0, n) : null; }
+function ghSha(v) { return typeof v === "string" && /^[0-9a-f]{7,40}$/i.test(v) ? v.toLowerCase() : null; }
+function ghRepo(v) { return typeof v === "string" && /^[A-Za-z0-9_.-]{1,40}\/[A-Za-z0-9_.-]{1,100}$/.test(v) ? v : null; }
+
+// DO 에 넣을 모양 — 아는 칸만, 길이를 자른다(워커 · DO 양쪽에서 같은 함수).
+function ghClean(b) {
+  const o = { event: GH_EVENTS.has(b.event) ? b.event : null, repo: ghRepo(b.repo), ref: ghStr(b.ref, 120) };
+  if (o.event === "push") {
+    Object.assign(o, { after: ghSha(b.after), before: ghSha(b.before), commits: clampInt(b.commits, 0, 9999, 0),
+      forced: b.forced === true, deleted: b.deleted === true, default_branch: b.default_branch === true });
+  } else if (o.event === "pull_request") {
+    Object.assign(o, { action: ghStr(b.action, 30), number: clampInt(b.number, 0, 9999999, 0), merged: b.merged === true,
+      draft: b.draft === true, head: ghSha(b.head), head_ref: ghStr(b.head_ref, 120), base_ref: ghStr(b.base_ref, 120),
+      title: ghStr(b.title, 120) });
+  }
+  return o;
+}
+
+function ghSummary(event, delivery, p) {
+  const repo = p && p.repository ? p.repository : {};
+  const base = { event, repo: repo.full_name, ref: null };
+  if (event === "push") {
+    const def = typeof repo.default_branch === "string" ? `refs/heads/${repo.default_branch}` : null;
+    return { ...ghClean({ ...base, ref: p.ref, after: p.after, before: p.before,
+      commits: Array.isArray(p.commits) ? p.commits.length : 0, forced: p.forced, deleted: p.deleted,
+      default_branch: def !== null && p.ref === def }), delivery };
+  }
+  const pr = p && p.pull_request ? p.pull_request : {};
+  return { ...ghClean({ ...base, ref: pr.base && pr.base.ref ? `refs/heads/${pr.base.ref}` : null, action: p.action,
+    number: p.number, merged: pr.merged, draft: pr.draft, head: pr.head && pr.head.sha,
+    head_ref: pr.head && pr.head.ref, base_ref: pr.base && pr.base.ref, title: pr.title }), delivery };
+}
+
+function hexBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return out;
+}
+
+async function ghVerify(secret, buf, header) {
+  if (!secret || typeof header !== "string" || !/^sha256=[0-9a-f]{64}$/i.test(header)) return false;
+  try {
+    const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret),
+      { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+    return await crypto.subtle.verify("HMAC", key, hexBytes(header.slice(7)), buf);   // 일정 시간 비교
+  } catch (_) { return false; }
+}
+
+async function handleGhWebhook(request, env, ctx) {
+  if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
+  if (!env.GITHUB_WEBHOOK_SECRET) return json({ ok: false, error: "webhook_not_configured" }, 503);
+  if (Number(request.headers.get("content-length") || 0) > GH_BODY_MAX) return json({ ok: false, error: "too_large" }, 413);
+  const buf = await request.arrayBuffer();
+  if (buf.byteLength > GH_BODY_MAX) return json({ ok: false, error: "too_large" }, 413);
+  if (!(await ghVerify(env.GITHUB_WEBHOOK_SECRET, buf, request.headers.get("x-hub-signature-256")))) {
+    return json({ ok: false, error: "bad_signature" }, 401);
+  }
+  const event = String(request.headers.get("x-github-event") || "").slice(0, 40);
+  const delivery = String(request.headers.get("x-github-delivery") || "").replace(/[^0-9a-f-]/gi, "").slice(0, 64);
+  if (event === "ping") return json({ ok: true, pong: true }, 202);
+  if (!GH_EVENTS.has(event)) return json({ ok: true, ignored: event || "?" }, 202);
+  if (!delivery) return json({ ok: false, error: "no_delivery" }, 400);
+  let p;
+  try {
+    let raw = new TextDecoder().decode(buf);
+    if ((request.headers.get("content-type") || "").includes("application/x-www-form-urlencoded")) {
+      raw = new URLSearchParams(raw).get("payload") || "";
+    }
+    p = JSON.parse(raw);
+  } catch (_) { return json({ ok: false, error: "bad_json" }, 400); }
+  if (!env.RELAY) return json({ ok: false, error: "queue_unavailable" }, 503);
+  const item = ghSummary(event, delivery, p);
+  let r;
+  try { r = await relayCall(env, "/gh/enqueue", item); } catch (_) { r = null; }
+  // 큐에 못 넣었으면 202 를 주지 않는다 — GitHub 가 실패로 남겨 다시 보낼 수 있게.
+  if (!(r && r.ok)) return json({ ok: false, error: "queue_failed" }, 503);
+  if (!r.duplicate) publishEvent(env, ctx, { type: "gh", event, repo: item.repo, ref: item.ref, action: item.action || null,
+    number: item.number || null });
+  return json({ ok: true, queued: !r.duplicate, duplicate: r.duplicate === true, id: r.id, sent_to: r.sent_to || null }, 202);
+}
+
+async function handleGhQueue(request, env, url) {
+  if (!tokenOk(request.headers.get("authorization"), env.FOURAI_ORACLE_TOKEN)) return json({ error: "unauthorized" }, 401);
+  if (!env.RELAY) return json({ ok: false, error: "queue_unavailable" }, 503);
+  if (request.method === "GET") {
+    return json(await relayCall(env, "/gh/list", { limit: url.searchParams.get("limit") || undefined,
+      pending: url.searchParams.get("all") !== "1" }));
+  }
+  if (request.method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    return json(await relayCall(env, "/gh/ack", { ids: body.ids, node: body.node }));
+  }
+  return json({ ok: false, error: "use GET or POST" }, 405);
 }
 
 function eventsStub(env) {
@@ -6653,6 +6833,8 @@ async function route(request, env, ctx) {
       });
     }
     if (path === "/chatroom" || path.startsWith("/chatroom/")) return handleChatroom(request, env, ctx, url);
+    if (path === "/gh/webhook") return handleGhWebhook(request, env, ctx);
+    if (path === "/gh/queue" || path === "/gh/queue/ack") return handleGhQueue(request, env, url);
     return json({ error: "not_found" }, 404);
 }
 

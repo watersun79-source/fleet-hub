@@ -234,6 +234,16 @@ AI 앱 ──MCP browse──▶ Worker ─(정적 페이지)─▶ edge 받기 
 `worker/wrangler.toml` 순서로 정한다(2026-12-06 14:30~14:55 KST 사이 재배포가 빈 `RENDER_URL` 을 올려 Render 깨우기가 16시간 멈춘 뒤로). 끄려면 `--render-url off`. `.hub-token` 이 없는 곳에서 그냥 돌려도 새 HUB_TOKEN 을 만들지 않는다
 (만들면 오라클 `/push` 가 401 로 끊긴다 — 처음 배포만 `--new-hub-token`).
 
+## GitHub 웹훅 큐 (`/gh/webhook`) — push · PR 이 오면 허브를 바로 깨운다 (2026-12-23)
+
+- `POST /gh/webhook`: `X-Hub-Signature-256`(HMAC-SHA256, Worker 시크릿 `GITHUB_WEBHOOK_SECRET`)이 맞을 때만 받는다. 받으면 요약(저장소 · ref · sha · PR 번호 · 동작 · 제목)만 BrowserRelay DO 큐(SQLite, KV 쓰기 0)에 넣고 **202**. 원문(커밋 메시지 · 작성자)은 저장하지 않는다. 같은 `X-GitHub-Delivery` 는 한 번만.
+- 깨우기: DO 가 붙어 있는 호기(caps `gh`, 1호기 먼저)에 바로 민다 → 오라클 relay 가 `gh-inbox.jsonl` 에 적고 ack. ai-token-optimization main push 면 저장소 사본 동기화 + selfupdate 를 바로 띄운다(5분에 한 번까지).
+- 폴링 백업: 못 받은 것은 다음 hello 때 다시 민다 · `GET /gh/queue`(`?all=1`) · `POST /gh/queue/ack {ids}` (오라클 토큰). 기존 크론(:05·:35 동기화, :20·:50 selfupdate)은 그대로.
+- 시크릿이 없으면 `503 webhook_not_configured` — 아무것도 받지 않는다. 켜는 법(값은 파일로만, 채팅 · 판에 붙이지 않는다):
+  1. `openssl rand -hex 32 > ~/.gh-webhook-secret && chmod 600 ~/.gh-webhook-secret`
+  2. `CF_API_TOKEN=… python3 deploy/set_secret.py --name GITHUB_WEBHOOK_SECRET --from-file ~/.gh-webhook-secret`
+  3. 저장소 Settings → Webhooks → Add webhook: Payload URL `https://pickle-fleet-hub.watersun79.workers.dev/gh/webhook`, Content type `application/json`, Secret = 1의 파일 내용, 이벤트 `Pushes` · `Pull requests`. 저장 뒤 Recent Deliveries 의 ping 이 202 면 끝.
+
 ## 무료 한도 안에서의 설계 근거 (2026-12-06 확인)
 
 * Cloudflare Workers Free: 요청 10만/일, CPU 10ms/호출, **Cron 5개/계정**. 10분 cron = 144회/일.

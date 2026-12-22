@@ -2937,6 +2937,104 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   check("T327 RELAY 없고 한도 초과면 503 + quota", qr.status === 503 && (await qr.json()).quota === true);
 }
 
+// 20) GitHub 웹훅 큐(2026-12-23) — 서명 확인 → DO 큐 → 202 · 붙은 호기에 바로 밀기 · 폴링 백업(GET/ack)
+{
+  const { createHmac } = await import("node:crypto");
+  const m = new Map();
+  const sent = [];
+  let att = { node: "h1", caps: ["fetch", "memory", "gh"] };
+  const fakeWs = { deserializeAttachment: () => att, serializeAttachment: (a) => { att = a; }, send: (x) => sent.push(JSON.parse(x)) };
+  const st = {
+    storage: {
+      async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+      async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+      async delete(k) { return m.delete(k); },
+      async list({ prefix = "" } = {}) { return new Map([...m.entries()].filter(([k]) => k.startsWith(prefix))); },
+    },
+    acceptWebSocket() {}, getWebSockets() { return [fakeWs]; }, setWebSocketAutoResponse() {},
+  };
+  const relay = new BrowserRelay(st, {});
+  const SECRET = "test-webhook-secret-xyz";
+  const genv = { FLEET_KV: makeKV(), HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456", RENDER_URL: "",
+    GITHUB_WEBHOOK_SECRET: SECRET,
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (input, init) => relay.fetch(new Request(input, init)) }) } };
+  const sign = (body, key = SECRET) => "sha256=" + createHmac("sha256", key).update(body).digest("hex");
+  const hook = (event, delivery, payload, opts = {}) => {
+    const body = typeof payload === "string" ? payload : JSON.stringify(payload);
+    const h = { "content-type": "application/json", "x-github-event": event, "x-github-delivery": delivery,
+      "x-hub-signature-256": opts.sig !== undefined ? opts.sig : sign(body) };
+    return worker.fetch(new Request(base + "/gh/webhook", { method: "POST", headers: h, body }), opts.env || genv, {});
+  };
+  const pushPayload = { ref: "refs/heads/main", before: "a".repeat(40), after: "b".repeat(40), forced: false, deleted: false,
+    commits: [{ id: "x", message: "secret-looking message alice@example.com" }],
+    repository: { full_name: "watersun79-source/ai-token-optimization", default_branch: "main" } };
+
+  let r = await hook("push", "11111111-aaaa-bbbb-cccc-000000000001", pushPayload);
+  let j = await r.json();
+  check("GH push 서명 맞으면 202 queued", r.status === 202 && j.ok === true && j.queued === true && j.sent_to === "h1", JSON.stringify(j));
+  const q1 = [...m.entries()].filter(([k]) => k.startsWith("gq:")).map(([, v]) => v);
+  check("GH 큐에 요약만(커밋 메시지·이메일 저장 안 함)", q1.length === 1 && q1[0].after === "b".repeat(40) && q1[0].default_branch === true
+    && q1[0].commits === 1 && !JSON.stringify(q1[0]).includes("example.com"), JSON.stringify(q1));
+  check("GH 허브 깨우기 — 붙은 호기(h1, caps gh)에 바로 밀기", sent.length === 1 && sent[0].type === "gh" && sent[0].items[0].repo === "watersun79-source/ai-token-optimization", JSON.stringify(sent));
+
+  r = await hook("push", "11111111-aaaa-bbbb-cccc-000000000001", pushPayload);
+  j = await r.json();
+  check("GH 같은 delivery 재전송은 한 번만(duplicate)", r.status === 202 && j.duplicate === true && j.queued === false
+    && [...m.keys()].filter((k) => k.startsWith("gq:")).length === 1, JSON.stringify(j));
+
+  r = await hook("push", "11111111-aaaa-bbbb-cccc-000000000002", pushPayload, { sig: sign(JSON.stringify(pushPayload), "wrong-secret") });
+  check("GH 서명 틀리면 401 · 큐에 안 넣음", r.status === 401 && [...m.keys()].filter((k) => k.startsWith("gq:")).length === 1);
+  r = await hook("push", "11111111-aaaa-bbbb-cccc-000000000003", pushPayload, { sig: "" });
+  check("GH 서명 없으면 401", r.status === 401);
+  r = await hook("push", "11111111-aaaa-bbbb-cccc-000000000004", pushPayload, { env: { ...genv, GITHUB_WEBHOOK_SECRET: "" } });
+  check("GH 시크릿 미설정이면 503 webhook_not_configured", r.status === 503 && (await r.json()).error === "webhook_not_configured");
+  r = await hook("ping", "11111111-aaaa-bbbb-cccc-000000000005", { zen: "hi" });
+  check("GH ping 202 pong(큐에 안 넣음)", r.status === 202 && (await r.json()).pong === true && [...m.keys()].filter((k) => k.startsWith("gq:")).length === 1);
+  r = await hook("issues", "11111111-aaaa-bbbb-cccc-000000000006", { action: "opened" });
+  check("GH 다른 이벤트는 202 ignored", r.status === 202 && (await r.json()).ignored === "issues");
+  r = await worker.fetch(new Request(base + "/gh/webhook"), genv, {});
+  check("GH GET 은 405", r.status === 405);
+
+  r = await hook("pull_request", "11111111-aaaa-bbbb-cccc-000000000007", { action: "closed", number: 70,
+    pull_request: { merged: true, draft: false, title: "CI: PR 자동 검사", head: { sha: "c".repeat(40), ref: "ci/x" }, base: { ref: "main" } },
+    repository: { full_name: "watersun79-source/fleet-hub", default_branch: "main" } });
+  j = await r.json();
+  check("GH pull_request 202 queued", r.status === 202 && j.queued === true, JSON.stringify(j));
+
+  // 폴링 백업 — 오라클 토큰만
+  r = await worker.fetch(new Request(base + "/gh/queue"), genv, {});
+  check("GH /gh/queue 토큰 없으면 401", r.status === 401);
+  const O = { authorization: "Bearer oracle-token-456" };
+  r = await worker.fetch(new Request(base + "/gh/queue?limit=10", { headers: O }), genv, {});
+  j = await r.json();
+  check("GH /gh/queue 미전달 2건(오래된 것부터)", j.ok === true && j.items.length === 2 && j.items[0].event === "push"
+    && j.items[1].event === "pull_request" && j.items[1].number === 70 && j.items[1].merged === true, JSON.stringify(j).slice(0, 300));
+  const ids = j.items.map((x) => x.id);
+  r = await worker.fetch(new Request(base + "/gh/queue/ack", { method: "POST", headers: { ...O, "content-type": "application/json" },
+    body: JSON.stringify({ ids: [ids[0]], node: "h1" }) }), genv, {});
+  j = await r.json();
+  check("GH ack 1건", j.ok === true && j.acked === 1, JSON.stringify(j));
+  // WebSocket gh_ack 도 같은 처리
+  await relay.webSocketMessage(fakeWs, JSON.stringify({ type: "gh_ack", ids: [ids[1]], node: "h1" }));
+  r = await worker.fetch(new Request(base + "/gh/queue", { headers: O }), genv, {});
+  j = await r.json();
+  check("GH ack 뒤 미전달 0건", j.items.length === 0, JSON.stringify(j));
+  r = await worker.fetch(new Request(base + "/gh/queue?all=1", { headers: O }), genv, {});
+  j = await r.json();
+  check("GH all=1 은 전달된 것도", j.items.length === 2 && j.items.every((x) => x.delivered === true && x.delivered_to === "h1"), JSON.stringify(j).slice(0, 200));
+
+  // hello(caps gh) 때 못 받은 것 다시 밀기
+  sent.length = 0;
+  await hook("push", "11111111-aaaa-bbbb-cccc-000000000008", pushPayload, { env: { ...genv } });
+  const before = sent.length;
+  await relay.webSocketMessage(fakeWs, JSON.stringify({ type: "hello", node: "h1", caps: ["gh"] }));
+  check("GH hello 때 미전달 다시 밀기", sent.length === before + 1 && sent[sent.length - 1].type === "gh" && sent[sent.length - 1].items.length === 1, JSON.stringify(sent).slice(0, 200));
+
+  // RELAY 없으면 503
+  r = await hook("push", "11111111-aaaa-bbbb-cccc-000000000009", pushPayload, { env: { ...genv, RELAY: undefined } });
+  check("GH RELAY 없으면 503 queue_unavailable", r.status === 503);
+}
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);
