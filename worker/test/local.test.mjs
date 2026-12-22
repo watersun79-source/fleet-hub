@@ -1824,10 +1824,13 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     bj.ais.muse.says.doing === "매시 정각 허브 검수" && bj.ais.muse.says.state === "working" && bj.ais.muse.says.stale === false,
     JSON.stringify(bj.ais && bj.ais.muse));
 
-  // 15-3) 사용량 실측 — 주간 창 2% · 2026-12-20 20:10 KST 초기화
+  // 15-3) 사용량 실측 — 주간 창 2% · 이틀 뒤 20:10 KST 초기화
+  // (2026-12-23) 예전엔 2026-12-20 20:10 고정이라 그 시각이 지나자 '창 초기화됨'으로 4건이 늘 실패했다 — 시험 시각 기준으로 만든다.
+  const museResetDay = new Date(Date.now() + 9 * 3600e3 + 2 * 86400e3).toISOString().slice(0, 10);
+  const museResetAt = `${museResetDay}T20:10:00+09:00`;
   out = await mboard({});
   res = await worker.fetch(new Request(base + "/4ai/usage/report", { method: "POST", headers: { authorization: "Bearer " + MUSE },
-    body: JSON.stringify({ pct: 2, windows: [{ name: "week", pct: 2, resets_at: "2026-12-20T20:10:00+09:00" }], note: "첫 실측" }) }), menv);
+    body: JSON.stringify({ pct: 2, windows: [{ name: "week", pct: 2, resets_at: museResetAt }], note: "첫 실측" }) }), menv);
   let uj = await res.json();
   check("muse POST /4ai/usage/report 저장", res.status === 200 && uj.ok === true && uj.agent === "muse" && uj.stored === true && uj.pct === 2, JSON.stringify(uj));
   r2 = await worker.fetch(new Request(base + "/4ai/board"), menv);
@@ -1835,7 +1838,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   const mq = (bj.ais.muse && bj.ais.muse.quota) || [];
   check("board.ais.muse 사용량 실측(주간 2% · 초기화 20:10)", mq[0] === "muse_app 2% ~20:10", JSON.stringify(mq));
   check("board.ais.muse quota_top", bj.ais.muse.quota_top && bj.ais.muse.quota_top.pct === 2 &&
-    String(bj.ais.muse.quota_top.resets_at).startsWith("2026-12-20T20:10"), JSON.stringify(bj.ais.muse.quota_top));
+    String(bj.ais.muse.quota_top.resets_at).startsWith(`${museResetDay}T20:10`), JSON.stringify(bj.ais.muse.quota_top));
   r2 = await worker.fetch(new Request(base + "/usage"), menv);
   uj = await r2.json();
   check("/usage 에 muse 주간 사용량(source:self)", uj.ai.some((x) => x.id === "muse_app" && x.who === "muse" && x.pct === 2 && x.source === "self"),

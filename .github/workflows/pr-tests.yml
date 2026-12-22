@@ -1,0 +1,32 @@
+# PR 자동 검사(무료 · 공개 저장소 GitHub Actions) — 배포하지 않는다. 시크릿 쓰지 않음.
+name: PR tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches-ignore: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: 문법
+        run: node --check worker/src/index.js
+      - name: Worker 로컬 시험
+        working-directory: worker
+        run: node test/local.test.mjs
+      - name: 배포 스크립트 오프라인 시험
+        run: python3 deploy/test_cf_deploy.py
