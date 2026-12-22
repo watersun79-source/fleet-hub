@@ -3502,6 +3502,9 @@ export class BrowserRelay {
       if (url.pathname === "/gh/enqueue") return json(await this.ghEnqueue(body || {}));
       if (url.pathname === "/gh/list") return json(await this.ghList(body || {}));
       if (url.pathname === "/gh/ack") return json(await this.ghAck(body || {}));
+      if (url.pathname === "/evt/enqueue") return json(await this.evtEnqueue(body || {}));
+      if (url.pathname === "/evt/list") return json(await this.evtList(body || {}));
+      if (url.pathname === "/evt/ack") return json(await this.evtAck(body || {}));
       if (url.pathname === "/notes") return json(await this.notes(body || {}));
       if (url.pathname === "/board") return json(await this.board());
       if (url.pathname === "/series") return json(await this.series());
@@ -3789,6 +3792,87 @@ export class BrowserRelay {
   async flushGh(ws) {
     const r = await this.ghList({ limit: 20 });
     if (r.items.length) { try { ws.send(JSON.stringify({ type: "gh", items: r.items })); } catch (_) { /* 다음 hello 에 */ } }
+  }
+
+  // ── 주제 큐(evt, 2026-12-23 · docs/DO_WS_EXTENSION.md PR-A) — 큐만. caps 'evt:<주제>' 호기가 없으면 쌓이기만 한다 ──
+  evtNode(topic) {
+    const cap = "evt:" + topic;
+    const c = this.nodes().filter(({ a }) => Array.isArray(a.caps) && a.caps.includes(cap));
+    c.sort((x, y) => String(x.a.node).localeCompare(String(y.a.node)));  // 1호기 먼저
+    return c[0] || null;
+  }
+
+  async evtEnqueue(body) {
+    const topic = EVT_TOPICS.includes(body.topic) ? body.topic : null;
+    if (!topic) return { ok: false, error: "bad_topic" };
+    const key = String(body.key || "").replace(/[^A-Za-z0-9:_.-]/g, "").slice(0, 80);
+    if (!key) return { ok: false, error: "no_key" };
+    const seen = await this.state.storage.get("eqd:" + key);
+    if (seen) return { ok: true, id: seen, duplicate: true };
+    const nowMs = Date.now();
+    const id = `${String(nowMs).padStart(13, "0")}-${crypto.randomUUID().slice(0, 6)}`;
+    const item = { id, topic, key, ts: Math.floor(nowMs / 1000), data: evtClean(topic, body.data || {}), delivered: false };
+    await this.state.storage.put("eq:" + id, item);
+    await this.state.storage.put("eqd:" + key, id);
+    const ik = "eqidx:" + topic;
+    const idx = (await this.state.storage.get(ik)) || [];
+    idx.push(id);
+    while (idx.length > EVT_KEEP) {
+      const old = idx.shift();
+      const o = await this.state.storage.get("eq:" + old);
+      await this.state.storage.delete("eq:" + old);
+      if (o && o.key) await this.state.storage.delete("eqd:" + o.key);
+    }
+    await this.state.storage.put(ik, idx);
+    // 분당 상한 — 넘으면 큐에만 둔다(폴링 · hello 가 가져간다)
+    const minute = Math.floor(nowMs / 60000);
+    if (!this.evtRate || this.evtRate.minute !== minute) this.evtRate = { minute, n: 0 };
+    this.evtRate.n++;
+    let sent = null;
+    const target = this.evtRate.n <= EVT_PUSH_PER_MIN ? this.evtNode(topic) : null;
+    if (target) {
+      try { target.ws.send(JSON.stringify({ type: "evt", items: [item] })); sent = target.a.node; } catch (_) { sent = null; }
+    }
+    return { ok: true, id, sent_to: sent, throttled: this.evtRate.n > EVT_PUSH_PER_MIN };
+  }
+
+  async evtList(body) {
+    const topic = EVT_TOPICS.includes(body.topic) ? body.topic : null;
+    if (!topic) return { ok: false, error: "bad_topic" };
+    const limit = clampInt(body.limit, 1, 50, 20);
+    const pendingOnly = body.pending !== false;
+    const idx = (await this.state.storage.get("eqidx:" + topic)) || [];
+    const out = [];
+    for (const id of idx.slice(-100)) {
+      const it = await this.state.storage.get("eq:" + id);
+      if (it && (!pendingOnly || !it.delivered)) out.push(it);
+    }
+    return { ok: true, topic, total: idx.length, items: out.slice(-limit) };
+  }
+
+  async evtAck(body) {
+    const ids = Array.isArray(body.ids) ? body.ids.slice(0, 50) : [];
+    let n = 0;
+    for (const raw of ids) {
+      const k = "eq:" + String(raw).slice(0, 40);
+      const it = await this.state.storage.get(k);
+      if (it && !it.delivered) {
+        it.delivered = true;
+        it.delivered_to = String(body.node || "").replace(/[^a-z0-9]/gi, "").slice(0, 4) || null;
+        await this.state.storage.put(k, it);
+        n++;
+      }
+    }
+    return { ok: true, acked: n };
+  }
+
+  async flushEvt(ws, caps) {
+    for (const c of caps) {
+      const topic = c.startsWith("evt:") ? c.slice(4) : null;
+      if (!topic || !EVT_TOPICS.includes(topic)) continue;
+      const r = await this.evtList({ topic, limit: 20 });
+      if (r.ok && r.items.length) { try { ws.send(JSON.stringify({ type: "evt", items: r.items })); } catch (_) { /* 다음 hello 에 */ } }
+    }
   }
 
   // ── 하루 KV 쓰기 계수(T228) — 한도(1,000/일)에 가까워지면 워커가 간격을 자동으로 되돌리게(절약 모드) ──
@@ -4154,6 +4238,7 @@ export class BrowserRelay {
         code: String(m.code || "").slice(0, 16), hello: nowSec() });
       if (caps.includes("memory")) await this.flushNotes(ws);
       if (caps.includes("gh")) await this.flushGh(ws);
+      if (caps.some((c) => c.startsWith("evt:"))) await this.flushEvt(ws, caps);
       return;
     }
     if (m.type === "result") {
@@ -4161,6 +4246,10 @@ export class BrowserRelay {
       const id = String(m.id || "");
       const w = this.waiters.get(id);
       if (w) { clearTimeout(w.timer); this.waiters.delete(id); w.resolve(m); }
+      return;
+    }
+    if (m.type === "evt_ack" && Array.isArray(m.ids)) {
+      await this.evtAck({ ids: m.ids, node: m.node || a.node });
       return;
     }
     if (m.type === "gh_ack" && Array.isArray(m.ids)) {
@@ -5133,6 +5222,55 @@ async function handleGhWebhook(request, env, ctx) {
   return json({ ok: true, queued: !r.duplicate, duplicate: r.duplicate === true, id: r.id, sent_to: r.sent_to || null }, 202);
 }
 
+// ── 주제 큐(evt) — docs/DO_WS_EXTENSION.md PR-A. 첫 주제 board: AI 가 받을 todo 일만(urgent = [즉시] 표시) ──
+const EVT_TOPICS = ["board"];
+const EVT_KEEP = 200;
+const EVT_PUSH_PER_MIN = 60;
+const EVT_BOARD_OWNERS = ["claude", "gemini", "chatgpt", "pickle"];
+
+function evtClean(topic, d) {
+  if (topic === "board") {
+    return { board_id: typeof d.board_id === "string" ? d.board_id.replace(/[^A-Za-z0-9-]/g, "").slice(0, 12) : null,
+      owner: EVT_BOARD_OWNERS.includes(d.owner) ? d.owner : null,
+      state: typeof d.state === "string" ? d.state.replace(/[^a-z_]/g, "").slice(0, 12) : null,
+      urgent: d.urgent === true, action: typeof d.action === "string" ? d.action.replace(/[^a-z]/g, "").slice(0, 8) : null,
+      title: typeof d.title === "string" ? clip(scrubText(d.title).replace(/\s+/g, " ").trim(), 80) : null };
+  }
+  return {};
+}
+
+// 판 쓰기 → 받을 AI 가 정해진 일이면 주제 큐에 넣는다. 실패해도 판 쓰기는 그대로 성공(응답을 막지 않음).
+function boardEvent(env, ctx, action, t) {
+  if (!env || !env.RELAY || !t || typeof t !== "object") return null;
+  if (!["add", "update"].includes(action)) return null;
+  if (!EVT_BOARD_OWNERS.includes(t.owner)) return null;
+  // 깨울 때는 todo 일 때만(새 일 · todo 로 되돌림 · 담당 바뀜). doing·done·blocked 은 이미 받았거나 끝난 일.
+  if (t.state !== "todo") return null;
+  const text = [t.title, t.note, t.detail].filter((x) => typeof x === "string").join(" ");
+  const urgent = text.includes("[즉시]");
+  const id = String(t.id || "").replace(/[^A-Za-z0-9-]/g, "").slice(0, 12);
+  if (!id) return null;
+  const state = "todo";
+  const p = relayCall(env, "/evt/enqueue", { topic: "board", key: `board:${id}:${t.owner}:${state}`,
+    data: { board_id: id, owner: t.owner, state, urgent, action, title: t.title } }).catch(() => null);
+  if (ctx && typeof ctx.waitUntil === "function") { try { ctx.waitUntil(p); } catch (_) { /* 없는 런타임 */ } return null; }
+  return p;
+}
+
+async function handleEvtQueue(request, env, url) {
+  if (!tokenOk(request.headers.get("authorization"), env.FOURAI_ORACLE_TOKEN)) return json({ error: "unauthorized" }, 401);
+  if (!env.RELAY) return json({ ok: false, error: "queue_unavailable" }, 503);
+  if (request.method === "GET") {
+    return json(await relayCall(env, "/evt/list", { topic: url.searchParams.get("topic") || "board",
+      limit: url.searchParams.get("limit") || undefined, pending: url.searchParams.get("all") !== "1" }));
+  }
+  if (request.method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    return json(await relayCall(env, "/evt/ack", { ids: body.ids, node: body.node }));
+  }
+  return json({ ok: false, error: "use GET or POST" }, 405);
+}
+
 async function handleGhQueue(request, env, url) {
   if (!tokenOk(request.headers.get("authorization"), env.FOURAI_ORACLE_TOKEN)) return json({ error: "unauthorized" }, 401);
   if (!env.RELAY) return json({ ok: false, error: "queue_unavailable" }, 503);
@@ -5474,6 +5612,7 @@ async function boardWrite(request, env, args, ctx) {
     // T29 — 판 쓰기를 기다리는 폴링 없이 바로 민다. 응답은 막지 않는다(ctx.waitUntil).
     const t = res.task && typeof res.task === "object" ? res.task : null;
     const s = res.status && typeof res.status === "object" ? res.status : null;
+    await boardEvent(env, ctx, String(args.action || ""), t);   // 주제 큐(evt) — 받는 호기가 없으면 쌓이기만
     await publishEvent(env, ctx, { type: "board", action: String(args.action || ""), agent,
       id: t && t.id ? String(t.id) : (args.id ? String(args.id).toUpperCase().slice(0, 12) : null),
       owner: t && t.owner ? t.owner : null, state: t && t.state ? t.state : (s && s.state ? s.state : null),
@@ -6835,6 +6974,7 @@ async function route(request, env, ctx) {
     if (path === "/chatroom" || path.startsWith("/chatroom/")) return handleChatroom(request, env, ctx, url);
     if (path === "/gh/webhook") return handleGhWebhook(request, env, ctx);
     if (path === "/gh/queue" || path === "/gh/queue/ack") return handleGhQueue(request, env, url);
+    if (path === "/evt/queue" || path === "/evt/queue/ack") return handleEvtQueue(request, env, url);
     return json({ error: "not_found" }, 404);
 }
 

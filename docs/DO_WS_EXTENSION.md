@@ -32,9 +32,9 @@ hello.caps    "evt:board"   (받고 싶은 주제마다 하나)
 ### 3-1. 첫 주제 `board`
 
 - 만드는 곳: Worker 의 판 쓰기(`update_board` → DO `boardPost`, `/4ai/board` POST). 쓰기가 성공한 뒤에만.
-- 조건: `add` 또는 `update` 이고, owner 가 `claude`·`gemini`·`chatgpt`·`pickle` 중 하나이고, (제목·note 에 `[즉시]` 가 있거나 state 가 `todo` 로 바뀜).
-- data(요약만): `{board_id, owner, state, urgent, title}` — title 은 `scrubText` 후 80자. note 본문·토큰·개인정보는 넣지 않는다.
-- 중복 제거 키: `board:<id>:<state>:<urgent>` — 같은 판 항목이 같은 상태로 다시 와도 한 번만.
+- 조건: `add` 또는 `update` 이고, owner 가 `claude`·`gemini`·`chatgpt`·`pickle` 중 하나이고, state 가 `todo`(새 일 · todo 로 되돌림 · 담당 바뀜). doing·done·blocked 은 이미 받았거나 끝난 일이라 깨우지 않는다. `urgent` = 제목·note·detail 에 `[즉시]`. (PR-A 구현 때 [즉시] doing 갱신까지 깨우면 소음이라 이렇게 좁혔다.)
+- data(요약만): `{board_id, owner, state, urgent, action, title}` — title 은 `scrubText` 후 80자. note 본문·토큰·개인정보는 넣지 않는다.
+- 중복 제거 키: `board:<id>:<owner>:todo` — 같은 일이 같은 담당으로 다시 와도 한 번만, 담당이 바뀌면 새로.
 
 ### 3-2. DO 저장
 

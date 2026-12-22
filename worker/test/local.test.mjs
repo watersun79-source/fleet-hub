@@ -3035,6 +3035,73 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   check("GH RELAY 없으면 503 queue_unavailable", r.status === 503);
 }
 
+// 21) 주제 큐(evt) PR-A — 판에 [즉시]·todo AI 일이 오면 큐에만(받는 호기 없으면 밀지 않음) · 폴링 GET/ack · 동작 변화 없음
+{
+  const m = new Map();
+  const sent = [];
+  let att = { node: "h1", caps: ["fetch", "memory", "gh"] };   // evt 캡 없음 = 지금 오라클
+  const ws1 = { deserializeAttachment: () => att, serializeAttachment: (a) => { att = a; }, send: (x) => sent.push(JSON.parse(x)) };
+  const st = {
+    storage: {
+      async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+      async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+      async delete(k) { return m.delete(k); },
+      async list({ prefix = "" } = {}) { return new Map([...m.entries()].filter(([k]) => k.startsWith(prefix))); },
+    },
+    acceptWebSocket() {}, getWebSockets() { return [ws1]; }, setWebSocketAutoResponse() {},
+  };
+  const relay = new BrowserRelay(st, {});
+  const eenv = { FLEET_KV: makeKV(), HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456", RENDER_URL: "",
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (input, init) => relay.fetch(new Request(input, init)) }) } };
+  const O = { authorization: "Bearer oracle-token-456", "content-type": "application/json" };
+  const bpost = (b) => worker.fetch(new Request(base + "/4ai/board", { method: "POST", headers: O, body: JSON.stringify(b) }), eenv);
+  const evts = () => [...m.entries()].filter(([k]) => k.startsWith("eq:")).map(([, v]) => v);
+
+  let r = await bpost({ action: "add", title: "[즉시] 웹훅 시크릿 확인 secret@example.com", owner: "claude" });
+  let j = await r.json();
+  check("EVT 판 add 는 그대로 성공", r.status === 200 && j.ok === true && j.task && j.task.owner === "claude", JSON.stringify(j).slice(0, 200));
+  let q = evts();
+  check("EVT [즉시] claude 일 → 큐 1건(요약만·이메일 가림)", q.length === 1 && q[0].topic === "board" && q[0].data.owner === "claude"
+    && q[0].data.urgent === true && q[0].data.state === "todo" && !JSON.stringify(q[0]).includes("example.com"), JSON.stringify(q));
+  check("EVT 받는 호기(evt:board 캡)가 없으면 밀지 않음 — 동작 변화 없음", sent.length === 0, JSON.stringify(sent));
+  const tid = j.task.id;
+
+  r = await bpost({ action: "add", title: "[즉시] 웹훅 시크릿 확인 secret@example.com", owner: "claude" });
+  check("EVT 같은 제목 add(중복)는 큐에 다시 안 넣음", evts().length === 1);
+  r = await bpost({ action: "add", title: "그냥 메모성 일", owner: "any" });
+  check("EVT owner 가 AI 가 아니면 안 넣음", (await r.json()).ok === true && evts().length === 1);
+  r = await bpost({ action: "update", id: tid, state: "doing", note: "받았어" });
+  check("EVT doing 으로 바뀐 건 안 넣음(이미 받음)", evts().length === 1);
+  r = await bpost({ action: "add", title: "보통 할 일", owner: "gemini" });
+  check("EVT todo gemini 일은 넣음(urgent false)", evts().length === 2 && evts().some((x) => x.data.owner === "gemini" && x.data.urgent === false));
+  r = await bpost({ action: "status", state: "working", doing: "[즉시] 상태 한 줄" });
+  check("EVT status 는 안 넣음", evts().length === 2);
+
+  // 폴링 GET/ack — 오라클 토큰만
+  r = await worker.fetch(new Request(base + "/evt/queue?topic=board"), eenv);
+  check("EVT /evt/queue 토큰 없으면 401", r.status === 401);
+  r = await worker.fetch(new Request(base + "/evt/queue?topic=board", { headers: O }), eenv);
+  j = await r.json();
+  check("EVT /evt/queue 미전달 2건(오래된 것부터)", j.ok === true && j.items.length === 2 && j.items[0].data.owner === "claude", JSON.stringify(j).slice(0, 200));
+  r = await worker.fetch(new Request(base + "/evt/queue?topic=nope", { headers: O }), eenv);
+  check("EVT 모르는 주제 거절", (await r.json()).error === "bad_topic");
+  const ids = j.items.map((x) => x.id);
+  r = await worker.fetch(new Request(base + "/evt/queue/ack", { method: "POST", headers: O, body: JSON.stringify({ ids: [ids[0]], node: "h1" }) }), eenv);
+  check("EVT ack 1건", (await r.json()).acked === 1);
+
+  // 나중에 오라클이 evt:board 캡으로 붙으면(PR-B) hello 때 남은 것을 민다 · 새 일은 바로 민다 · evt_ack
+  await relay.webSocketMessage(ws1, JSON.stringify({ type: "hello", node: "h1", caps: ["fetch", "memory", "gh", "evt:board"] }));
+  check("EVT hello(evt:board) 때 미전달 1건 다시 밀기", sent.length === 1 && sent[0].type === "evt" && sent[0].items.length === 1
+    && sent[0].items[0].id === ids[1], JSON.stringify(sent).slice(0, 200));
+  r = await bpost({ action: "add", title: "[즉시] 새 일", owner: "pickle" });
+  check("EVT 캡 있는 호기에는 새 일을 바로 밀기", sent.length === 2 && sent[1].items[0].data.owner === "pickle", JSON.stringify(sent).slice(0, 300));
+  await relay.webSocketMessage(ws1, JSON.stringify({ type: "evt_ack", ids: [ids[1], sent[1].items[0].id], node: "h1" }));
+  r = await worker.fetch(new Request(base + "/evt/queue", { headers: O }), eenv);
+  check("EVT evt_ack 뒤 미전달 0건", (await r.json()).items.length === 0);
+
+  check("EVT 큐는 KV 를 쓰지 않음(판 쓰기 · 큐 모두 DO 저장)", eenv.FLEET_KV._m.size === 0, JSON.stringify([...eenv.FLEET_KV._m.keys()]));
+}
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);
