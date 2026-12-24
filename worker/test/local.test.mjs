@@ -3284,6 +3284,79 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   check("EVT 큐는 KV 를 쓰지 않음(판 쓰기 · 큐 모두 DO 저장)", eenv.FLEET_KV._m.size === 0, JSON.stringify([...eenv.FLEET_KV._m.keys()]));
 }
 
+// 17) 통합 감시 /4ai/monitor — 한 모양 · stale 판정 · 실시간 연결 · KV 쓰기 0
+{
+  const now = Math.floor(Date.now() / 1000);
+  const kv = makeKV();
+  let puts = 0;
+  const put0 = kv.put.bind(kv);
+  kv.put = async (k, v) => { if (k !== "4ai:mcp:probe") puts += 1; return put0(k, v); };   // probe = 원래 있던 MCP 호출 기록
+  const node = (id, ageS, extra = {}) => kv._m.set(`node:${id}`, JSON.stringify({ id, recv_ts: now - ageS, tests_ok: true, workers_ok: true, head: "abc123", ...extra }));
+  const setState = (hub = {}, ageS = 60) => kv._m.set("4ai:state", JSON.stringify({ round_id: "r4-m", pipeline_at: new Date((now - ageS) * 1000).toISOString(),
+    pipeline: { progress: "2/4", current: "gemini" }, hub: { build: "b1", in_sync: true, doctor: { level: "ok", codes: [] }, relay: { node: "h1", connected: true, browser: "ready" }, ...hub } }));
+  let stats = { ok: true, clients: 0, ws_clients: 2, ws_labels: ["muse-vm", "oracle-muse-wake"], last_id: 7 };
+  const events = { idFromName: (n) => n, get: () => ({ fetch: async () => { if (!stats) throw new Error("down"); return Response.json(stats); } }) };
+  const menv = { FLEET_KV: kv, HUB_TOKEN: "t", RENDER_URL: "", MONITOR_FRESH_MS: "0", EVENTS: events };
+  const get = async (e = menv, p = "/ai/monitor") => { const res = await worker.fetch(new Request(base + p), e); return { res, m: await res.json() }; };
+  const it = (m, id) => m.items.find((x) => x.id === id) || {};
+  kv._m.set("nodes", JSON.stringify(["h1", "h2"]));
+  node("h1", 60); node("h2", 60); setState();
+
+  let { res, m } = await get();
+  check("MON 정상이면 level ok", res.status === 200 && m.ok && m.v === 1 && m.level === "ok" && m.why.length === 0, JSON.stringify(m).slice(0, 400));
+  check("MON 공개 읽기 CORS", res.headers.get("access-control-allow-origin") === "*");
+  check("MON 모든 항목이 같은 칸 · 정해진 status", m.items.every((x) => ["id", "kind", "status", "age_s", "stale_after_s", "required", "why"].every((k) => k in x)
+    && ["ok", "warn", "stale", "down", "unknown"].includes(x.status)));
+  check("MON 호기 둘 · 실시간 둘 · AI 다섯", ["h1", "h2", "ws:muse-vm", "ws:oracle-muse-wake", "pickle", "muse", "chatgpt", "claude", "gemini"].every((id) => it(m, id).id === id));
+  check("MON 보고 없는 AI 는 ok 가 아니라 unknown · level 에 안 섞임", it(m, "claude").status === "unknown" && it(m, "claude").required === false);
+  check("MON WS 상태 노출", m.events.sse_clients === 0 && m.events.ws_clients === 2 && m.events.last_id === 7);
+
+  node("h2", 13 * 60); ({ m } = await get());
+  check("MON 12분 넘은 호기 stale → warn", it(m, "h2").status === "stale" && m.level === "warn" && m.why.includes("h2:late"), JSON.stringify(m.why));
+  node("h2", 21 * 60); ({ m } = await get());
+  check("MON 20분 넘은 호기 down → critical", it(m, "h2").status === "down" && m.level === "critical");
+  kv._m.delete("node:h2"); ({ m } = await get());
+  check("MON 기록 없는 호기 unknown → warn", it(m, "h2").status === "unknown" && m.level === "warn");
+  node("h2", 60, { tests_ok: false }); ({ m } = await get());
+  check("MON 시험 실패 warn", it(m, "h2").status === "warn" && it(m, "h2").why === "tests_failing");
+  node("h2", 60, { head: "zzz999" }); ({ m } = await get());
+  check("MON 두 호기 head 다름 표시", it(m, "hub").heads_match === false);
+  node("h2", 60);
+
+  setState({}, 51 * 60); ({ m } = await get());
+  check("MON 묵은 파이프라인 stale", it(m, "pipeline").status === "stale" && m.level === "warn");
+  kv._m.set("4ai:pause", JSON.stringify({ on: true })); ({ m } = await get());
+  check("MON 일시중단 중이면 묵은 상태를 경고하지 않음", it(m, "pipeline").status === "ok" && it(m, "pipeline").why === "paused");
+  kv._m.delete("4ai:pause");
+  setState({ relay: { node: "h1", connected: false } }); ({ m } = await get());
+  check("MON 중계 끊김 down", it(m, "relay").status === "down" && m.level === "critical");
+  setState({ doctor: { level: "warn", codes: ["warn:x"] } }); ({ m } = await get());
+  check("MON 의사 warn", it(m, "hub").status === "warn" && it(m, "hub").why === "doctor_warn");
+  setState();
+
+  stats = { ...stats, ws_clients: 1, ws_labels: ["muse-vm"] }; ({ m } = await get());
+  check("MON 실시간 수신기 하나 빠지면 warn(critical 아님)", it(m, "ws:oracle-muse-wake").status === "stale" && it(m, "ws:muse-vm").status === "ok" && m.level === "warn");
+  stats = null; ({ m } = await get());
+  check("MON 이벤트 DO 를 못 읽으면 unknown · 응답은 200", it(m, "ws:muse-vm").status === "unknown" && m.events === null && m.level === "warn");
+  stats = { ok: true, clients: 0, ws_clients: 2, ws_labels: ["muse-vm", "oracle-muse-wake"] };
+
+  r = await worker.fetch(new Request(base + "/mcp", { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_board", arguments: { format: "json" } } }) }), menv);
+  const raw = await r.text();
+  check("MON MCP get_board json 에 monitor", raw.includes("monitor") && raw.includes("ws:muse-vm"), raw.slice(0, 200));
+
+  const cenv = { ...menv, MONITOR_FRESH_MS: "60000" };
+  await get(cenv); node("h1", 21 * 60); ({ m } = await get(cenv));
+  check("MON 사본 안에서는 다시 읽지 않음", it(m, "h1").status === "ok" && typeof m.cache_age_s === "number");
+  ({ m } = await get());
+  check("MON 사본이 지나면 새로 계산", it(m, "h1").status === "down");
+  r = await worker.fetch(new Request(base + "/4ai/monitor", { method: "POST" }), menv);
+  check("MON POST 405", r.status === 405);
+  check("MON KV 쓰기 0", puts === 0, String(puts));
+  const empty = await get({ FLEET_KV: makeKV(), HUB_TOKEN: "t", MONITOR_FRESH_MS: "0" }, "/4ai/monitor");
+  check("MON 빈 허브도 200 · ok 로 치지 않음", empty.res.status === 200 && empty.m.level === "warn" && it(empty.m, "h1").status === "unknown", JSON.stringify(empty.m).slice(0, 300));
+}
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);
