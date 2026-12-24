@@ -1042,10 +1042,17 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     out = await call("browse", { url: "https://spa.test/", token: tok }, fenv);
     check("RELAY 없음: edge 결과로", !out.isError && out.content[0].text.includes("· edge"), out.content[0].text.slice(0, 200));
     // JS 페이지 → 오라클 Chromium
-    const n1 = attach("h1", [], (msg) => ({ type: "result", id: msg.id, ok: true, mem_mb: 500,
-      result: msg.args.url.endsWith("/lp")
-        ? { ok: true, status: 200, title: "LP", text: "가벼운 본문", via: "lightpanda", peak_mb: 30, fallback: "lightpanda:empty" }
-        : { ok: true, status: 200, title: "SPA", text: "렌더된 본문 " + msg.args.url, links: [["a", "https://spa.test/a"]], via: "chromium" } }));
+    const n1 = attach("h1", [], (msg) => {
+      if (msg.args.actions) {
+        return { type: "result", id: msg.id, ok: true, mem_mb: 500, result: { ok: true, status: 200, title: "FORM", text: "동작 뒤 본문", via: "chromium",
+          actions_done: ["type", "screenshot"], actions_result: [{ index: 0, action: "type", ok: true }, { index: 1, action: "screenshot", ok: true }],
+          screenshot: { mime: "image/png", bytes: 4, b64: "iVBORw0KGgo=" } } };
+      }
+      return { type: "result", id: msg.id, ok: true, mem_mb: 500,
+        result: msg.args.url.endsWith("/lp")
+          ? { ok: true, status: 200, title: "LP", text: "가벼운 본문", via: "lightpanda", peak_mb: 30, fallback: "lightpanda:empty" }
+          : { ok: true, status: 200, title: "SPA", text: "렌더된 본문 " + msg.args.url, links: [["a", "https://spa.test/a"]], via: "chromium" } };
+    });
     out = await call("browse", { url: "https://spa.test/", token: tok });
     check("hello 전(caps 없음)이면 no_worker → edge 결과 + 참고", out.content[0].text.includes("no_worker"), out.content[0].text.slice(0, 300));
     await relay.webSocketMessage(n1, JSON.stringify({ type: "hello", node: "h1", caps: ["fetch", "memory", "render"], mem_mb: 600, code: "abc" }));
@@ -1072,6 +1079,31 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     out = await call("browse", { url: "https://spa.test/form", token: tok, actions: [{ click: "#go" }] });
     const last = JSON.parse(n1.sent.filter((x) => x.includes('"job"')).pop());
     check("actions → render · 동작 전달", last.args.mode === "render" && last.args.actions[0].click === "#go");
+    // T16 — type · screenshot · 구조화 결과 · Worker 경계의 엄격한 검사
+    out = await call("browse", { url: "https://spa.test/form", token: tok,
+      actions: [{ click: "#go" }, { type: ["#q", "hi"] }, { screenshot: true }] });
+    t = out.content[0].text;
+    const actJob = JSON.parse(n1.sent.filter((x) => x.includes('"job"')).pop());
+    check("T16: click · type · screenshot 그대로 전달", actJob.args.actions.length === 3 && actJob.args.actions[1].type[1] === "hi" && actJob.args.actions[2].screenshot === true, JSON.stringify(actJob.args));
+    check("T16: 동작 결과 · 스크린샷 안내", t.includes("동작: type, screenshot") && t.includes("스크린샷: image/png 4바이트"), t);
+    check("T16: 스크린샷은 이미지 블록으로", out.content.length === 2 && out.content[1].type === "image" && out.content[1].mimeType === "image/png" && out.content[1].data === "iVBORw0KGgo=", JSON.stringify(out.content.slice(1)));
+    const sentAfter = n1.sent.filter((x) => x.includes('"job"')).length;
+    for (const [name, acts, want] of [
+      ["최대 단계 초과 거절", Array.from({ length: 11 }, () => ({ click: "#a" })), "too_many_actions"],
+      ["허용 밖 동작 거절", [{ eval: "document.cookie" }], "bad_actions:0:unknown"],
+      ["wait 합 상한", [{ wait: 5000 }, { wait: 5000 }, { wait: 100 }], "actions_too_slow"],
+      ["screenshot 두 장 거절", [{ screenshot: true }, { screenshot: true }], "too_many_screenshots"],
+      ["actions 형식 거절", "nope", "bad_actions:not_list"],
+    ]) {
+      out = await call("browse", { url: "https://spa.test/form", token: tok, actions: acts });
+      check(`T16: ${name}`, out.isError && out.content[0].text.includes(want), out.content[0].text.slice(0, 160));
+    }
+    check("T16: 거절된 actions 는 오라클로 안 간다", n1.sent.filter((x) => x.includes('"job"')).length === sentAfter, String(sentAfter));
+    const toolsRes = await worker.fetch(new Request(base + "/mcp", { method: "POST", headers: MCPH,
+      body: JSON.stringify(rpc(901, "tools/list", {})) }), renv);
+    const bTool = (await toolsRes.json()).result.tools.find((x) => x.name === "browse");
+    check("T16: browse 스키마 actions maxItems 10 · screenshot", bTool.inputSchema.properties.actions.maxItems === 10 &&
+      !!bTool.inputSchema.properties.actions.items.properties.screenshot, JSON.stringify(bTool.inputSchema.properties.actions).slice(0, 200));
     // 바쁨 · 시간 초과
     const quiet = attach("h2", [], null);
     await relay.webSocketMessage(quiet, JSON.stringify({ type: "hello", node: "h2", caps: ["fetch", "memory"], mem_mb: 900 }));

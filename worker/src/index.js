@@ -782,7 +782,7 @@ const MCP_TOOLS = [
     description:
       "웹 페이지를 서버에서 열어 본문 글(과 링크)만 돌려준다 — 화면 · 이미지 없이라 피클 원격 브라우저보다 한도를 훨씬 덜 쓴다. " +
       "find 로 필요한 줄만, max_chars 로 길이를 줄인다. mode: auto(기본, JS 페이지면 오라클 Lightpanda → 안 되면 Chromium) · fetch · render. " +
-      "actions 로 클릭 · 입력 · 스크롤(로그인 · 결제 · 가입 · 글 올리기는 하지 않는다). 같은 주소는 10분 캐시. 인증: 슬롯 토큰.",
+      "actions 로 클릭 · 입력(type) · 스크린샷(로그인 · 결제 · 가입 · 글 올리기는 하지 않는다). 같은 주소는 10분 캐시(actions 가 있으면 캐시 안 함). 인증: 슬롯 토큰.",
     inputSchema: {
       type: "object",
       properties: {
@@ -792,9 +792,21 @@ const MCP_TOOLS = [
         links: { type: "boolean", default: false, description: "링크 목록도(find 가 있으면 일치하는 것만)" },
         mode: { type: "string", enum: ["auto", "fetch", "render"], default: "auto" },
         actions: {
-          type: "array", maxItems: 8,
-          description: "render 전에 차례로: {click: 선택자} · {fill: [선택자, 글]} · {press: 키} · {wait: ms} · {scroll: 횟수} · {select: [선택자, 값]}",
-          items: { type: "object" },
+          type: "array", maxItems: 10,
+          description: "render 로 연 페이지에서 차례로(최대 10단계 · 허용 동작 한 가지만 든 객체): {click: 선택자} · {fill: [선택자, 글]} · {type: [선택자, 글]} · {press: 키} · {wait: ms(≤5000 · 합≤10000)} · {scroll: 1~10} · {select: [선택자, 값]} · {screenshot: true(1장)}. 실패하면 그 자리에서 멈추고 그때까지 연 글을 돌려준다.",
+          items: {
+            type: "object", additionalProperties: false,
+            properties: {
+              click: { type: "string" },
+              fill: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 2 },
+              type: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 2 },
+              press: { type: "string" },
+              wait: { type: "number" },
+              scroll: { type: "number" },
+              select: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 2 },
+              screenshot: { type: "boolean" },
+            },
+          },
         },
         fresh: { type: "boolean", default: false, description: "true 면 캐시를 건너뛴다" },
         token: { type: "string", description: "슬롯 토큰(헤더를 못 쓸 때만)" },
@@ -3439,6 +3451,10 @@ const NOTE_TYPES = ["rule", "decision", "state", "event", "note"];
 const BROWSE_MAX_CHARS = 12000;
 const BROWSE_DEFAULT_CHARS = 3000;
 const BROWSE_LINKS = 25;
+const BROWSE_ACTIONS_MAX = 10;        // T16 — ai_hub/browse.py MAX_ACTIONS 와 같아야 한다
+const BROWSE_ACTION_KEYS = ["click", "fill", "type", "press", "wait", "scroll", "select", "screenshot"];
+const BROWSE_WAIT_TOTAL_MS = 10000;   // 한 번의 browse 에서 wait 합 상한
+const BROWSE_SHOT_B64_MAX = 450000;   // 300KB PNG → base64 약 400KB
 const EDGE_FETCH_BYTES = 400000;
 const BROWSE_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 pickle-4ai";
 const MEMORY_RAW = "https://raw.githubusercontent.com/watersun79-source/ai-token-optimization/main/";
@@ -4417,11 +4433,61 @@ const BROWSE_HINTS = {
   timeout: "50초 안에 못 열었다 — mode:fetch 로 가볍게, 또는 잠시 뒤 다시",
   daily_cap: "오늘 중계 상한에 닿았다(UTC 자정 초기화)",
   browser_missing: "Chromium 설치 중 — 가벼운 받기(mode:fetch)는 된다",
+  bad_actions: "actions 형식이 맞지 않는다 — {click: 선택자} · {fill|type: [선택자, 글]} · {press: 키} · {wait: ms≤5000} · {scroll: 1~10} · {select: [선택자, 값]} · {screenshot: true} 한 가지만 든 객체",
+  too_many_actions: "actions 는 최대 10단계까지",
+  actions_too_slow: "wait 합이 10초를 넘는다 — 나눠 부른다",
+  too_many_screenshots: "screenshot 은 한 번에 1장까지",
 };
 
 function browseHint(err) {
   const key = String(err || "").split(":")[0];
   return BROWSE_HINTS[key] || (key === "blocked" ? "사설망 · 메타데이터 주소는 열지 않는다" : undefined);
+}
+
+// T16 — actions 를 오라클로 보내기 전에 Worker 경계에서 엄격히 검사한다(오라클 validate_actions 와 같은 규칙).
+// 허용 동작 한 가지만 든 객체만 · 최대 BROWSE_ACTIONS_MAX 단계 · wait 합 · screenshot 1장.
+function validateBrowseActions(raw) {
+  if (!Array.isArray(raw)) return { actions: null, error: "bad_actions:not_list" };
+  if (raw.length > BROWSE_ACTIONS_MAX) return { actions: null, error: `too_many_actions:${raw.length}>${BROWSE_ACTIONS_MAX}` };
+  const out = [];
+  let waits = 0, shots = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const a = raw[i];
+    if (!a || typeof a !== "object" || Array.isArray(a)) return { actions: null, error: `bad_actions:${i}:shape` };
+    const keys = Object.keys(a);
+    if (keys.length !== 1 || !BROWSE_ACTION_KEYS.includes(keys[0])) return { actions: null, error: `bad_actions:${i}:unknown` };
+    const k = keys[0], v = a[k];
+    const str = (x, max) => typeof x === "string" && x.trim().length > 0 && x.length <= max;
+    const pair = (x, max2) => Array.isArray(x) && x.length === 2 && str(x[0], 300) && typeof x[1] === "string" && x[1].length <= max2;
+    if (k === "click") {
+      if (!str(v, 300)) return { actions: null, error: `bad_actions:${i}:click` };
+      out.push({ click: v });
+    } else if (k === "fill" || k === "type") {
+      if (!pair(v, 2000)) return { actions: null, error: `bad_actions:${i}:${k}` };
+      out.push({ [k]: [v[0], v[1]] });
+    } else if (k === "press") {
+      if (!str(v, 40)) return { actions: null, error: `bad_actions:${i}:press` };
+      out.push({ press: v });
+    } else if (k === "wait") {
+      if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > 5000) return { actions: null, error: `bad_actions:${i}:wait` };
+      waits += Math.floor(v);
+      if (waits > BROWSE_WAIT_TOTAL_MS) return { actions: null, error: `actions_too_slow:${waits}>${BROWSE_WAIT_TOTAL_MS}` };
+      out.push({ wait: Math.floor(v) });
+    } else if (k === "scroll") {
+      if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 10) return { actions: null, error: `bad_actions:${i}:scroll` };
+      out.push({ scroll: v });
+    } else if (k === "select") {
+      if (!pair(v, 200)) return { actions: null, error: `bad_actions:${i}:select` };
+      out.push({ select: [v[0], v[1]] });
+    } else if (k === "screenshot") {
+      if (v !== true) return { actions: null, error: `bad_actions:${i}:screenshot` };
+      shots++;
+      if (shots > 1) return { actions: null, error: `too_many_screenshots:${shots}>1` };
+      out.push({ screenshot: true });
+    }
+  }
+  if (!out.length) return { actions: null, error: "bad_actions:empty" };
+  return { actions: out, error: null };
 }
 
 function browseResult(res, args, url) {
@@ -4451,7 +4517,19 @@ function browseResult(res, args, url) {
     out += "\n\n링크:\n" + links.slice(0, BROWSE_LINKS).map(([t, h]) => `- ${t} → ${h}`).join("\n");
   }
   if (Array.isArray(res.actions_done) && res.actions_done.length) out += `\n\n동작: ${res.actions_done.join(", ")}`;
-  return { content: [{ type: "text", text: out }], isError: false };
+  if (res.action_error && typeof res.action_error === "object") {
+    out += `\n동작 실패: ${clip(String(res.action_error.action || "?"), 20)} (${Number(res.action_error.index) + 1}번째) — ` +
+      `${clip(String(res.action_error.error || ""), 120)} — 거기서 멈췄다`;
+  }
+  if (res.actions_stopped === "action_budget") out += "\n남은 동작은 시간이 모자라 멈췄다";
+  const shot = res.screenshot;
+  if (shot && typeof shot === "object" && typeof shot.bytes === "number") out += `\n스크린샷: ${shot.mime === "image/jpeg" ? "image/jpeg" : "image/png"} ${Math.floor(shot.bytes)}바이트`;
+  const content = [{ type: "text", text: out }];
+  if (shot && typeof shot.b64 === "string" && shot.b64.length > 0 && shot.b64.length <= BROWSE_SHOT_B64_MAX
+      && /^[A-Za-z0-9+/=]+$/.test(shot.b64)) {
+    content.push({ type: "image", data: shot.b64, mimeType: shot.mime === "image/jpeg" ? "image/jpeg" : "image/png" });
+  }
+  return { content, isError: false };
 }
 
 function relayAgent(request, env, args) {
@@ -4475,7 +4553,15 @@ async function toolBrowse(args, request, env) {
   if (!/^https?:\/\//i.test(url) || url.length > 2000) return browseResult({ ok: false, error: "bad_url" }, args, url);
   if (!edgeUrlOk(url)) return browseResult({ ok: false, error: "blocked:private" }, args, url);
   const mode = ["auto", "fetch", "render"].includes(args.mode) ? args.mode : "auto";
-  const actions = Array.isArray(args.actions) && args.actions.length ? args.actions.slice(0, 8) : null;
+  let actions = null;
+  if (args.actions !== undefined && args.actions !== null) {
+    if (!Array.isArray(args.actions)) return browseResult({ ok: false, error: "bad_actions:not_list" }, args, url);
+    if (args.actions.length) {
+      const va = validateBrowseActions(args.actions);
+      if (va.error) return browseResult({ ok: false, error: va.error }, args, url);
+      actions = va.actions;
+    }
+  }
   let edge = null;
   if (!actions && mode !== "render") {
     edge = await edgeFetch(url);
