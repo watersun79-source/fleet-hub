@@ -5809,9 +5809,125 @@ async function buildBoardTask(env, id) {
     ais, board_ok: !!board, more: "/4ai/board" };
 }
 
+// ── 통합 감시(/4ai/monitor · get_board format=json 의 monitor) — 2026-12-25 T473 ──────────────
+// 이미 있는 값(호기 · 허브 · 파이프라인 · 중계 · 실시간 연결 · AI 다섯)을 한 모양으로만 다시 편다.
+//   항목: {id, kind, status, age_s, stale_after_s, required, why, …}
+//   status: ok · warn(살아 있는데 이상) · stale(소식이 늦음) · down(끊김) · unknown(볼 값이 없음 — ok 로 치지 않는다)
+//   level: required 항목만 본다. down 이 있으면 critical, 그 밖에 ok 가 아닌 것이 있으면 warn.
+// 읽기 전용: KV 쓰기 0 · 새 크론 0 · 외부 호출 0. DO 는 /stats 한 번. 사본 15초(MONITOR_FRESH_MS).
+const MONITOR_V = 1;
+const MONITOR_FRESH_MS = 15000;
+const MONITOR_NODES = ["h1", "h2"];
+const MONITOR_WS_SLOTS = ["muse-vm", "oracle-muse-wake"];   // 늘 붙어 있어야 하는 실시간 수신기
+const MONITOR_AIS = ["pickle", "muse", "chatgpt", "claude", "gemini"];
+const MONITOR_NODE_LATE_S = 12 * 60;   // 호기 기록은 5분(절약 모드 약 10분)마다 — 12분이면 한 번 이상 빠졌다
+const MONITOR_RENDER_STALE_S = 45 * 60;   // 깨우기 10분(절약 모드 30분) + 여유
+let monitorCache = null;   // { at, body }
+
+async function readEventStats(env) {
+  const stub = eventsStub(env);
+  if (!stub) return null;
+  try {
+    const j = await (await stub.fetch(new Request("https://events/stats"))).json();
+    return j && j.ok === true ? j : null;
+  } catch (_) { return null; }
+}
+
+function monitorOf(b, ev, t) {
+  const age = (v) => (typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.round(v)) : null);
+  const items = [];
+  const add = (id, kind, status, required, ageS, staleS, why, extra) => items.push({ id, kind, status, age_s: age(ageS),
+    stale_after_s: staleS, required, why: why || null, ...(extra || {}) });
+
+  const servers = b.servers || {};
+  for (const id of [...new Set([...MONITOR_NODES, ...Object.keys(servers)])]) {
+    const n = servers[id];
+    if (!n) { add(id, "node", "unknown", true, null, STALE_SEC, "no_data"); continue; }
+    const a = age(n.age_s);
+    let s = "ok", why = null;
+    if (a === null) { s = "unknown"; why = "no_age"; }
+    else if (a > STALE_SEC) { s = "down"; why = "silent"; }
+    else if (a > MONITOR_NODE_LATE_S) { s = "stale"; why = "late"; }
+    else if (n.tests_ok === false) { s = "warn"; why = "tests_failing"; }
+    add(id, "node", s, true, a, STALE_SEC, why, { late_after_s: MONITOR_NODE_LATE_S, head: n.head ?? null, tests_ok: n.tests_ok ?? null,
+      cpu_pct: n.cpu_pct ?? null, steal_pct: n.steal_pct ?? null, mem_pct: n.mem_pct ?? null, disk_pct: n.disk_pct ?? null });
+  }
+
+  const pl = b.pipeline || {};
+  const pAge = age(pl.state_age_s);
+  const paused = !!b.paused;
+  add("pipeline", "hub", pAge === null ? "unknown" : pAge > BRIEF_STATE_STALE_S && !paused ? "stale" : "ok", true, pAge, BRIEF_STATE_STALE_S,
+    paused ? "paused" : pAge === null ? "no_state" : pAge > BRIEF_STATE_STALE_S ? "state_stale" : null,
+    { round_id: pl.round_id ?? null, progress: pl.progress ?? null, current: pl.current ?? null });
+
+  const hub = b.hub || {};
+  const doc = b.doctor && b.doctor.level ? b.doctor : null;
+  const heads = [...new Set(Object.values(servers).map((n) => n && n.head).filter(Boolean))];
+  const docBad = !!doc && (doc.level === "warn" || doc.level === "critical");
+  add("hub", "hub", docBad ? (doc.level === "critical" ? "down" : "warn") : hub.in_sync === false ? "warn"
+    : hub.in_sync === true || doc ? "ok" : "unknown", true, pAge, BRIEF_STATE_STALE_S,
+  docBad ? `doctor_${doc.level}` : hub.in_sync === false ? "deploy_pending" : hub.in_sync === true || doc ? null : "no_data",
+  { build: hub.build ? String(hub.build).slice(0, 12) : null, in_sync: hub.in_sync ?? null,
+    heads_match: heads.length ? heads.length === 1 : null, codes: doc ? (doc.codes || []).slice(0, 5) : [] });
+
+  const rl = b.relay;
+  add("relay", "relay", !rl || typeof rl.connected !== "boolean" ? "unknown" : !rl.connected ? "down" : rl.browser && rl.browser !== "ready" ? "warn" : "ok",
+    true, null, null, !rl || typeof rl.connected !== "boolean" ? "no_data" : !rl.connected ? "disconnected" : rl.browser && rl.browser !== "ready" ? "browser_not_ready" : null,
+    { node: rl ? rl.node ?? null : null, browser: rl ? rl.browser ?? null : null });
+
+  // 실시간 연결 — 끊겨도 폴링 백업이 있어 critical 로는 올리지 않는다(stale → warn)
+  const labels = ev && Array.isArray(ev.ws_labels) ? ev.ws_labels : [];
+  for (const slot of MONITOR_WS_SLOTS) {
+    add(`ws:${slot}`, "realtime", !ev ? "unknown" : labels.includes(slot) ? "ok" : "stale", true, null, null,
+      !ev ? "events_unreachable" : labels.includes(slot) ? null : "not_connected");
+  }
+
+  const rAge = age(b.render_age_s);
+  add("render", "view", rAge === null ? "unknown" : rAge > MONITOR_RENDER_STALE_S ? "stale" : "ok", false, rAge, MONITOR_RENDER_STALE_S,
+    rAge === null ? "no_data" : rAge > MONITOR_RENDER_STALE_S ? "late" : null);
+
+  // AI — 스스로 알린 말의 나이와 한도. 쉬는 것도 정상이라 level 에는 넣지 않는다.
+  for (const id of MONITOR_AIS) {
+    const a = (b.ais && b.ais[id]) || {};
+    const says = a.says || null;
+    const q = a.quota_top || null;
+    const quotaBad = !!q && !!q.state && q.state !== "green";
+    let s = "ok", why = null;
+    if (!says) { s = "unknown"; why = "no_report"; }
+    else if (says.stale) { s = "stale"; why = "report_old"; }
+    else if (says.state === "blocked") { s = "warn"; why = "blocked"; }
+    if (quotaBad && (s === "ok" || s === "unknown")) { s = "warn"; why = `quota_${q.state}`; }
+    add(id, "ai", s, false, says ? says.ago_s : null, BOARD_SAYS_STALE_S, why, { state: says ? says.state ?? null : null, turn: a.turn ?? null,
+      open_tasks: a.open_tasks ?? null, quota: q ? { id: q.id, pct: q.pct, state: q.state, resets_at: q.resets_at } : null });
+  }
+
+  const bad = items.filter((x) => x.required && x.status !== "ok");
+  const count = { ok: 0, warn: 0, stale: 0, down: 0, unknown: 0 };
+  for (const x of items) count[x.status] += 1;
+  return {
+    ok: true, v: MONITOR_V, ts: t, level: bad.some((x) => x.status === "down") ? "critical" : bad.length ? "warn" : "ok",
+    why: bad.map((x) => `${x.id}:${x.why || x.status}`), count, items,
+    events: ev ? { sse_clients: ev.clients ?? null, ws_clients: ev.ws_clients ?? null, ws_labels: labels, last_id: ev.last_id ?? null } : null,
+  };
+}
+
+async function monitorResponse(env) {
+  const now = Date.now();
+  const fresh = revMs(env, "MONITOR_FRESH_MS", MONITOR_FRESH_MS);
+  let c = monitorCache;
+  if (!c || now - c.at >= fresh) {
+    const [b, ev] = await Promise.all([buildBoard(env), readEventStats(env)]);
+    c = monitorCache = { at: now, body: monitorOf(b, ev, Math.floor(now / 1000)) };
+  }
+  return json({ ...c.body, cache_age_s: Math.max(0, Math.round((now - c.at) / 1000)) });
+}
+
 async function toolGetBoard(args, env) {
+  if (args.format === "json") {
+    const [b, ev] = await Promise.all([buildBoard(env), readEventStats(env)]);
+    return toolResult({ hub: HUB_URL, ...b, monitor: monitorOf(b, ev, nowSec()) });
+  }
   const b = await buildBoard(env);
-  if (args.format === "json") return toolResult({ hub: HUB_URL, ...b });
   return { content: [{ type: "text", text: boardMd(b) }] };
 }
 
@@ -6842,6 +6958,10 @@ async function route(request, env, ctx) {
       const b = await buildBrief(env, url.searchParams.get("daily") !== "0");
       return json(url.searchParams.get("full") === "1" ? b : compactBrief(b));
     }
+    if (path === "/4ai/monitor") {
+      if (request.method !== "GET") return json({ ok: false, error: "use GET" }, 405);
+      return monitorResponse(env);
+    }
     if (path === "/4ai/glance") {
       const g = await buildGlance(env);
       return jsonEtag(g, request, g.rev);
@@ -7135,7 +7255,7 @@ async function route(request, env, ctx) {
 
 // 인증 없는 읽기 끝점 — 다른 주소의 앱(피클 미니 앱 · 아이폰 홈 화면 웹앱)이 브라우저에서 바로 읽게 CORS 를 연다.
 // 쿠키 · 인증 헤더는 쓰지 않으므로 * 로 충분하다(쓰기 · 인증 끝점은 그대로).
-const PUBLIC_READ = new Set(["/status", "/4ai/brief", "/4ai/board", "/board", "/4ai/glance", "/4ai/glance/rev", "/4ai/rev", "/4ai/events", "/events", "/4ai/events/ws", "/events/ws", "/4ai/series", "/4ai/dash.json", "/usage", "/4ai/usage",
+const PUBLIC_READ = new Set(["/status", "/4ai/brief", "/4ai/board", "/board", "/4ai/monitor", "/4ai/glance", "/4ai/glance/rev", "/4ai/rev", "/4ai/events", "/events", "/4ai/events/ws", "/events/ws", "/4ai/series", "/4ai/dash.json", "/usage", "/4ai/usage",
   "/4ai/state", "/4ai/history", "/4ai/health", "/memory", "/relay/status", "/last-tick", "/4ai/pause", "/pause",
   "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource", "/.well-known/openid-configuration"]);
 

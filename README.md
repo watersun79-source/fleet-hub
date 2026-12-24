@@ -186,6 +186,10 @@ OAuth 로그인을 시작한다. 인증 없이 그냥 200 을 주면 Gemini 는 
   같은 뜻이면 `If-None-Match` → **304(본문 0)**. 서버는 rev 를 인스턴스에 기억해 두고 사본이 살아 있으면 KV · DO 를 다시 읽지 않는다 —
   쓰기(`/push` · 상태 게시 · 판 쓰기)가 있으면 그 자리에서 버린다. 남의 인스턴스가 쓴 경우만 기본 20초까지 `x-rev-cache: stale`
   로 바로 내주고 새 계산은 응답 뒤에 한다(`GLANCE_REV_FRESH_MS` · `GLANCE_REV_STALE_MS` 로 조정).
+* `GET /4ai/monitor` (별칭 `/ai/monitor`) — 피클 · 뮤즈 · 3AI · 오라클 h1/h2 · 허브 · 중계 · 실시간 연결을 **한 모양**으로:
+  `items[] = {id, kind, status, age_s, stale_after_s, required, why, …}`, `status` 는 ok · warn · stale · down · unknown(값이 없으면 ok 로 치지 않는다).
+  호기는 12분 넘으면 stale, 20분 넘으면 down. `level` 은 `required` 항목만 본다(AI · Render 는 표시만). KV 쓰기 0 · 사본 15초(`MONITOR_FRESH_MS`).
+  5초 폴링은 하지 말고, `/ai/events/ws` 의 `update` 를 받았을 때나 60초마다 읽는다. MCP 는 `get_board {format:"json"}` 의 `monitor`.
 * `GET /4ai/series` — 호기별 최근 24시간 추이 `{cols: [t, cpu_pct, mem_pct, disk_pct, load1], nodes: {h1: [[…]], h2: […]}}`.
   /push 가 KV 에 실제로 쓸 때(9분에 한 번)만 DO 에 한 점(5분 안은 바꿔 끼움, 300점 · 24시간). KV 쓰기 0. `/4ai/dash.json` 의 `series` 에도.
 * 인증 없는 읽기(`/status` · `/4ai/brief` · `/4ai/board` · `/4ai/glance` · `/4ai/series` · `/4ai/dash.json` · `/usage` · `/4ai/state` · `/4ai/history` · `/4ai/health` · `/memory` …)는
