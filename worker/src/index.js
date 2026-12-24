@@ -4363,7 +4363,8 @@ async function edgeFetch(url) {
     return { ...base, ...out, js_hint: JS_HINT_RE.test(body.slice(0, 200000)) && out.text.length < 1500,
       app_shell: appShell(out.text, body) };
   }
-  if (ctype.startsWith("text/") || ctype.includes("json") || ctype.includes("xml")) {
+  // docx · xlsx · pptx 형식 이름(openxmlformats)에도 'xml' 이 있다 — zip 바이트를 글로 풀지 않고 오라클(MarkItDown)로 넘긴다
+  if (ctype.startsWith("text/") || ctype.includes("json") || (ctype.includes("xml") && !ctype.includes("openxmlformats"))) {
     return { ...base, title: "", text: tidyText(body), links: [] };
   }
   return { ok: false, error: `unsupported_type:${ctype.split(";")[0] || "?"}`, status: r.status };
