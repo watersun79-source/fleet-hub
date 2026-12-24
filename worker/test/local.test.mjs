@@ -1000,6 +1000,10 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
         { status: 200, headers: { "content-type": "text/html" } });
     }
     if (url.startsWith("https://pdf.test/")) return new Response("%PDF", { status: 200, headers: { "content-type": "application/pdf" } });
+    if (url.startsWith("https://docx.test/")) {
+      return new Response("PK\u0003\u0004word/document.xml", { status: 200,
+        headers: { "content-type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document" } });
+    }
     throw new Error("unexpected fetch " + url);
   };
   const call = async (name, args, env = renv, headers = MCPH) => {
@@ -1030,6 +1034,10 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     check("browse 메타데이터 주소 막음", out.isError && out.content[0].text.includes("blocked"));
     out = await call("browse", { url: "file:///etc/passwd", token: tok });
     check("browse http(s) 만", out.isError && out.content[0].text.includes("bad_url"));
+    // 2026-12-24: docx 는 edge 에서 글로 풀지 않는다(형식 이름의 'xml') — 오라클 MarkItDown 몫
+    out = await call("browse", { url: "https://docx.test/a.docx", token: tok }, fenv);
+    check("docx: edge 가 zip 바이트를 글로 내지 않음", out.isError && !out.content[0].text.includes("PK") &&
+      !out.content[0].text.includes("· edge"), out.content[0].text.slice(0, 200));
     // 중계가 배포되지 않은 Worker(RELAY 없음) — JS 페이지는 edge 결과라도
     out = await call("browse", { url: "https://spa.test/", token: tok }, fenv);
     check("RELAY 없음: edge 결과로", !out.isError && out.content[0].text.includes("· edge"), out.content[0].text.slice(0, 200));
@@ -1054,6 +1062,12 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     out = await call("browse", { url: "https://spa.test/lp", token: tok });
     t = out.content[0].text;
     check("browse: via lightpanda · 30MB · 넘김 표시", t.includes("lightpanda") && t.includes("30MB") && t.includes("넘김: lightpanda:empty"), t);
+    // PDF · docx 는 edge 가 못 읽는다 → 오라클(auto) — 오라클 browse.py 가 MarkItDown 으로 글로 바꾼다
+    for (const u of ["https://pdf.test/r.pdf", "https://docx.test/r.docx"]) {
+      await call("browse", { url: u, token: tok });
+      const j = JSON.parse(n1.sent.filter((x) => x.includes('"job"')).pop());
+      check(`문서는 오라클로(${u.split("/")[2]})`, j.args.url === u && j.args.mode === "auto", JSON.stringify(j.args));
+    }
     // actions 는 render 로, 캐시하지 않는다
     out = await call("browse", { url: "https://spa.test/form", token: tok, actions: [{ click: "#go" }] });
     const last = JSON.parse(n1.sent.filter((x) => x.includes('"job"')).pop());
