@@ -508,8 +508,12 @@ check("mcp get_fleet_status 노드 필터", Object.keys(j.result.structuredConte
     // 2026-12-10 사용자: 서버는 간단히 · AI 는 두 줄 요약 · 동그라미는 직관적으로(남은 한도 = 배터리처럼)
     check(`${pth} 진행 상태 · 통합 작업 · 결론 한눈에`, ["function stChip", "function openJob", 'id="job"', '"steps"', "J.q", "function grade", "legend(ct)", "R.confirmed", '"$1호기"']
       .every((k) => mh.includes(k)) && !mh.includes('id="day"'));
-    check(`${pth} 간단 · 두 줄 · 남은 한도`, ["function twoLines", "function quotaRing", '"남음"', '"dots"', '"1호기"', 'id="why"'].every((k) => mh.includes(k)) &&
-      !mh.includes('id="banner"'));
+    check(`${pth} 간단 · 두 줄 · 쓴 한도(사용%)`, ["function twoLines", "function quotaRing", '"사용"', '"쓴 한도"', '"dots"', '"1호기"', 'id="why"'].every((k) => mh.includes(k)) &&
+      !mh.includes('"남음"') && !mh.includes('id="banner"'));
+    // 2026-12-26 T5(피클 대리): 넘침 방지(overflow-x · 카드 hidden) · 결론 머리줄(확정·미검증 수 + 한 줄) · 칸 통일(12px 14px)
+    check(`${pth} T5 넘침 방지 · 결론 머리줄 · 칸 통일`, ["overflow-x:hidden", "border-radius:20px;padding:12px 14px;overflow:hidden}", '"확정 " + (ct.confirmed || 0) + " · 미검증 "',
+      ".ai{display:flex;flex-direction:column;gap:6px;min-width:0;padding:12px 14px}", ".tile{display:flex;flex-direction:column;gap:7px;min-width:0;padding:12px 14px}"].every((k) => mh.includes(k)) &&
+      !mh.includes("padding:10px 12px") && !mh.includes("padding:11px 12px"));
   }
   check("사용량 읽기는 KV 쓰기 0", fenv.FLEET_KV._m.size === w0);
   await fenv.FLEET_KV.put("4ai:state", JSON.stringify({ round_id: "r-none", pipeline_at: new Date().toISOString() }));
