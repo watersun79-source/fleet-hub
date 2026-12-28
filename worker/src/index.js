@@ -5621,7 +5621,11 @@ async function eventsResponse(request, env, ctx) {
 
 // GET /4ai/events/ws (또는 /4ai/events + Upgrade: websocket) → FleetEventHub WebSocket Hibernation.
 // SSE 와 같은 이벤트(hello → update …, 같은 rev · sig · muse_changed)를 같은 글(`id/event/data` + 빈 줄)로 보낸다.
-// 클라이언트 → 서버: 글자 `ping` → `pong`(DO 를 깨우지 않는 자동 응답) · {"type":"resume","last_id":N} 로 메꾸기.
+// 클라이언트 → 서버: 글자 `ping` → `pong`(DO 를 깨우지 않는 자동 응답) · {"type":"resume","last_id":N} 로 메꾸기 ·
+//   {"type":"sync","afterSeq":N} · {"type":"mode","mode":"wake"|"full"} (2026-12-28).
+// ?mode=wake — wake-only: 본문 대신 {"type":"wake",seq,kind,at} 1줄만 보내고 내용은 HTTP pull 로 받는다.
+// ?sync=1 — sync-first: {"type":"sync","afterSeq":N} 가 오기 전에는 live 를 보내지 않고, 오면 seq>N 만 한 번에 replay
+//   한 뒤 synced:true 로 바꿔 live 를 잇는다(Replay XOR Live). 둘 다 opt-in — 안 주면 기존과 100% 같다.
 // ?last_id= · Last-Event-ID 헤더 둘 다 받는다. 접근 규칙은 SSE 와 같은 공개 읽기(PUBLIC_READ).
 async function eventsWsResponse(request, env) {
   if (request.method !== "GET") return json({ ok: false, error: "use GET" }, 405);
@@ -5640,6 +5644,9 @@ async function eventsWsResponse(request, env) {
   const q = new URLSearchParams({ hello });
   const slot = String(url.searchParams.get("slot") || "").replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 24);
   if (slot) q.set("slot", slot);
+  const mode = String(url.searchParams.get("mode") || "").toLowerCase();
+  if (mode === "wake") q.set("mode", "wake");
+  if (["1", "true"].includes(String(url.searchParams.get("sync") || "").toLowerCase())) q.set("sync", "1");
   const last = String(request.headers.get("last-event-id") || url.searchParams.get("last_id") || "").slice(0, 24);
   // 101 응답은 webSocket 속성이 붙어야 하므로 SSE 처럼 새 Response 로 감싸지 않고 그대로 돌려준다.
   // 업그레이드 요청은 원래 request 를 이어받아 새 주소로만 바꿔 넘긴다(Upgrade · Sec-WebSocket-* 헤더 보존).
@@ -5655,6 +5662,12 @@ async function eventsWsResponse(request, env) {
 //    publish · 클라이언트 메시지가 올 때만 깨어난다. `ping` → `pong` 은 DO 를 깨우지 않는다(자동 응답).
 //  · 잠든 사이 메모리(this.n · this.recent)는 사라지므로 ev:state 한 줄에 최근 이벤트를 저장했다가 첫 요청에 되살린다.
 //  · 보내는 프레임은 SSE 한 덩이와 같은 글(`id: …\nevent: …\ndata: …\n\n`) — 기존 SSE 파서를 그대로 쓴다.
+//  · 2026-12-28 opt-in 둘 (기본값은 기존과 100% 같다):
+//      - wake-only: ?mode=wake 또는 {"type":"mode","mode":"wake"} → 본문 대신 {"type":"wake", seq, kind, at} 1줄
+//        (seq = 기존 SSE `id:` 값 = 이벤트 번호 n). 내용은 HTTP pull(/4ai/board · /4ai/brief …)로 읽는다.
+//      - sync-first(Replay XOR Live): ?sync=1 로 붙으면 synced:false 로 시작해 live 를 받지 않고,
+//        {"type":"sync","afterSeq":N} 가 오면 seq>N 인 recent 이벤트만 await 없는 동기 루프로 한 번에 replay 한 뒤
+//        synced:true 로 바꾼다. 그 뒤 publish 부터 live — 끊긴 사이 이벤트가 정확히 한 번, 순서대로 온다.
 export class FleetEventHub {
   constructor(state, env) {
     this.state = state;
@@ -5689,6 +5702,7 @@ export class FleetEventHub {
         await this.ensureLoaded();
         const ws = this.wsSocketInfo();
         return json({ ok: true, clients: this.clients.size, ws_clients: ws.length, total_clients: this.clients.size + ws.length,
+          ws_wake: ws.filter((x) => x.wake).length, ws_unsynced: ws.filter((x) => x.synced === false).length,
           recent: this.recent.length,
           last_id: this.recent.length ? this.recent[this.recent.length - 1].n : null,
           labels: [...this.clients.values()].map((c) => c.label).filter(Boolean).slice(0, 64),
@@ -5717,7 +5731,8 @@ export class FleetEventHub {
     } catch (_) { /* 저장소를 못 읽어도 실시간 푸시는 그대로 */ }
   }
 
-  // 살아 있는 WS 소켓과 첨부(slot · since) — state.getWebSockets() 는 hibernation 중에도 남는다.
+  // 살아 있는 WS 소켓과 첨부(slot · since · wake · synced) — state.getWebSockets() 는 hibernation 중에도 남는다.
+  //  synced 는 명시적 false 일 때만 대기(sync-first)로 본다 — 첨부에 synced 가 없는 기존 소켓은 곧바로 live(하위 호환).
   wsSocketInfo() {
     const out = [];
     let list = [];
@@ -5725,7 +5740,8 @@ export class FleetEventHub {
     for (const ws of list || []) {
       let a = {};
       try { a = ws.deserializeAttachment() || {}; } catch (_) { a = {}; }
-      out.push({ ws, label: typeof a.slot === "string" ? a.slot : "", since: Number(a.since) || 0 });
+      out.push({ ws, label: typeof a.slot === "string" ? a.slot : "", since: Number(a.since) || 0,
+        wake: a.wake === true, synced: a.synced !== false });
     }
     return out;
   }
@@ -5740,6 +5756,8 @@ export class FleetEventHub {
 
   // WebSocket 업그레이드 — state.acceptWebSocket 으로 넘기고 101 응답을 그대로 돌려준다.
   // hello · last_id 메꾸기는 SSE stream() 과 같은 순서(hello → 끊긴 사이 이벤트)로 보낸다.
+  // ?mode=wake 면 hello 도 JSON 1줄(wakeHello)이고 update 도 wakeLine 1줄.
+  // ?sync=1 이면 synced:false 로 시작 — 연결 때의 last_id 메꾸기는 하지 않고 {"type":"sync",afterSeq} 가 맡는다.
   async wsConnect(request, url) {
     if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket") {
       return json({ ok: false, error: "websocket_only", hint: "GET /ai/events/ws?slot=<name> (Upgrade: websocket)" }, 426);
@@ -5747,16 +5765,21 @@ export class FleetEventHub {
     await this.ensureLoaded();
     const slot = (url.searchParams.get("slot") || "").replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 24);
     const hello = (url.searchParams.get("hello") || "").slice(0, 700);
+    const wake = String(url.searchParams.get("mode") || "").toLowerCase() === "wake";
+    const syncFirst = ["1", "true"].includes(String(url.searchParams.get("sync") || "").toLowerCase());
     const lastId = Number(request.headers.get("last-event-id") || url.searchParams.get("last_id") || 0) || 0;
     const wsNow = this.wsSocketInfo();
     if (this.clients.size + wsNow.length >= EVENTS_MAX_CLIENTS) this.evictOldest(wsNow);
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     if (slot) this.state.acceptWebSocket(server, [slot]); else this.state.acceptWebSocket(server);
-    try { server.serializeAttachment({ slot, since: Date.now() }); } catch (_) { /* 없음 */ }
+    const att = { slot, since: Date.now() };
+    if (wake) att.wake = true;
+    if (syncFirst) att.synced = false;     // sync 메시지가 올 때까지 live 를 받지 않는다(Replay XOR Live)
+    try { server.serializeAttachment(att); } catch (_) { /* 없음 */ }
     try {
-      if (hello) server.send(`event: hello\ndata: ${hello}\n\n`);
-      if (lastId) for (const e of this.recent) if (e.n > lastId) server.send(renderSse(e));
+      if (hello) server.send(wake ? wakeHello(hello, this.n || null) : `event: hello\ndata: ${hello}\n\n`);
+      if (lastId && !syncFirst) for (const e of this.recent) if (e.n > lastId) server.send(wake ? wakeLine(e) : renderSse(e));
     } catch (_) { /* 방금 연 소켓 */ }
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -5832,9 +5855,12 @@ export class FleetEventHub {
     this.recent.push(e);
     while (this.recent.length > EVENTS_KEEP) this.recent.shift();
     const text = renderSse(e);
+    let wakeText = null;
     const ws = this.wsSocketInfo();
     for (const x of ws) {
-      try { x.ws.send(text); } catch (_) { try { x.ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
+      if (x.synced === false) continue;     // sync-first — sync 전에는 live 를 보내지 않는다(밀린 것은 sync 가 recent 에서 replay)
+      try { x.ws.send(x.wake ? (wakeText ??= wakeLine(e)) : text); }
+      catch (_) { try { x.ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
     }
     for (const c of [...this.clients.values()]) c.send(text);
     const st = this.state && this.state.storage;
@@ -5854,8 +5880,9 @@ export class FleetEventHub {
   }
 
   // ── Hibernation WebSocket 이벤트 — DO 가 잠들었다 깨어날 때마다 불린다 ──
-  // 클라이언트가 보내는 것은 두 가지뿐: 글자 `ping`(자동 응답 pong — 여기까지 오지 않는다)과
-  // JSON {type:"hello", slot} · {type:"resume", last_id}. 그 밖은 조용히 무시한다.
+  // 클라이언트가 보내는 것: 글자 `ping`(자동 응답 pong — 여기까지 오지 않는다)과 JSON
+  //   {type:"hello", slot} · {type:"resume", last_id} · {type:"sync", afterSeq} · {type:"mode", mode:"wake"|"full"} · {type:"wake"}.
+  //   그 밖은 조용히 무시한다.
   async webSocketMessage(ws, message) {
     if (typeof message !== "string") return;
     if (message === "ping") { try { ws.send("pong"); } catch (_) { /* 닫힘 */ } return; }
@@ -5871,11 +5898,53 @@ export class FleetEventHub {
       try { ws.serializeAttachment(a); } catch (_) { /* 없음 */ }
       return;
     }
+    if (m.type === "mode" || m.type === "wake") {
+      // wake-only opt-in/해제 — {"type":"mode","mode":"wake"|"full"} 또는 단축형 {"type":"wake"}.
+      let a = {};
+      try { a = ws.deserializeAttachment() || {}; } catch (_) { a = {}; }
+      const mode = String(m.mode || "").toLowerCase();
+      if (m.type === "wake" || mode === "wake") a.wake = true;
+      else if (["full", "default", "sse"].includes(mode)) a.wake = false;
+      else return;
+      try { ws.serializeAttachment(a); } catch (_) { /* 없음 */ }
+      try { ws.send(JSON.stringify({ type: "mode", ok: true, mode: a.wake ? "wake" : "full" })); } catch (_) { /* 닫힘 */ }
+      return;
+    }
     if (m.type === "resume") {
       await this.ensureLoaded();
       const lastId = Number(m.last_id || m.lastId || 0) || 0;
       if (!lastId) return;
-      for (const e of this.recent) if (e.n > lastId) { try { ws.send(renderSse(e)); } catch (_) { break; } }
+      let a = {};
+      try { a = ws.deserializeAttachment() || {}; } catch (_) { a = {}; }
+      const wake = a.wake === true;
+      for (const e of this.recent) if (e.n > lastId) { try { ws.send(wake ? wakeLine(e) : renderSse(e)); } catch (_) { break; } }
+      return;
+    }
+    if (m.type === "sync") {
+      // Replay XOR Live — replay 와 synced 전환 사이에 await 가 없어 publish 가 끼어들지 못한다(DO 단일 스레드).
+      //  · afterSeq(= 마지막으로 받은 seq = SSE `id:`) 보다 큰 recent 이벤트만 순서대로 한 번 보낸다.
+      //  · 이어서 {"type":"synced", synced:true, afterSeq, latest, oldest, replayed, gap} 1줄.
+      //  · gap:true 면 afterSeq 가 recent 창(최근 32건 · 32KB)보다 오래되어 다 못 메꿨을 수 있다 — 클라이언트는 HTTP pull.
+      await this.ensureLoaded();
+      const raw = m.afterSeq !== undefined ? m.afterSeq : m.after_seq;
+      const asN = Number(raw);
+      const afterSeq = Number.isFinite(asN) && asN > 0 ? Math.floor(asN) : 0;
+      let a = {};
+      try { a = ws.deserializeAttachment() || {}; } catch (_) { a = {}; }
+      const wake = a.wake === true;
+      let replayed = 0;
+      for (const e of this.recent) {
+        if (!(e.n > afterSeq)) continue;
+        try { ws.send(wake ? wakeLine(e) : renderSse(e)); replayed++; } catch (_) { break; }
+      }
+      const oldest = this.recent.length ? this.recent[0].n : null;
+      const latest = this.n || null;
+      const gap = (this.n || 0) > 0 && afterSeq < (oldest === null ? this.n : oldest);
+      a.synced = true;
+      a.afterSeq = afterSeq;
+      a.syncedAt = nowSec();
+      try { ws.serializeAttachment(a); } catch (_) { /* 없음 */ }
+      try { ws.send(JSON.stringify({ type: "synced", synced: true, afterSeq, latest, oldest, replayed, gap })); } catch (_) { /* 닫힘 */ }
     }
   }
 
@@ -5889,6 +5958,27 @@ function renderSse(e) {
   for (const [k, v] of Object.entries(e)) if (k !== "n" && v !== undefined) data[k] = v;
   const name = e.event === "hello" || e.event === "bye" ? e.event : "update";
   return `id: ${e.n}\nevent: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+// wake-only 1줄 신호 — seq = 기존 SSE `id:` 값(= 이벤트 번호 n) · kind = 이벤트 type · at = ISO 시각.
+// 본문(title · note · detail …)은 싣지 않는다 — 받은 쪽은 seq 를 보고 HTTP pull(/4ai/board · /4ai/brief …)로 내용을 읽는다.
+function wakeAt(e) {
+  if (typeof e.at === "string" && e.at) return e.at;
+  const ts = Number(e.ts);
+  if (Number.isFinite(ts) && ts > 0) { const d = new Date(ts * 1000); if (!Number.isNaN(d.getTime())) return d.toISOString(); }
+  return new Date().toISOString();
+}
+function wakeLine(e) {
+  const kind = typeof e.type === "string" && e.type ? e.type : (typeof e.event === "string" && e.event ? e.event : "event");
+  return JSON.stringify({ type: "wake", seq: e.n, kind, at: wakeAt(e) });
+}
+// ?mode=wake 첫 마디 — SSE hello 글 대신 같은 내용의 JSON 1줄(+ latest = 마지막 seq).
+function wakeHello(hello, latest) {
+  let h = null;
+  try { h = hello ? JSON.parse(hello) : null; } catch (_) { h = null; }
+  const out = h && typeof h === "object" && !Array.isArray(h) ? { ...h, type: "hello", mode: "wake" } : { ok: true, type: "hello", mode: "wake" };
+  out.latest = latest ?? null;
+  return JSON.stringify(out);
 }
 
 function turnKo(s) {

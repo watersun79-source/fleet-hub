@@ -2455,6 +2455,186 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   }
 }
 
+// 16-WSX) 2026-12-28 — wake-only(?mode=wake) · afterSeq sync(?sync=1 → {"type":"sync","afterSeq":N} = Replay XOR Live)
+{
+  class WsFake2 {
+    constructor() { this.att = null; this.sent = []; this.closed = false; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att; }
+    send(s) { if (this.closed) throw new Error("closed"); this.sent.push(s); }
+    close(code, reason) { this.closed = true; this.closeCode = code; this.closeReason = reason; }
+  }
+  function wsState2() {
+    const m = new Map();
+    const sockets = [];
+    return {
+      _m: m, _sockets: sockets,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+      },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); },
+      getWebSockets() { return sockets.filter((w) => !w.closed); },
+      setWebSocketAutoResponse(p) { this._auto = p; },
+    };
+  }
+  const st = wsState2();
+  const hub = new FleetEventHub(st, { EVENTS_PING_MS: "1000" });
+  const senv = { ...fenv, FLEET_KV: makeKV(),
+    EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hub.fetch(new Request(i, init)) }) } };
+
+  const RealResponse = globalThis.Response;
+  const hadPair = Object.prototype.hasOwnProperty.call(globalThis, "WebSocketPair");
+  const RealPair = globalThis.WebSocketPair;
+  class NodeResponse101b extends RealResponse {
+    constructor(body, init) {
+      if (init && Number(init.status) === 101) { super(null, { headers: init.headers || {} }); this._wsStatus = 101; this.webSocket = init.webSocket || null; }
+      else super(body, init);
+    }
+    get status() { return this._wsStatus || super.status; }
+  }
+  globalThis.Response = NodeResponse101b;
+  globalThis.WebSocketPair = class { constructor() { this[0] = { side: "client" }; this[1] = new WsFake2(); this[1].side = "server"; } };
+  try {
+    const connect = async (qs) => {
+      const res = await worker.fetch(new Request(base + "/ai/events/ws?" + qs, { headers: { upgrade: "websocket" } }), senv, {});
+      return { res, sock: st._sockets[st._sockets.length - 1] };
+    };
+    const sseIdOf = (frame) => Number((/^id: (\d+)\n/.exec(frame) || [])[1] || 0);
+
+    // 연결 전에 이미 쌓여 있는 '밀린 이벤트' 둘
+    const p1 = await hub.publish({ type: "note", text: "offline one", agent: "pickle", ts: 1790000001, at: "2026-12-28T00:00:01.000Z" });
+    const p2 = await hub.publish({ type: "board", action: "add", id: "T1", title: "제목-원문-길게", note: "메모-원문", owner: "pickle", state: "todo",
+      at: "2026-12-28T00:00:02.000Z" });
+
+    // WSX-1) 기존 클라이언트(옵션 없음) — hello 도 update 도 SSE 글 그대로 · 첨부에 wake/synced 없음
+    let { res, sock } = await connect("slot=legacy1");
+    const legacy = sock;
+    check("WSX: 기존 연결 101 · 첨부에 wake·synced 없음", res.status === 101 && legacy.att.slot === "legacy1" &&
+      legacy.att.wake === undefined && legacy.att.synced === undefined, JSON.stringify(legacy.att));
+    check("WSX: 기존 hello 는 SSE `event: hello`", legacy.sent[0].startsWith("event: hello\ndata: "), legacy.sent[0].slice(0, 40));
+    const p3 = await hub.publish({ type: "note", text: "live for all", agent: "pickle", at: "2026-12-28T00:00:03.000Z" });
+    check("WSX: 기존 소켓은 SSE update 를 그대로 받는다", legacy.sent.some((s) => s.startsWith("id: " + p3.id + "\nevent: update\ndata: ")), legacy.sent.slice(-1)[0].slice(0, 80));
+
+    // WSX-2) ?mode=wake — hello JSON 1줄 · update 대신 {type:"wake",seq,kind,at} 1줄 · 본문 없음
+    ({ res, sock } = await connect("slot=wake1&mode=wake"));
+    const wk = sock;
+    const wkHello = JSON.parse(wk.sent[0]);
+    check("WSX: ?mode=wake hello 는 JSON 1줄(type:hello · mode:wake · latest=마지막 seq)", wkHello.type === "hello" && wkHello.mode === "wake" &&
+      wkHello.latest === p3.id && wkHello.ok === true, wk.sent[0].slice(0, 120));
+    check("WSX: wake 연결 첨부 wake:true · synced 없음(live 바로)", wk.att.wake === true && wk.att.synced === undefined, JSON.stringify(wk.att));
+    const p4 = await hub.publish({ type: "board", action: "add", id: "T2", title: "긴 제목-원문-절대-안-실림", note: "긴 메모-원문", detail: "detail-원문",
+      owner: "pickle", state: "todo", at: "2026-12-28T00:00:04.000Z" });
+    const wkFrame = wk.sent[wk.sent.length - 1];
+    const wkMsg = JSON.parse(wkFrame);
+    check("WSX: wake 프레임 = {type:wake, seq, kind, at} 만", wkMsg.type === "wake" && wkMsg.seq === p4.id && wkMsg.kind === "board" &&
+      wkMsg.at === "2026-12-28T00:00:04.000Z" && Object.keys(wkMsg).sort().join(",") === "at,kind,seq,type", wkFrame.slice(0, 120));
+    check("WSX: wake 프레임에 본문(title·note·detail) 없음 · 100바이트 안쪽", !wkFrame.includes("원문") && wkFrame.length < 100, String(wkFrame.length));
+    check("WSX: legacy 소켓은 같은 publish 를 여전히 SSE 로 받는다", legacy.sent.some((s) => s.startsWith("id: " + p4.id + "\nevent: update")), "");
+
+    // WSX-3) 메시지로 opt-in — {type:"mode", mode:"wake"} → ack, 이후 wake / {type:"mode", mode:"full"} → 다시 SSE
+    ({ res, sock } = await connect("slot=wake2"));
+    const wk2 = sock;
+    check("WSX: 메시지 opt-in 전에는 SSE hello", wk2.sent[0].startsWith("event: hello\ndata: "), wk2.sent[0].slice(0, 30));
+    await hub.webSocketMessage(wk2, JSON.stringify({ type: "mode", mode: "wake" }));
+    const modeAck = JSON.parse(wk2.sent[wk2.sent.length - 1]);
+    check("WSX: {type:mode, mode:wake} → ack · 첨부 wake:true", modeAck.type === "mode" && modeAck.ok === true && modeAck.mode === "wake" && wk2.att.wake === true,
+      JSON.stringify(modeAck));
+    const p5 = await hub.publish({ type: "node", id: "h1", at: "2026-12-28T00:00:05.000Z" });
+    const wk2Msg = JSON.parse(wk2.sent[wk2.sent.length - 1]);
+    check("WSX: 메시지 opt-in 뒤 publish 가 wake 1줄", wk2Msg.type === "wake" && wk2Msg.seq === p5.id && wk2Msg.kind === "node", wk2.sent[wk2.sent.length - 1].slice(0, 100));
+    await hub.webSocketMessage(wk2, JSON.stringify({ type: "mode", mode: "full" }));
+    const p6 = await hub.publish({ type: "note", text: "back to sse", agent: "pickle", at: "2026-12-28T00:00:06.000Z" });
+    check("WSX: {type:mode, mode:full} → 다시 SSE update", wk2.sent[wk2.sent.length - 1].startsWith("id: " + p6.id + "\nevent: update"), wk2.sent[wk2.sent.length - 1].slice(0, 40));
+
+    // WSX-4) ?sync=1 (기본 모드) — sync 전 live 금지 → sync(afterSeq) replay 한 번 + synced:true → 그다음 live
+    ({ res, sock } = await connect("slot=sync1&sync=1"));
+    const sy = sock;
+    check("WSX: ?sync=1 첨부 synced:false · 연결 때는 hello 만", sy.att.synced === false && sy.sent.length === 1 && sy.sent[0].startsWith("event: hello"),
+      JSON.stringify({ att: sy.att, n: sy.sent.length }));
+    const p7 = await hub.publish({ type: "note", text: "while unsynced", agent: "pickle", at: "2026-12-28T00:00:07.000Z" });
+    check("WSX: sync 전에는 live 를 보내지 않는다(Replay XOR Live)", sy.sent.length === 1, String(sy.sent.length));
+    const beforeSync = sy.sent.length;
+    await hub.webSocketMessage(sy, JSON.stringify({ type: "sync", afterSeq: p1.id }));
+    const afterSync = sy.sent.slice(beforeSync);
+    const replayFrames = afterSync.filter((s) => s.startsWith("id: "));
+    const syncDone = JSON.parse(afterSync[afterSync.length - 1]);
+    const replayIds = replayFrames.map(sseIdOf);
+    const expectedIds = hub.recent.filter((e) => e.n > p1.id).map((e) => e.n);
+    check("WSX: sync(afterSeq) → seq>N 만 순서대로 replay", replayIds.join(",") === expectedIds.join(",") && replayIds.length === 6 && replayIds[0] === p2.id,
+      JSON.stringify({ replayIds, expectedIds }));
+    check("WSX: replay 뒤 synced:true 1줄(afterSeq·latest·replayed·gap)", syncDone.type === "synced" && syncDone.synced === true &&
+      syncDone.afterSeq === p1.id && syncDone.latest === p7.id && syncDone.replayed === 6 && syncDone.gap === false, JSON.stringify(syncDone));
+    check("WSX: 첨부 synced:true · afterSeq 기록 · 작음(<200B)", sy.att.synced === true && sy.att.afterSeq === p1.id && JSON.stringify(sy.att).length < 200,
+      JSON.stringify(sy.att));
+    const p8 = await hub.publish({ type: "board", action: "update", id: "T2", state: "doing", owner: "pickle", at: "2026-12-28T00:00:08.000Z" });
+    const liveFrames = sy.sent.filter((s) => s.startsWith("id: " + p8.id + "\n"));
+    const allIds = sy.sent.filter((s) => s.startsWith("id: ")).map(sseIdOf);
+    check("WSX: synced 뒤 publish 는 live 로 딱 1번 · 전체 중복 0", liveFrames.length === 1 && new Set(allIds).size === allIds.length &&
+      allIds.join(",") === expectedIds.concat([p8.id]).join(","), JSON.stringify(allIds));
+
+    // WSX-5) mode=wake + sync=1 — replay 도 synced 도 wake 1줄 JSON
+    ({ res, sock } = await connect("slot=sync2&mode=wake&sync=1"));
+    const sy2 = sock;
+    const sy2Hello = JSON.parse(sy2.sent[0]);
+    check("WSX: wake+sync 연결 hello JSON · synced:false", sy2Hello.type === "hello" && sy2Hello.mode === "wake" && sy2.att.wake === true && sy2.att.synced === false,
+      JSON.stringify(sy2.att));
+    const p9 = await hub.publish({ type: "board", action: "add", id: "T3", title: "wake-sync", owner: "pickle", state: "todo", at: "2026-12-28T00:00:09.000Z" });
+    check("WSX: wake+sync 도 sync 전에는 아무것도 안 온다", sy2.sent.length === 1, String(sy2.sent.length));
+    const before2 = sy2.sent.length;
+    await hub.webSocketMessage(sy2, JSON.stringify({ type: "sync", afterSeq: p6.id }));
+    const frames2 = sy2.sent.slice(before2);
+    const wakes2 = frames2.slice(0, -1).map((s) => JSON.parse(s));
+    const done2 = JSON.parse(frames2[frames2.length - 1]);
+    check("WSX: wake replay = {type:wake,seq,kind,at} × 3 (p7·p8·p9) + synced", wakes2.length === 3 && wakes2.every((m) => m.type === "wake") &&
+      wakes2.map((m) => m.seq).join(",") === [p7.id, p8.id, p9.id].join(",") && done2.type === "synced" && done2.replayed === 3 && done2.gap === false,
+      JSON.stringify(frames2).slice(0, 260));
+    const p10 = await hub.publish({ type: "note", text: "after sync", agent: "pickle", at: "2026-12-28T00:00:10.000Z" });
+    const last2 = JSON.parse(sy2.sent[sy2.sent.length - 1]);
+    check("WSX: wake+sync synced 뒤 publish 는 wake 1줄", last2.type === "wake" && last2.seq === p10.id, JSON.stringify(last2));
+
+    // WSX-6) gap — afterSeq 가 recent 창보다 오래되면 gap:true (클라이언트는 HTTP pull 로 폴백)
+    const before3 = sy.sent.length;
+    await hub.webSocketMessage(sy, JSON.stringify({ type: "sync", afterSeq: 1 }));
+    const done3 = JSON.parse(sy.sent[sy.sent.length - 1]);
+    check("WSX: 오래된 afterSeq → gap:true · replayed=recent 전부", done3.type === "synced" && done3.gap === true && done3.replayed === hub.recent.length &&
+      done3.oldest === hub.recent[0].n && sy.sent.length > before3, JSON.stringify(done3));
+
+    // WSX-7) hibernation — 메모리가 비워진 새 인스턴스도 저장소(ev:state)의 recent 로 replay 한다
+    const hubB = new FleetEventHub(st, { EVENTS_PING_MS: "1000" });
+    const before4 = sy2.sent.length;
+    await hubB.webSocketMessage(sy2, JSON.stringify({ type: "sync", afterSeq: p8.id }));
+    const frames4 = sy2.sent.slice(before4);
+    const wakes4 = frames4.slice(0, -1).map((s) => JSON.parse(s));
+    const done4 = JSON.parse(frames4[frames4.length - 1]);
+    check("WSX: 잠에서 깬 인스턴스도 sync replay(p9·p10) · latest 유지", wakes4.map((m) => m.seq).join(",") === [p9.id, p10.id].join(",") &&
+      done4.type === "synced" && done4.latest === p10.id && done4.replayed === 2, JSON.stringify(frames4).slice(0, 200));
+
+    // WSX-8) stats — wake · 미동기화 소켓 수 노출(기존 칸은 그대로)
+    r = await worker.fetch(new Request(base + "/4ai/events?stats=1"), senv, {});
+    j = await r.json();
+    check("WSX: stats ws_wake=2(wake1·sync2) · ws_unsynced=0 · ws_labels 그대로", j.ok === true && j.ws_wake === 2 && j.ws_unsynced === 0 &&
+      (j.ws_labels || []).includes("wake1") && typeof j.ws_clients === "number" && j.ws_clients === st._sockets.filter((w) => !w.closed).length,
+      JSON.stringify({ ws_wake: j.ws_wake, ws_unsynced: j.ws_unsynced, ws_labels: j.ws_labels, ws_clients: j.ws_clients }));
+
+    // WSX-9) ?mode=wake&last_id= 연결 메꾸기도 wake 1줄로 · ?sync=1 에서는 연결 때 last_id 메꾸기를 하지 않는다
+    ({ res, sock } = await connect("slot=wake3&mode=wake&last_id=" + p9.id));
+    const wk3 = sock;
+    const wk3Tail = wk3.sent.slice(1).map((s) => JSON.parse(s));
+    check("WSX: ?mode=wake&last_id= → hello JSON + wake 1줄(p10)", JSON.parse(wk3.sent[0]).type === "hello" && wk3Tail.length === 1 &&
+      wk3Tail[0].type === "wake" && wk3Tail[0].seq === p10.id, JSON.stringify(wk3.sent).slice(0, 200));
+    ({ res, sock } = await connect("slot=sync3&sync=1&last_id=" + p1.id));
+    const sy3 = sock;
+    check("WSX: ?sync=1 이면 연결 때 last_id 메꾸기를 하지 않는다(hello 만)", sy3.sent.length === 1 && sy3.sent[0].startsWith("event: hello") && sy3.att.synced === false,
+      String(sy3.sent.length));
+  } finally {
+    globalThis.Response = RealResponse;
+    if (hadPair) globalThis.WebSocketPair = RealPair; else delete globalThis.WebSocketPair;
+  }
+}
+
 // 17) T228 — ④ 일시중단 pause 분리 표시 · ③ board ais 묵은 사본 교체 · KV 쓰기 절약 모드(DO 계수) · DO kvw
 {
   const H = (tok) => ({ authorization: `Bearer ${tok}`, "content-type": "application/json" });
