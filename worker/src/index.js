@@ -5768,8 +5768,19 @@ export class FleetEventHub {
     const wake = String(url.searchParams.get("mode") || "").toLowerCase() === "wake";
     const syncFirst = ["1", "true"].includes(String(url.searchParams.get("sync") || "").toLowerCase());
     const lastId = Number(request.headers.get("last-event-id") || url.searchParams.get("last_id") || 0) || 0;
+    // 2026-12-29: 같은 비어 있지 않은 slot 으로 재연결하면 옛 좀비/중복 소켓을 1012 "replaced" 로 닫는다(RelayHubDO 와 같은 방식).
+    //  ?dedupe=0|false 면 예전과 100% 같다. 빈 slot(익명)은 건드리지 않는다.
+    //  정원(EVENTS_MAX_CLIENTS)은 닫은 옛 소켓을 뺀 activeWs 로 센다 — 재연결이 다른 정상 슬롯을 쫓아내지 않게.
+    const dedupe = Boolean(slot) && !["0", "false"].includes(String(url.searchParams.get("dedupe") || "").toLowerCase());
     const wsNow = this.wsSocketInfo();
-    if (this.clients.size + wsNow.length >= EVENTS_MAX_CLIENTS) this.evictOldest(wsNow);
+    let activeWs = wsNow;
+    if (dedupe) {
+      for (const x of wsNow) {
+        if (x.label === slot) { try { x.ws.close(1012, "replaced"); } catch (_) { /* 이미 닫힘 */ } }
+      }
+      activeWs = wsNow.filter((x) => x.label !== slot);
+    }
+    if (this.clients.size + activeWs.length >= EVENTS_MAX_CLIENTS) this.evictOldest(activeWs);
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     if (slot) this.state.acceptWebSocket(server, [slot]); else this.state.acceptWebSocket(server);

@@ -2635,6 +2635,110 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   }
 }
 
+// 16-WSD) 2026-12-29 — 같은 비어 있지 않은 slot 재연결 dedupe — 옛 좀비 소켓 1012 "replaced" · 빈 slot·?dedupe=0 은 그대로
+{
+  class WsFake3 {
+    constructor() { this.att = null; this.sent = []; this.closed = false; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att; }
+    send(s) { if (this.closed) throw new Error("closed"); this.sent.push(s); }
+    close(code, reason) { this.closed = true; this.closeCode = code; this.closeReason = reason; }
+  }
+  function wsState3() {
+    const m = new Map();
+    const sockets = [];
+    return {
+      _m: m, _sockets: sockets,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+      },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); },
+      getWebSockets() { return sockets.filter((w) => !w.closed); },
+      setWebSocketAutoResponse(p) { this._auto = p; },
+    };
+  }
+  const RealResponse = globalThis.Response;
+  const hadPair = Object.prototype.hasOwnProperty.call(globalThis, "WebSocketPair");
+  const RealPair = globalThis.WebSocketPair;
+  class NodeResponse101d extends RealResponse {
+    constructor(body, init) {
+      if (init && Number(init.status) === 101) { super(null, { headers: init.headers || {} }); this._wsStatus = 101; this.webSocket = init.webSocket || null; }
+      else super(body, init);
+    }
+    get status() { return this._wsStatus || super.status; }
+  }
+  globalThis.Response = NodeResponse101d;
+  globalThis.WebSocketPair = class { constructor() { this[0] = { side: "client" }; this[1] = new WsFake3(); this[1].side = "server"; } };
+  const conn = async (hub, st, qs) => {
+    const res = await hub.fetch(new Request("https://events/ws?" + qs, { headers: { upgrade: "websocket" } }));
+    return { res, sock: st._sockets[st._sockets.length - 1] };
+  };
+  const statsOf = async (hub) => (await hub.fetch(new Request("https://events/stats"))).json();
+  try {
+    const st = wsState3();
+    const hub = new FleetEventHub(st, { EVENTS_PING_MS: "1000" });
+
+    // WSD-1) 같은 slot 재연결 → 옛 소켓이 1012 replaced 로 닫히고 새 소켓만 산다 · ws_clients 1
+    let { res, sock: d1 } = await conn(hub, st, "slot=dup-one");
+    check("WSD: 첫 연결 slot=dup-one 101", res.status === 101 && d1.att.slot === "dup-one" && d1.closed === false, `${res.status}`);
+    let r2 = await conn(hub, st, "slot=dup-one");
+    const d2 = r2.sock;
+    check("WSD: 같은 slot 재연결 → 옛 소켓 1012 replaced", d1.closed === true && d1.closeCode === 1012 && d1.closeReason === "replaced",
+      `${d1.closed} ${d1.closeCode} ${d1.closeReason}`);
+    check("WSD: 새 소켓은 살아 있고 첨부 slot=dup-one", r2.res.status === 101 && d2.closed === false && d2.att.slot === "dup-one", JSON.stringify(d2.att));
+    let sj = await statsOf(hub);
+    check("WSD: 재연결 뒤 ws_clients 1 · ws_labels [dup-one]", sj.ws_clients === 1 && (sj.ws_labels || []).join(",") === "dup-one", JSON.stringify(sj));
+
+    // WSD-2) 빈 slot(익명) 2개는 서로 건드리지 않는다
+    const e1 = (await conn(hub, st, "mode=wake")).sock;
+    const e2 = (await conn(hub, st, "slot=&mode=wake")).sock;
+    check("WSD: 빈 slot 2개 동시 연결 모두 유지", e1.closed === false && e2.closed === false && e1.att.slot === "" && e2.att.slot === "",
+      JSON.stringify({ a: [e1.closed, e1.att.slot], b: [e2.closed, e2.att.slot] }));
+    sj = await statsOf(hub);
+    check("WSD: 빈 slot 까지 ws_clients 3", sj.ws_clients === 3, JSON.stringify(sj));
+    // 빈 slot 연결 뒤에도 dup-one 재연결은 옛 dup-one 만 닫고 익명은 그대로
+    const d3 = (await conn(hub, st, "slot=dup-one")).sock;
+    check("WSD: 재연결은 그 slot 만 닫는다(익명은 유지)", d2.closed === true && d2.closeCode === 1012 && e1.closed === false && e2.closed === false && d3.closed === false,
+      JSON.stringify({ d2: d2.closeCode, e1: e1.closed, e2: e2.closed }));
+
+    // WSD-3) ?dedupe=0 · ?dedupe=false 는 예전과 같다 — 같은 slot 2개 모두 유지
+    const z1 = (await conn(hub, st, "slot=keep-slot&dedupe=0")).sock;
+    const z2 = (await conn(hub, st, "slot=keep-slot&dedupe=0")).sock;
+    check("WSD: ?dedupe=0 이면 같은 slot 2개 모두 유지", z1.closed === false && z2.closed === false, `${z1.closed} ${z2.closed}`);
+    const f1 = (await conn(hub, st, "slot=keep-false&dedupe=false")).sock;
+    const f2 = (await conn(hub, st, "slot=keep-false&dedupe=false")).sock;
+    check("WSD: ?dedupe=false 이면 같은 slot 2개 모두 유지", f1.closed === false && f2.closed === false, `${f1.closed} ${f2.closed}`);
+    const z3 = (await conn(hub, st, "slot=keep-slot")).sock;
+    check("WSD: dedupe=0 으로 쌓인 같은 slot 둘 다 다음 재연결에서 1012 로 닫힌다", z1.closed === true && z2.closed === true && z1.closeCode === 1012 && z2.closeCode === 1012 && z3.closed === false,
+      JSON.stringify({ z1: z1.closeCode, z2: z2.closeCode }));
+
+    // WSD-4) 정원(EVENTS_MAX_CLIENTS) 가득 찬 상태에서 기존 slot 재연결 → 옛 자기 소켓만 닫히고 다른 정상 slot 은 살아남는다
+    const st4 = wsState3();
+    for (let i = 0; i < 64; i++) { const w = new WsFake3(); w.serializeAttachment({ slot: "s" + i, since: 1000 + i }); st4.acceptWebSocket(w, ["s" + i]); }
+    const hub4 = new FleetEventHub(st4, {});
+    const oldS0 = st4._sockets[0], s1 = st4._sockets[1], s63 = st4._sockets[63];
+    const rec = (await conn(hub4, st4, "slot=s0")).sock;
+    check("WSD: 만원에서 s0 재연결 → 옛 s0 만 1012 replaced · 새 s0 생존", oldS0.closed === true && oldS0.closeCode === 1012 && oldS0.closeReason === "replaced" && rec.closed === false,
+      JSON.stringify({ old: oldS0.closeCode, rec: rec.closed }));
+    check("WSD: 다른 정상 slot(s1·s63)은 안 쫓겨났다 · 활성 64 유지", s1.closed === false && s63.closed === false && st4.getWebSockets().length === 64,
+      JSON.stringify({ s1: s1.closed, s63: s63.closed, n: st4.getWebSockets().length, s1code: s1.closeCode }));
+    sj = await statsOf(hub4);
+    check("WSD: 만원 재연결 뒤에도 ws_clients 64 · s0 중복 없음", sj.ws_clients === 64 && (sj.ws_labels || []).filter((x) => x === "s0").length === 1,
+      JSON.stringify({ n: sj.ws_clients, s0: (sj.ws_labels || []).filter((x) => x === "s0").length }));
+
+    // WSD-5) 정원 가득 찬 상태에서 새 slot 연결은 예전처럼 가장 오래된 소켓(s1)을 내보낸다(기존 동작 유지)
+    const fresh = (await conn(hub4, st4, "slot=new-one")).sock;
+    check("WSD: 만원에서 새 slot 은 가장 오래된 s1 을 1012 로 내보내고 들어간다", s1.closed === true && s1.closeCode === 1012 && fresh.closed === false && st4.getWebSockets().length === 64,
+      JSON.stringify({ s1: s1.closeCode, fresh: fresh.closed, n: st4.getWebSockets().length }));
+  } finally {
+    globalThis.Response = RealResponse;
+    if (hadPair) globalThis.WebSocketPair = RealPair; else delete globalThis.WebSocketPair;
+  }
+}
+
 // 17) T228 — ④ 일시중단 pause 분리 표시 · ③ board ais 묵은 사본 교체 · KV 쓰기 절약 모드(DO 계수) · DO kvw
 {
   const H = (tok) => ({ authorization: `Bearer ${tok}`, "content-type": "application/json" });
