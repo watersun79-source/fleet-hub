@@ -2624,7 +2624,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   check("T243 grok add(owner me → grok)", res.status === 200 && ga.task && ga.task.owner === "grok", JSON.stringify(ga).slice(0, 200));
   // 앱 사용량을 보고하면 앱 카드 숫자가 따로 생긴다 — ChatGPT 앱 3%(허브 쿼터 27% 와 별개)
   res = await worker.fetch(new Request(base + "/4ai/usage/report", { method: "POST", headers: { authorization: "Bearer " + CT },
-    body: JSON.stringify({ pct: 3, windows: [{ name: "7d", pct: 3, resets_at: "2026-12-27T00:00:00+09:00" }] }) }), genv);
+    body: JSON.stringify({ pct: 3, windows: [{ name: "7d", pct: 3, resets_at: new Date(Date.now() + 86400000).toISOString() }] }) }), genv);
   check("T243 chatgpt 앱 사용량 보고 200", res.status === 200, `${res.status}`);
   res = await worker.fetch(new Request(base + "/4ai/board"), genv);
   jb = await res.json();
