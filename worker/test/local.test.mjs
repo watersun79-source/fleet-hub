@@ -1,6 +1,8 @@
 // 로컬 검증: KV/DB 를 흉내 내고 워커의 fetch/scheduled 를 그대로 돌린다.
 // 실행: node test/local.test.mjs
-import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelope, hmacBodyHash, createNonceCache } from "../src/index.js";
+import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelope, hmacBodyHash, createNonceCache,
+  parseTraceparent, createTraceparent, deriveChildTraceparent, traceIdOf,
+  CircuitBreaker, circuitBreakers, breakerSnapshot, resetCircuitBreakers } from "../src/index.js";
 
 function makeKV() {
   const m = new Map();
@@ -4443,6 +4445,306 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     globalThis.Response = RealResponse5;
     if (hadPair5) globalThis.WebSocketPair = RealPair5; else delete globalThis.WebSocketPair;
   }
+}
+
+// 19-D) 2026-12-29 — W3C traceparent 엄격 파싱 · 위조 거부 · 자식 span · 응답 헤더 echo · 이벤트/보드 전파
+{
+  const TP_RE = /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/;
+  const good = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+  let p = parseTraceparent(good);
+  check("TRACE: 정상 traceparent 파싱", !!p && p.traceId === "4bf92f3577b34da6a3ce929d0e0e4736" && p.spanId === "00f067aa0ba902b7" && p.flags === "01", JSON.stringify(p));
+  check("TRACE: 주변 공백은 다듬어 통과", !!parseTraceparent("  " + good + "  "));
+  const bads = [
+    ["대문자 hex", "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01"],
+    ["trace_id 31자", "00-4bf92f3577b34da6a3ce929d0e0e473-00f067aa0ba902b7-01"],
+    ["span_id 15자", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b-01"],
+    ["flags 1자", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-1"],
+    ["버전 ff", "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"],
+    ["버전 01(00 만 허용)", "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"],
+    ["trace_id all-zero", "00-00000000000000000000000000000000-00f067aa0ba902b7-01"],
+    ["span_id all-zero", "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"],
+    ["꼬리 덧붙음", good + "-extra"],
+    ["hex 아닌 글자", "00-4bf92f3577b34da6a3ce929d0e0e473g-00f067aa0ba902b7-01"],
+    ["빈 문자열", ""],
+  ];
+  check("TRACE: 위조·형식 오류 traceparent 전부 거부", bads.every(([, v]) => parseTraceparent(v) === null), JSON.stringify(bads.map(([n, v]) => [n, parseTraceparent(v)])));
+  check("TRACE: null · 숫자 입력 거부", parseTraceparent(null) === null && parseTraceparent(123) === null);
+
+  const c1 = createTraceparent(), c2 = createTraceparent();
+  check("TRACE: createTraceparent 형식 · 매번 다른 trace/span · 0 아님", TP_RE.test(c1) && TP_RE.test(c2) && c1 !== c2 &&
+    traceIdOf(c1) !== traceIdOf(c2) && traceIdOf(c1) === parseTraceparent(c1).traceId);
+  const cfix = createTraceparent({ traceId: "a".repeat(32), spanId: "b".repeat(16), flags: "00" });
+  check("TRACE: createTraceparent 지정 traceId/spanId/flags", cfix === `00-${"a".repeat(32)}-${"b".repeat(16)}-00`, cfix);
+  check("TRACE: createTraceparent all-zero traceId 는 새로 발급", traceIdOf(createTraceparent({ traceId: "0".repeat(32) })) !== "0".repeat(32));
+
+  const child = deriveChildTraceparent(good);
+  const pc = parseTraceparent(child);
+  check("TRACE: 자식 span — trace_id·flags 유지 · 새 span_id(부모와 다름)", !!pc && pc.traceId === p.traceId && pc.flags === "01" &&
+    pc.spanId !== p.spanId && pc.spanId !== "0000000000000000", child);
+  const childFix = deriveChildTraceparent(good, { spanId: "1111111111111111" });
+  check("TRACE: 자식 span 지정", childFix === `00-${p.traceId}-1111111111111111-01`, childFix);
+  const childBad = deriveChildTraceparent("not-a-traceparent");
+  check("TRACE: 잘못된 부모면 새 traceparent 발급", TP_RE.test(childBad) && parseTraceparent(childBad) !== null);
+  check("TRACE: traceIdOf 위조 → null", traceIdOf("00-ZZZZ") === null);
+
+  // Worker 응답 헤더 echo
+  let tr = await worker.fetch(new Request(base + "/health"), env);
+  let th = tr.headers.get("traceparent");
+  check("TRACE-W: 헤더 없이 요청 → 응답 traceparent 새로 발급", TP_RE.test(th || ""), th);
+  tr = await worker.fetch(new Request(base + "/health", { headers: { traceparent: good } }), env);
+  th = tr.headers.get("traceparent");
+  const pth = parseTraceparent(th || "");
+  check("TRACE-W: 유효한 traceparent 유지(trace_id 그대로 · 새 span_id)", !!pth && pth.traceId === p.traceId && pth.spanId !== p.spanId && pth.flags === "01", th);
+  check("TRACE-W: 응답 본문은 그대로(ok:true)", (await tr.json()).ok === true);
+  tr = await worker.fetch(new Request(base + "/health", { headers: { traceparent: "00-00000000000000000000000000000000-00f067aa0ba902b7-01" } }), env);
+  const forgedOut = parseTraceparent(tr.headers.get("traceparent") || "");
+  check("TRACE-W: 위조(all-zero trace) 헤더 → 그 값을 쓰지 않고 새 trace 발급", !!forgedOut && forgedOut.traceId !== "0".repeat(32), tr.headers.get("traceparent"));
+  tr = await worker.fetch(new Request(base + "/nope", { headers: { traceparent: good } }), env);
+  check("TRACE-W: 404 응답에도 traceparent 헤더", tr.status === 404 && traceIdOf(tr.headers.get("traceparent")) === p.traceId);
+
+  // 이벤트·보드 변경 메타데이터 전파 — Worker → FleetEventHub(DO) → wake/SSE
+  function wsStateT() {
+    const m = new Map(); const sockets = [];
+    return { _m: m, _sockets: sockets,
+      storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); }, async list() { return new Map(m); } },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); }, getWebSockets() { return sockets.filter((w) => !w.closed); },
+      setWebSocketAutoResponse() {}, waitUntil() {} };
+  }
+  class WsFakeT {
+    constructor() { this.att = null; this.sent = []; this.closed = false; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att; }
+    send(s) { if (this.closed) throw new Error("closed"); this.sent.push(s); }
+    close(code, reason) { this.closed = true; this.closeCode = code; this.closeReason = reason; }
+  }
+  const RealResponseT = globalThis.Response;
+  const hadPairT = Object.prototype.hasOwnProperty.call(globalThis, "WebSocketPair");
+  const RealPairT = globalThis.WebSocketPair;
+  class NodeResponse101T extends RealResponseT {
+    constructor(body, init) {
+      if (init && Number(init.status) === 101) { super(null, { headers: init.headers || {} }); this._wsStatus = 101; this.webSocket = init.webSocket || null; }
+      else super(body, init);
+    }
+    get status() { return this._wsStatus || super.status; }
+  }
+  globalThis.Response = NodeResponse101T;
+  globalThis.WebSocketPair = class { constructor() { this[0] = { side: "client" }; this[1] = new WsFakeT(); this[1].side = "server"; } };
+  try {
+    const stEv = wsStateT(), stRel = wsStateT();
+    const hubT = new FleetEventHub(stEv, {});
+    const relayT = new BrowserRelay(stRel, {});
+    const tenv = { FLEET_KV: makeKV(), HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456",
+      FOURAI_TOKEN_CLAUDE: "agent-claude-1", FOURAI_TOKEN_PICKLE: "agent-pickle-1",
+      RELAY: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => relayT.fetch(new Request(i, init)) }) },
+      EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hubT.fetch(new Request(i, init)) }) } };
+    const ctxT = { waitUntil: (pr) => { ctxT.p.push(pr); }, p: [] };
+    // wake 소켓 하나 붙여 둔다(추적 필드가 wake 1줄에도 실리는지)
+    const wres = await hubT.fetch(new Request("https://events/ws?slot=trace-w&mode=wake&debounce=0", { headers: { upgrade: "websocket" } }));
+    const wsock = stEv._sockets[stEv._sockets.length - 1];
+    check("TRACE-W: wake 소켓 101 연결", wres.status === 101 && !!wsock);
+
+    const tpBoard = "00-" + "c".repeat(32) + "-" + "d".repeat(16) + "-01";
+    const bres = await worker.fetch(new Request(base + "/ai/board", { method: "POST",
+      headers: { authorization: "Bearer agent-claude-1", "content-type": "application/json", traceparent: tpBoard },
+      body: JSON.stringify({ action: "add", title: "trace 전파 시험", owner: "me" }) }), tenv, ctxT);
+    const bj = await bres.json();
+    await Promise.all(ctxT.p);
+    check("TRACE-W: 보드 쓰기 200 · 응답 trace_id 가 들어온 trace_id 와 같다", bres.status === 200 && bj.ok === true && bj.trace_id === "c".repeat(32), JSON.stringify({ s: bres.status, t: bj.trace_id }));
+    check("TRACE-W: 보드 응답 traceparent 자식 span", traceIdOf(bj.traceparent) === "c".repeat(32) && parseTraceparent(bj.traceparent).spanId !== "d".repeat(16), bj.traceparent);
+    check("TRACE-W: 응답 헤더 traceparent 같은 trace", traceIdOf(bres.headers.get("traceparent")) === "c".repeat(32), bres.headers.get("traceparent"));
+    const boardEv = [...hubT.recent].reverse().find((e) => e.type === "board");
+    check("TRACE-W: publish 된 보드 이벤트에 trace_id · traceparent(자식 span) · 기존 필드 유지", !!boardEv && boardEv.trace_id === "c".repeat(32) &&
+      traceIdOf(boardEv.traceparent) === "c".repeat(32) && boardEv.action === "add" && boardEv.agent === "claude" && boardEv.id === bj.id,
+      JSON.stringify(boardEv && { t: boardEv.trace_id, tp: boardEv.traceparent, a: boardEv.action }));
+    const wakeMsg = JSON.parse(wsock.sent[wsock.sent.length - 1] || "{}");
+    check("TRACE-W: wake 1줄에 선택적 trace_id · traceparent 실림", wakeMsg.type === "wake" && wakeMsg.trace_id === "c".repeat(32) &&
+      traceIdOf(wakeMsg.traceparent) === "c".repeat(32) && wakeMsg.kind === "board" && wakeMsg.seq === boardEv.n, JSON.stringify(wakeMsg));
+    wsock.closed = true;
+
+    // 상태 게시(오라클) 경로도 같은 trace 로 이어진다
+    const tpState = "00-" + "e".repeat(32) + "-" + "f".repeat(16) + "-01";
+    const sres = await worker.fetch(new Request(base + "/4ai/state", { method: "POST",
+      headers: { authorization: "Bearer oracle-token-456", "content-type": "application/json", traceparent: tpState },
+      body: JSON.stringify({ state: { round_id: "r-trace-1", at: "2026-12-29T12:00:00Z" } }) }), tenv, ctxT);
+    await Promise.all(ctxT.p);
+    const stateEv = [...hubT.recent].reverse().find((e) => e.type === "state");
+    check("TRACE-W: /4ai/state 이벤트도 trace_id 전파", sres.status === 200 && !!stateEv && stateEv.trace_id === "e".repeat(32) &&
+      stateEv.traceparent.startsWith("00-" + "e".repeat(32) + "-"), JSON.stringify(stateEv && { t: stateEv.trace_id }));
+    // 추적 필드 없는 이벤트는 wake 1줄 모양이 예전 그대로(하위 호환)
+    await hubT.publish({ type: "note", text: "no-trace", agent: "pickle", at: "2026-12-29T12:00:01.000Z" });
+    const w2 = (await (async () => { const r2 = await hubT.fetch(new Request("https://events/ws?slot=trace-w2&mode=wake&debounce=0", { headers: { upgrade: "websocket" } })); return r2; })());
+    const ws2 = stEv._sockets[stEv._sockets.length - 1];
+    await hubT.publish({ type: "note", text: "no-trace-2", agent: "pickle", at: "2026-12-29T12:00:02.000Z" });
+    const w2msg = JSON.parse(ws2.sent[ws2.sent.length - 1] || "{}");
+    check("TRACE: trace 없는 이벤트의 wake 1줄은 예전 모양 그대로", w2.status === 101 && w2msg.type === "wake" &&
+      Object.keys(w2msg).sort().join(",") === "at,kind,seq,type", JSON.stringify(w2msg));
+  } finally {
+    globalThis.Response = RealResponseT;
+    if (hadPairT) globalThis.WebSocketPair = RealPairT; else delete globalThis.WebSocketPair;
+  }
+}
+
+// 19-E) 2026-12-29 — 보드 경량 Delta Sync (have diff) · 기존 GET /ai/board 무변경
+{
+  const st = (() => {
+    const m = new Map();
+    return { _m: m, storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+      async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); }, async list() { return new Map(m); } },
+      getWebSockets() { return []; }, setWebSocketAutoResponse() {} };
+  })();
+  const relay = new BrowserRelay(st, {});
+  const denv = { FLEET_KV: makeKV(), HUB_TOKEN: "test-token-123", FOURAI_TOKEN_CLAUDE: "agent-claude-1", FOURAI_TOKEN_PICKLE: "agent-pickle-1",
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => relay.fetch(new Request(i, init)) }) } };
+  const post = async (tok, body, path = "/ai/board") => {
+    const res = await worker.fetch(new Request(base + path, { method: "POST",
+      headers: { ...(tok ? { authorization: "Bearer " + tok } : {}), "content-type": "application/json" }, body: JSON.stringify(body) }), denv);
+    let j = null; try { j = await res.json(); } catch (_) { j = null; }
+    return { status: res.status, j, headers: res.headers };
+  };
+  const sync = async (have, viaAction = false) => {
+    if (viaAction) return post("", have === undefined ? { action: "sync" } : { action: "sync", have }, "/ai/board");
+    return post("", have === undefined ? {} : { have }, "/ai/board/sync");
+  };
+  await post("agent-claude-1", { action: "add", title: "델타 시험 하나", owner: "me" });
+  await post("agent-claude-1", { action: "add", title: "델타 시험 둘", owner: "me" });
+  let s = await sync([]);
+  check("DELTA: 빈 have → 전체 upserts(2) · deletes [] · total_tasks 2 · synced true", s.status === 200 && s.j.ok === true && s.j.synced === true &&
+    s.j.upserts.length === 2 && Array.isArray(s.j.deletes) && s.j.deletes.length === 0 && s.j.total_tasks === 2 && s.j.saved_bytes_hint === 0,
+    JSON.stringify(s.j).slice(0, 300));
+  check("DELTA: upsert 모양 — id·rev(8hex)·기존 slimTask 필드", s.j.upserts.every((u) => /^[0-9a-f]{8}$/.test(u.rev) && typeof u.id === "string" &&
+    typeof u.title === "string" && u.state === "todo" && typeof u.ago_s === "number" && u.lease_epoch === 0), JSON.stringify(s.j.upserts[0]));
+  check("DELTA: 응답 머리글 traceparent · CORS", /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/.test(s.headers.get("traceparent") || "") &&
+    s.headers.get("access-control-allow-origin") === "*", s.headers.get("traceparent"));
+  let s2 = await sync(undefined);
+  check("DELTA: have 생략 → 전체 upserts(2) · deletes []", s2.status === 200 && s2.j.upserts.length === 2 && s2.j.deletes.length === 0);
+  const have0 = s.j.upserts.map((u) => [u.id, u.rev]);
+  let s3 = await sync(have0);
+  check("DELTA: 최신 have → 변경 없음 upserts 0 · deletes 0 · saved_bytes_hint>0", s3.status === 200 && s3.j.synced === true && s3.j.upserts.length === 0 &&
+    s3.j.deletes.length === 0 && s3.j.total_tasks === 2 && s3.j.saved_bytes_hint > 0, JSON.stringify(s3.j));
+  // action:"sync" 로 같은 엔드포인트(POST /ai/board)에서도 동작
+  let s4 = await sync(have0, true);
+  check("DELTA: POST /ai/board {action:sync, have} 도 같은 결과(0건)", s4.status === 200 && s4.j.synced === true && s4.j.upserts.length === 0 && s4.j.deletes.length === 0, JSON.stringify(s4.j));
+  // 하나 바꾸면 그 하나만 올라온다
+  const t1 = have0[0][0];
+  await post("agent-claude-1", { action: "update", id: t1, state: "doing", note: "바뀜" });
+  let s5 = await sync(have0);
+  check("DELTA: 바뀐 T1 하나만 upsert · rev 변경 · 나머지 0", s5.status === 200 && s5.j.upserts.length === 1 && s5.j.upserts[0].id === t1 &&
+    s5.j.upserts[0].rev !== have0[0][1] && s5.j.upserts[0].state === "doing" && s5.j.upserts[0].lease_epoch === 1 && s5.j.deletes.length === 0,
+    JSON.stringify(s5.j.upserts));
+  // 서버에 없는 id 는 deletes
+  const haveWithGhost = [[have0[0][0], s5.j.upserts[0].rev], [have0[1][0], have0[1][1]], ["T99", "deadbeef"]];
+  let s6 = await sync(haveWithGhost);
+  check("DELTA: have 에만 있는 T99 → deletes [T99] · upserts 0", s6.status === 200 && s6.j.upserts.length === 0 &&
+    s6.j.deletes.length === 1 && s6.j.deletes[0] === "T99", JSON.stringify(s6.j));
+  let s7 = await sync([[have0[0][0], "00000000"], [have0[1][0], have0[1][1]]]);
+  check("DELTA: rev 불일치 항목만 upsert", s7.status === 200 && s7.j.upserts.length === 1 && s7.j.upserts[0].id === have0[0][0] && s7.j.deletes.length === 0, JSON.stringify(s7.j));
+  let s8 = await sync("not-an-array");
+  check("DELTA: have 형식 나쁨 → 400 bad_have", s8.status === 400 && s8.j.error === "bad_have", JSON.stringify(s8.j));
+  // 기존 GET /ai/board 는 그대로 — 새 필드(rev·upserts·deletes·synced) 없음
+  const gres = await worker.fetch(new Request(base + "/ai/board"), denv);
+  const gj = await gres.json();
+  check("DELTA: 기존 GET /ai/board 무변경 — 새 필드 없음 · tasks 2", gres.status === 200 && gj.ok === true && Array.isArray(gj.tasks) &&
+    gj.tasks.length === 2 && !("upserts" in gj) && !("deletes" in gj) && !("synced" in gj) && gj.tasks.every((x) => x.rev === undefined), Object.keys(gj).join());
+  const gTask = await (await worker.fetch(new Request(base + "/ai/board?id=" + t1), denv)).json();
+  check("DELTA: 기존 GET /ai/board?id= 무변경", gTask.ok === true && gTask.found === true && gTask.task.id === t1 && gTask.task.rev === undefined, JSON.stringify(gTask.task));
+}
+
+// 19-F) 2026-12-29 — lazy CircuitBreaker CLOSED→OPEN→HALF_OPEN · 1→2→4 점진 복구 · stats 노출
+{
+  resetCircuitBreakers();
+  const cb = new CircuitBreaker({ name: "unit", errorThreshold: 3, cooldownMs: 1000 });
+  check("CB: 처음엔 closed · allow true", cb.state === "closed" && cb.allow(0) === true);
+  cb.onFailure(0); cb.onFailure(1);
+  check("CB: 실패 2회(임계 3 미만) closed 유지", cb.state === "closed" && cb.allow(2) === true);
+  cb.onSuccess(3);
+  check("CB: 성공 한 번이면 연속 실패 0", cb.failures === 0 && cb.state === "closed");
+  cb.onFailure(4); cb.onFailure(5); cb.onFailure(6);
+  check("CB: 연속 실패 3회 → OPEN · allow false", cb.state === "open" && cb.allow(7) === false && cb.failures === 3);
+  check("CB: 쿨다운 999ms 는 아직 OPEN", cb.allow(6 + 999) === false);
+  // 쿨다운 경과 → lazy 로 HALF_OPEN · probe budget 1
+  check("CB: 쿨다운 지나면 allow → HALF_OPEN · budget 1", cb.allow(6 + 1000) === true && cb.state === "half_open" && cb.probeBudget === 1 && cb.probesUsed === 1);
+  check("CB: HALF_OPEN 첫 단계 probe 는 1개뿐(두 번째 allow false)", cb.allow(6 + 1001) === false);
+  const budgets = [cb.probeBudget];
+  cb.onSuccess(6 + 1002);
+  check("CB: probe 성공 → 다음 단계 budget 2 · 아직 HALF_OPEN", cb.state === "half_open" && cb.probeBudget === 2 && cb.level === 1 && cb.probesUsed === 0,
+    JSON.stringify(cb.snapshot(6 + 1002)));
+  budgets.push(cb.probeBudget);
+  // halfOpenedAt(1006) 기준 쿨다운(1000) 안에서 probe 한다 — 중간에 쿨다운을 넘기면 미응답 probe 초기화가 걸린다.
+  check("CB: budget 2 → allow 2번까지 · 3번째 false", cb.allow(1010) === true && cb.allow(1011) === true && cb.allow(1012) === false);
+  cb.onSuccess(1013); cb.onSuccess(1014);
+  check("CB: probe 2개 성공 → budget 4 · 아직 HALF_OPEN", cb.state === "half_open" && cb.probeBudget === 4 && cb.level === 2,
+    JSON.stringify(cb.snapshot(1014)));
+  budgets.push(cb.probeBudget);
+  check("CB: budget 4 → allow 4번까지 · 5번째 false", cb.allow(1020) === true && cb.allow(1021) === true && cb.allow(1022) === true && cb.allow(1023) === true && cb.allow(1024) === false);
+  cb.onSuccess(1025); cb.onSuccess(1026); cb.onSuccess(1027);
+  check("CB: 4번째 probe 성공 전까지 HALF_OPEN", cb.state === "half_open");
+  cb.onSuccess(1028);
+  check("CB: 4단계 모두 성공 → CLOSED 복귀 · budget 초기화", cb.state === "closed" && cb.probeBudget === 1 && cb.failures === 0 && cb.level === 0 && cb.allow(1029) === true);
+  check("CB: 점진 복구 단계 1 → 2 → 4", budgets.join(",") === "1,2,4", budgets.join(","));
+  // HALF_OPEN 에서 실패하면 즉시 재 OPEN(다시 1 부터 · 쿨다운 재시작)
+  cb.onFailure(4000); cb.onFailure(4001); cb.onFailure(4002);
+  check("CB: 다시 3연속 실패 → OPEN", cb.state === "open" && cb.trips === 2);
+  check("CB: 재 OPEN 뒤 쿨다운 지나 HALF_OPEN(budget 1)", cb.allow(4002 + 1000) === true && cb.state === "half_open" && cb.probeBudget === 1);
+  cb.onFailure(5003);
+  check("CB: HALF_OPEN 실패 → 즉시 OPEN · budget 1 로 초기화 · 쿨다운 재시작", cb.state === "open" && cb.probeBudget === 1 && cb.probesUsed === 0 && cb.allow(5003 + 999) === false && cb.allow(5003 + 1000) === true);
+  // 예약한 probe 가 응답 없이 사라져도 쿨다운 뒤 다시 기회
+  const tRes = 6003 + 1000 + 10;
+  check("CB: 응답 없는 probe 소진 뒤 쿨다운 지나면 다시 allow(같은 단계 budget 1)", cb.allow(tRes) === true && cb.state === "half_open" &&
+    cb.probeBudget === 1 && cb.allow(tRes + 1) === false, JSON.stringify(cb.snapshot(tRes)));
+  // reset()
+  cb.reset();
+  check("CB: reset() → closed · failures 0 · allow true", cb.state === "closed" && cb.failures === 0 && cb.probeBudget === 1 && cb.allow(99999) === true);
+
+  // 공용 레지스트리 — relay · chatgpt · claude · gemini · 타이머 0개
+  check("CB: 공용 레지스트리 대상 4개", Object.keys(circuitBreakers).sort().join(",") === "chatgpt,claude,gemini,relay");
+  let snap0 = breakerSnapshot();
+  check("CB: 초기 스냅샷 cb_open_count 0 · cb_states 모두 closed", snap0.cb_open_count === 0 &&
+    Object.values(snap0.cb_states).every((v) => v === "closed"), JSON.stringify(snap0));
+  for (let i = 0; i < circuitBreakers.claude.errorThreshold; i++) circuitBreakers.claude.onFailure(Date.now());
+  let snap1 = breakerSnapshot();
+  check("CB: claude OPEN → cb_open_count 1 · cb_states.claude=open", snap1.cb_open_count === 1 && snap1.cb_states.claude === "open", JSON.stringify(snap1));
+  // GET /ai/events?stats=1 — 기존 칸 유지 + 새 칸
+  const stEv2 = (() => { const m = new Map(); const sockets = [];
+    return { _m: m, _sockets: sockets, storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+      async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); }, async list() { return new Map(m); } },
+      acceptWebSocket(ws) { sockets.push(ws); }, getWebSockets() { return []; }, setWebSocketAutoResponse() {}, waitUntil() {} }; })();
+  const hub2 = new FleetEventHub(stEv2, {});
+  const senv = { FLEET_KV: makeKV(), EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hub2.fetch(new Request(i, init)) }) } };
+  const sres = await worker.fetch(new Request(base + "/ai/events?stats=1"), senv);
+  const sj = await sres.json();
+  check("CB: /ai/events?stats=1 에 cb_open_count · cb_states 추가", sres.status === 200 && sj.ok === true && sj.cb_open_count === 1 && sj.cb_states.claude === "open" &&
+    sj.cb_states.relay === "closed", JSON.stringify({ o: sj.cb_open_count, s: sj.cb_states }));
+  check("CB: stats 기존 칸 이름·타입 그대로", typeof sj.ws_clients === "number" && typeof sj.ws_wake === "number" && typeof sj.ws_unsynced === "number" &&
+    Array.isArray(sj.ws_labels) && typeof sj.clients === "number" && typeof sj.total_clients === "number" && sj.last_id === null, JSON.stringify(sj).slice(0, 240));
+  check("CB: stats 응답에도 traceparent 헤더", /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/.test(sres.headers.get("traceparent") || ""));
+  resetCircuitBreakers();
+  const sres2 = await worker.fetch(new Request(base + "/ai/events?stats=1"), senv);
+  const sj2 = await sres2.json();
+  check("CB: reset 뒤 stats 0 · 모두 closed", sj2.cb_open_count === 0 && Object.values(sj2.cb_states).every((v) => v === "closed"), JSON.stringify(sj2.cb_states));
+
+  // 실제 호출 지점 — relayCall 5xx 연속 5회 → OPEN 뒤 circuit_open(전송 안 함) → reset 뒤 회복
+  let relayHits = 0;
+  const failingEnv = { FLEET_KV: makeKV(), RELAY: { idFromName: (n) => n, get: () => ({ fetch: async () => { relayHits++; return new Response(JSON.stringify({ ok: false, error: "boom" }), { status: 503, headers: { "content-type": "application/json" } }); } }) } };
+  for (let i = 0; i < 5; i++) await worker.fetch(new Request(base + "/relay/status"), failingEnv);
+  const openRes = await (await worker.fetch(new Request(base + "/relay/status"), failingEnv)).json();
+  check("CB: relay 5xx 5연속 → OPEN · 다음 호출은 circuit_open(relay 에 안 감)", openRes.error === "circuit_open" && openRes.target === "relay" && relayHits === 5, JSON.stringify({ openRes, relayHits }));
+  const relaySt2 = { storage: { async get() { return undefined; }, async put() {}, async delete() {}, async list() { return new Map(); } }, getWebSockets() { return []; }, setWebSocketAutoResponse() {} };
+  resetCircuitBreakers();
+  check("CB: reset 뒤 공용 breaker 닫힘", breakerSnapshot().cb_open_count === 0 && circuitBreakers.relay.allow() === true);
+
+  // LLM 중계(chatgpt target) — AI.run 실패 5회 → 6번째는 AI 를 부르지 않고 503 circuit_open
+  let aiCalls = 0;
+  const llmEnv = { FLEET_KV: makeKV(), FOURAI_ORACLE_TOKEN: "oracle-token-456", AI: { run: async () => { aiCalls++; throw new Error("ai_down"); } } };
+  const llmBody = JSON.stringify({ model: "@cf/openai/gpt-oss-120b", messages: [{ role: "user", content: "hi" }] });
+  const llmPost = () => worker.fetch(new Request(base + "/4ai/v1/chat/completions", { method: "POST",
+    headers: { authorization: "Bearer oracle-token-456", "content-type": "application/json" }, body: llmBody }), llmEnv);
+  for (let i = 0; i < 5; i++) await llmPost();
+  const llmRes = await llmPost();
+  const llmJ = await llmRes.json();
+  check("CB: chatgpt(LLM) 실패 5회 → 503 circuit_open · AI 호출 5회에서 멈춤", llmRes.status === 503 && llmJ.error === "circuit_open" && llmJ.target === "chatgpt" && aiCalls === 5,
+    JSON.stringify({ s: llmRes.status, llmJ, aiCalls }));
+  resetCircuitBreakers();
 }
 
 // 11) 없는 경로
