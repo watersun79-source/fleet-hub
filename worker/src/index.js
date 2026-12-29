@@ -3895,6 +3895,61 @@ async function relayCall(env, path, body) {
   return parsed ? data : { ok: false, error: `relay_http_${r.status}` };
 }
 
+// ── WS 방어 (2026-12-30 R7) — 대형 프레임 상한 · 종료 코드 반영 ─────────────────────────
+//  ① 프레임 상한: JSON.parse 전에 32 KiB(UTF-8 바이트)를 넘는 프레임은 조용히 버린다(대형 프레임 DoS 차단).
+//     · 문자 수(length) > 32768 이면 곧바로 탈출, 그보다 짧아도 UTF-8 3바이트 문자(한글 등)로 32 KiB 를 넘으면 거부.
+//     · FleetEventHub(클라이언트용) = 32 KiB(WS_MAX_FRAME_CHARS) — 클라이언트가 보내는 제어 JSON(hello·resume·sync·mode·ack)은 수십~수백 바이트뿐이다.
+//     · BrowserRelay(오라클 중계용) = 1 MiB(WS_MAX_RELAY_FRAME_CHARS) — browse 결과 프레임이 정상적으로 크다
+//       (browse.py: MAX_SHOT_BYTES 300KB → b64 400KB + text 30k자, "DO 메시지 1MB 안" 예산). 32 KiB 로 막으면 스크린샷·render 결과가 조용히 버려져 원격 브라우저가 깨진다.
+//       1 MiB 상한은 Cloudflare 수신 한도(32 MiB)보다 충분히 낮으면서 중계 계약은 100% 그대로 둔다.
+//  ② close 코드: Hibernation `webSocketClose(ws, code, reason)` 에서 피어가 보낸 close frame 코드를 그대로 반영한다.
+//     · 보낼 수 있는 코드(1000·1001·1002·1003·1007..1011·3000..4999) → ws.close(code, reason)
+//     · 예약·비전송 코드(1004·1005·1006·1015 등) → close frame 이 없으므로 코드 없이 ws.close() 로만 닫는다(1000 "bye" 덮어쓰기 금지).
+//     · reason 은 120자 · UTF-8 120바이트 이하로 줄인다 — compat date 2026-11-01 은 reason >123 UTF-8 바이트에 SyntaxError 를 던진다.
+export const WS_MAX_FRAME_CHARS = 32768;          // 32 KiB — FleetEventHub 클라이언트 프레임 상한(문자 수 빠른 탈출 + UTF-8 바이트 상한)
+export const WS_MAX_RELAY_FRAME_CHARS = 1048576;   // 1 MiB — BrowserRelay 중계 프레임 상한(browse 결과 계약 유지)
+const WS_CLOSE_REASON_MAX = 120;           // close frame reason 상한(RFC 6455 123바이트 안전 여유)
+const WS_UTF8 = new TextEncoder();
+
+export function wsFrameTooLarge(message, maxBytes = WS_MAX_FRAME_CHARS) {
+  if (typeof message !== "string") return false;
+  if (message.length > maxBytes) return true;
+  if (message.length <= Math.floor(maxBytes / 3)) return false;   // UTF-8 최대 3바이트/코드유닛
+  try { return WS_UTF8.encode(message).length > maxBytes; } catch (_) { return false; }
+}
+
+export function wsSendableCloseCode(code) {
+  const c = Number(code);
+  if (!Number.isInteger(c)) return null;
+  if (c === 1000 || c === 1001 || c === 1002 || c === 1003 || (c >= 1007 && c <= 1011) || (c >= 3000 && c <= 4999)) return c;
+  return null;   // 1004·1005·1006·1015 등 예약 코드 · 범위 밖 코드
+}
+
+function wsSafeCloseReason(reason) {
+  if (typeof reason !== "string") return "";
+  let r = reason.length > WS_CLOSE_REASON_MAX ? reason.slice(0, WS_CLOSE_REASON_MAX) : reason;
+  try {
+    if (WS_UTF8.encode(r).length > WS_CLOSE_REASON_MAX) {
+      let out = "";
+      for (const ch of r) {
+        if (WS_UTF8.encode(out + ch).length > WS_CLOSE_REASON_MAX) break;
+        out += ch;
+      }
+      r = out;
+    }
+  } catch (_) { /* 인코더 실패 시 문자 수 절단 그대로 */ }
+  return r;
+}
+
+// 피어가 보낸 close 코드를 그대로 돌려준다 — 보낼 수 없는 코드는 코드 없이 닫는다.
+export function safeClosePeer(ws, code, reason) {
+  try {
+    const c = wsSendableCloseCode(code);
+    if (c === null) { try { ws.close(); } catch (_) { /* 이미 닫힘 */ } return; }
+    ws.close(c, wsSafeCloseReason(reason));
+  } catch (_) { /* 이미 닫힘 */ }
+}
+
 export class BrowserRelay {
   constructor(state, env) {
     this.state = state;
@@ -4753,6 +4808,7 @@ export class BrowserRelay {
 
   async webSocketMessage(ws, message) {
     if (typeof message !== "string") return;
+    if (wsFrameTooLarge(message, WS_MAX_RELAY_FRAME_CHARS)) return;   // 2026-12-30 R7 — 1 MiB 초과 중계 프레임은 JSON.parse 전에 조용히 버린다(정상 browse 결과 ~540KB 는 통과)
     if (message === "ping") { try { ws.send("pong"); } catch (_) { /* 닫힘 */ } return; }
     let m;
     try { m = JSON.parse(message); } catch (_) { return; }
@@ -4792,7 +4848,7 @@ export class BrowserRelay {
     }
   }
 
-  async webSocketClose(ws) { try { ws.close(1000, "bye"); } catch (_) { /* 이미 닫힘 */ } }
+  async webSocketClose(ws, code, reason) { safeClosePeer(ws, code, reason); }
   async webSocketError(ws) { try { ws.close(1011, "error"); } catch (_) { /* 이미 닫힘 */ } }
 }
 
@@ -6571,6 +6627,7 @@ export class FleetEventHub {
   //   그 밖은 조용히 무시한다.
   async webSocketMessage(ws, message) {
     if (typeof message !== "string") return;
+    if (wsFrameTooLarge(message)) return;   // 2026-12-30 R7 — 32 KiB 초과 클라이언트 프레임은 JSON.parse 전에 조용히 버린다
     if (message === "ping") { try { ws.send("pong"); } catch (_) { /* 닫힘 */ } return; }
     let m = null;
     try { m = JSON.parse(message); } catch (_) { return; }
@@ -6678,7 +6735,7 @@ export class FleetEventHub {
     }
   }
 
-  async webSocketClose(ws) { this.clearWake(ws); try { ws.close(1000, "bye"); } catch (_) { /* 이미 닫힘 */ } }
+  async webSocketClose(ws, code, reason) { this.clearWake(ws); safeClosePeer(ws, code, reason); }
   async webSocketError(ws) { this.clearWake(ws); try { ws.close(1011, "error"); } catch (_) { /* 이미 닫힘 */ } }
 }
 
