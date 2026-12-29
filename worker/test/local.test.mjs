@@ -1,6 +1,6 @@
 // 로컬 검증: KV/DB 를 흉내 내고 워커의 fetch/scheduled 를 그대로 돌린다.
 // 실행: node test/local.test.mjs
-import worker, { BrowserRelay, FleetEventHub } from "../src/index.js";
+import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelope, hmacBodyHash, createNonceCache } from "../src/index.js";
 
 function makeKV() {
   const m = new Map();
@@ -4126,6 +4126,323 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   check("MON KV 쓰기 0", puts === 0, String(puts));
   const empty = await get({ FLEET_KV: makeKV(), HUB_TOKEN: "t", MONITOR_FRESH_MS: "0" }, "/4ai/monitor");
   check("MON 빈 허브도 200 · ok 로 치지 않음", empty.res.status === 200 && empty.m.level === "warn" && it(empty.m, "h1").status === "unknown", JSON.stringify(empty.m).slice(0, 300));
+}
+
+// 19-A) 2026-12-29 — 보드 펜싱 토큰(lease_epoch) · claim/doing 전환 단조 증가 · 409 stale_lease · 생략 하위 호환
+{
+  function makeDoStateF() {
+    const m = new Map();
+    const sockets = [];
+    return {
+      _m: m, _sockets: sockets,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+      },
+      acceptWebSocket(ws) { sockets.push(ws); },
+      getWebSockets() { return sockets.filter((w) => !w.closed); },
+      setWebSocketAutoResponse() {},
+    };
+  }
+  const st = makeDoStateF();
+  const relay = new BrowserRelay(st, {});
+  const fenv2 = {
+    FLEET_KV: makeKV(), HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456",
+    FOURAI_TOKEN_CLAUDE: "agent-claude-1", FOURAI_TOKEN_GEMINI: "agent-gemini-1", FOURAI_TOKEN_PICKLE: "agent-pickle-1",
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (input, init) => relay.fetch(new Request(input, init)) }) },
+  };
+  const post = async (tok, body) => {
+    const res = await worker.fetch(new Request(base + "/ai/board", { method: "POST",
+      headers: { authorization: "Bearer " + tok, "content-type": "application/json" }, body: JSON.stringify(body) }), fenv2);
+    let j = null; try { j = await res.json(); } catch (_) { j = null; }
+    return { status: res.status, j };
+  };
+  let q = await post("agent-claude-1", { action: "add", title: "펜싱 토큰 시험", owner: "me" });
+  check("FENCE: add 항목 lease_epoch=0 · 응답 포함", q.status === 200 && q.j.id === "T1" && q.j.task.lease_epoch === 0, JSON.stringify(q.j));
+
+  q = await post("agent-claude-1", { action: "update", id: "T1", state: "doing", note: "예전 클라이언트(lease_epoch 생략)" });
+  check("FENCE: lease_epoch 생략한 기존 update 는 그대로 200(하위 호환) · doing 전환 0→1", q.status === 200 && q.j.ok === true &&
+    q.j.task.state === "doing" && q.j.task.lease_epoch === 1 && q.j.lease_epoch === 1, JSON.stringify(q.j));
+
+  q = await post("agent-claude-1", { action: "update", id: "T1", state: "done", lease_epoch: 0, note: "옛 워커" });
+  check("FENCE: 옛 lease_epoch(0) 는 409 Conflict · stale_lease · current_epoch=1", q.status === 409 && q.j.ok === false &&
+    q.j.error === "stale_lease" && q.j.current_epoch === 1, JSON.stringify({ s: q.status, j: q.j }));
+  const storedT1 = st._m.get("bt").find((x) => x.id === "T1");
+  check("FENCE: 409 뒤에는 덮어쓰지 않는다(state doing · note 그대로 · epoch 1)", storedT1 && storedT1.state === "doing" &&
+    storedT1.note === "예전 클라이언트(lease_epoch 생략)" && storedT1.lease_epoch === 1, JSON.stringify(storedT1));
+
+  q = await post("agent-claude-1", { action: "update", id: "T1", state: "done", lease_epoch: 1, note: "맞는 epoch" });
+  check("FENCE: 맞는 lease_epoch(1) 는 200 · done 전환은 epoch 유지(1)", q.status === 200 && q.j.ok === true &&
+    q.j.task.state === "done" && q.j.task.lease_epoch === 1, JSON.stringify(q.j));
+
+  q = await post("agent-pickle-1", { action: "add", title: "둘째 일" });
+  check("FENCE: 새 일 T2 lease_epoch=0", q.status === 200 && q.j.id === "T2" && q.j.task.lease_epoch === 0);
+  q = await post("agent-claude-1", { action: "claim", id: "T2" });
+  check("FENCE: claim(lease_epoch 생략·기존 호환) → doing · owner=claude · epoch 1", q.status === 200 && q.j.ok === true &&
+    q.j.claimed === true && q.j.task.state === "doing" && q.j.task.owner === "claude" && q.j.task.lease_epoch === 1 && q.j.lease_epoch === 1,
+    JSON.stringify(q.j));
+  q = await post("agent-gemini-1", { action: "claim", id: "T2", lease_epoch: 0 });
+  check("FENCE: 낡은 epoch 로 claim → 409 stale_lease · current_epoch=1", q.status === 409 && q.j.error === "stale_lease" && q.j.current_epoch === 1,
+    JSON.stringify({ s: q.status, j: q.j }));
+  q = await post("agent-gemini-1", { action: "claim", id: "T2", lease_epoch: 1 });
+  check("FENCE: 맞는 epoch 로 claim(인수) → owner=gemini · epoch 2", q.status === 200 && q.j.ok === true &&
+    q.j.task.owner === "gemini" && q.j.task.lease_epoch === 2, JSON.stringify(q.j));
+  q = await post("agent-claude-1", { action: "update", id: "T2", state: "done", lease_epoch: 1, note: "멈췄던 옛 워커" });
+  check("FENCE: 새 담당 뒤 옛 워커 update 는 409 stale_lease · current_epoch=2 · 상태 보존", q.status === 409 &&
+    q.j.error === "stale_lease" && q.j.current_epoch === 2 && st._m.get("bt").find((x) => x.id === "T2").state === "doing",
+    JSON.stringify({ s: q.status, j: q.j }));
+  q = await post("agent-gemini-1", { action: "update", id: "T2", state: "done", lease_epoch: 2, note: "완료" });
+  check("FENCE: 현재 epoch(2) 로 update → 200 · done", q.status === 200 && q.j.task.state === "done" && q.j.task.lease_epoch === 2);
+  q = await post("agent-gemini-1", { action: "claim", id: "T2" });
+  check("FENCE: 닫힌 일(done) claim 은 400 task_closed", q.status === 400 && q.j.error === "task_closed", JSON.stringify(q.j));
+  q = await post("agent-gemini-1", { action: "update", id: "T2", note: "x", lease_epoch: "abc" });
+  check("FENCE: 형식 나쁜 lease_epoch 는 400 bad_lease_epoch", q.status === 400 && q.j.error === "bad_lease_epoch", JSON.stringify(q.j));
+
+  // lease_epoch 없던 옛 저장 항목도 0 → doing 전환에 1
+  const btOld = st._m.get("bt");
+  btOld.push({ id: "T9", kind: "task", title: "옛 항목", owner: "any", state: "todo", by: "pickle", at: 1, up: 1, note: null, log: [] });
+  st._m.set("bt", btOld);
+  q = await post("agent-claude-1", { action: "update", id: "T9", state: "doing" });
+  check("FENCE: lease_epoch 없던 옛 항목 0→1", q.status === 200 && q.j.task.lease_epoch === 1, JSON.stringify(q.j));
+
+  // GET /ai/board?id= 도 slimTask 에 lease_epoch 를 싣는다
+  let gr = await worker.fetch(new Request(base + "/ai/board?id=T2"), fenv2);
+  let gj = await gr.json();
+  check("FENCE: GET /ai/board?id=T2 응답 task.lease_epoch=2", gr.status === 200 && gj.found === true && gj.task && gj.task.lease_epoch === 2,
+    JSON.stringify(gj.task));
+
+  // MCP 스키마 · 도구 호출도 lease_epoch 를 그대로 받는다
+  const tl = await worker.fetch(new Request(base + "/mcp", { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }) }), fenv2);
+  const tlText = await tl.text();
+  const ub = (JSON.parse(tlText.slice(tlText.indexOf("{"))).result || {}).tools.find((t) => t.name === "update_board");
+  check("FENCE: MCP update_board 스키마에 claim · lease_epoch", ub && ub.inputSchema.properties.action.enum.includes("claim") &&
+    !!ub.inputSchema.properties.lease_epoch && ub.inputSchema.properties.lease_epoch.type === "integer", JSON.stringify(ub && ub.inputSchema.properties.action));
+  const mcpCall = async (args) => {
+    const r = await worker.fetch(new Request(base + "/mcp", { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream",
+      authorization: "Bearer agent-claude-1" }, body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "update_board", arguments: args } }) }), fenv2);
+    const raw = await r.text();
+    const msg = JSON.parse(raw.slice(raw.indexOf("{")));
+    return msg.result && msg.result.structuredContent ? msg.result.structuredContent : msg.result;
+  };
+  const mc = await mcpCall({ action: "update", id: "T9", state: "done", lease_epoch: 0, note: "옛 epoch" });
+  check("FENCE: MCP 경유 409 stale_lease 도구 오류로 돌아온다", mc && mc.error === "stale_lease" && mc.current_epoch === 1, JSON.stringify(mc));
+}
+
+// 19-B) 2026-12-29 — 선택적 HMAC-SHA256 + nonce + 시각 창 (opt-in) · 변조/만료/replay 거부 · 미첨부 하위 호환
+{
+  const nodeCrypto = await import("node:crypto");
+  const secret = "hmac-secret-test-9x";
+  const signRef = (sec, method, path, ts, nonce, body) => nodeCrypto.createHmac("sha256", sec)
+    .update(`${method}\n${path}\n${ts}\n${nonce}\n${nodeCrypto.createHash("sha256").update(body || "", "utf8").digest("hex")}`).digest("hex");
+  const nowS = Math.floor(Date.now() / 1000);
+  const nowMs = nowS * 1000;
+  const call = (over) => verifyHmacEnvelope({ secret, method: "POST", path: "/ai/board", ts: nowS, nonce: "n-pure-0001",
+    sig: signRef(secret, "POST", "/ai/board", nowS, "n-pure-0001", "{\"a\":1}"), body: "{\"a\":1}", nowMs, windowS: 10,
+    nonces: createNonceCache(16), ...over });
+  let hv = await call({});
+  check("HMAC: 정상 봉투 통과", hv.ok === true && hv.ts === nowS, JSON.stringify(hv));
+  hv = await call({ body: "{\"a\":2}" });
+  check("HMAC: 본문 변조 → hmac_bad_sig", hv.ok === false && hv.error === "hmac_bad_sig", JSON.stringify(hv));
+  hv = await call({ path: "/4ai/board" });
+  check("HMAC: path 바뀌면 → hmac_bad_sig", hv.ok === false && hv.error === "hmac_bad_sig");
+  hv = await call({ sig: "sha256=" + signRef(secret, "POST", "/ai/board", nowS, "n-pure-0001", "{\"a\":1}") });
+  check("HMAC: sha256=<hex> 접두 허용", hv.ok === true, JSON.stringify(hv));
+  hv = await call({ ts: nowS - 10, sig: signRef(secret, "POST", "/ai/board", nowS - 10, "n-pure-0001", "{\"a\":1}") });
+  check("HMAC: 창 경계 -10s 는 통과", hv.ok === true, JSON.stringify(hv));
+  hv = await call({ ts: nowS + 10, sig: signRef(secret, "POST", "/ai/board", nowS + 10, "n-pure-0001", "{\"a\":1}") });
+  check("HMAC: 창 경계 +10s 는 통과", hv.ok === true, JSON.stringify(hv));
+  hv = await call({ ts: nowS - 11, sig: signRef(secret, "POST", "/ai/board", nowS - 11, "n-pure-0001", "{\"a\":1}") });
+  check("HMAC: 만료 -11s → hmac_skew", hv.ok === false && hv.error === "hmac_skew", JSON.stringify(hv));
+  hv = await call({ ts: nowS + 11, sig: signRef(secret, "POST", "/ai/board", nowS + 11, "n-pure-0001", "{\"a\":1}") });
+  check("HMAC: 미래 +11s → hmac_skew", hv.ok === false && hv.error === "hmac_skew");
+  hv = await call({ nonce: "abc" });
+  check("HMAC: nonce 형식 나쁨 → hmac_bad_nonce", hv.ok === false && hv.error === "hmac_bad_nonce");
+  hv = await call({ sig: "deadbeef" });
+  check("HMAC: sig 형식 나쁨 → hmac_bad_sig", hv.ok === false && hv.error === "hmac_bad_sig");
+  hv = await call({ secret: "" });
+  check("HMAC: 시크릿 없음 → hmac_secret_missing", hv.ok === false && hv.error === "hmac_secret_missing");
+  // replay — 같은 캐시에서 같은 nonce 두 번
+  const replayCache = createNonceCache(8);
+  const sig1 = signRef(secret, "POST", "/ai/board", nowS, "n-replay-01", "{}");
+  let r1 = await verifyHmacEnvelope({ secret, method: "POST", path: "/ai/board", ts: nowS, nonce: "n-replay-01", sig: sig1, body: "{}", nowMs, nonces: replayCache });
+  let r2 = await verifyHmacEnvelope({ secret, method: "POST", path: "/ai/board", ts: nowS, nonce: "n-replay-01", sig: sig1, body: "{}", nowMs, nonces: replayCache });
+  check("HMAC: nonce 재사용 → hmac_replay", r1.ok === true && r2.ok === false && r2.error === "hmac_replay", JSON.stringify([r1, r2]));
+  // bounded nonce 캐시 — 상한 넘으면 가장 오래된 것부터 버린다
+  const capCache = createNonceCache(2);
+  capCache.use("a0000001", nowMs + 60000, nowMs); capCache.use("b0000002", nowMs + 60000, nowMs); capCache.use("c0000003", nowMs + 60000, nowMs);
+  check("HMAC: nonce 캐시 상한(2) · 오래된 것부터 버림", capCache.size() === 2 && capCache.use("a0000001", nowMs + 60000, nowMs) === true &&
+    capCache.use("c0000003", nowMs + 60000, nowMs) === false, JSON.stringify([...capCache._m.keys()]));
+  const emptyHash = await hmacBodyHash("");
+  check("HMAC: 빈 본문 해시 · hmacSignEnvelope == 기준 구현", emptyHash === nodeCrypto.createHash("sha256").digest("hex") &&
+    (await hmacSignEnvelope({ secret, method: "POST", path: "/ai/board", ts: nowS, nonce: "n-pure-0001", body: "{\"a\":1}" })) ===
+      signRef(secret, "POST", "/ai/board", nowS, "n-pure-0001", "{\"a\":1}"));
+
+  // Worker 통합 — 헤더 첨부 시 검증 · 미첨부 시 기존 Bearer 100% 그대로 · HMAC_REQUIRED=1 이면 필수
+  function makeDoStateH() {
+    const m = new Map(); const sockets = [];
+    return { _m: m, _sockets: sockets,
+      storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); }, async list() { return new Map(m); } },
+      acceptWebSocket(ws) { sockets.push(ws); }, getWebSockets() { return sockets.filter((w) => !w.closed); }, setWebSocketAutoResponse() {} };
+  }
+  const stH = makeDoStateH();
+  const relayH = new BrowserRelay(stH, {});
+  const henv = { FLEET_KV: makeKV(), HUB_TOKEN: "test-token-123", FOURAI_TOKEN_CLAUDE: "agent-claude-1",
+    HMAC_SECRET: secret,
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (input, init) => relayH.fetch(new Request(input, init)) }) } };
+  const postH = async (envX, bodyObj, headers = {}, path = "/ai/board") => {
+    const rawBody = JSON.stringify(bodyObj);
+    const res = await worker.fetch(new Request(base + path, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: rawBody }), envX);
+    let j = null; try { j = await res.json(); } catch (_) { j = null; }
+    return { status: res.status, j };
+  };
+  const sigH = (path, ts, nonce, rawBody) => ({ "X-Fleet-Ts": String(ts), "X-Fleet-Nonce": nonce,
+    "X-Fleet-Sig": signRef(secret, "POST", path, ts, nonce, rawBody), authorization: "Bearer agent-claude-1" });
+  const b1 = JSON.stringify({ action: "add", title: "HMAC 시험 일", owner: "me" });
+  let hres = await postH(henv, { action: "add", title: "HMAC 시험 일", owner: "me" }, { authorization: "Bearer agent-claude-1" });
+  check("HMAC-W: 헤더 없음 + 기본 off → 기존 Bearer 그대로 200", hres.status === 200 && hres.j.ok === true, JSON.stringify(hres));
+  const tsH = Math.floor(Date.now() / 1000);
+  hres = await postH(henv, { action: "add", title: "HMAC 시험 둘", owner: "me" }, sigH("/ai/board", tsH, "n-work-0001", JSON.stringify({ action: "add", title: "HMAC 시험 둘", owner: "me" })));
+  check("HMAC-W: 헤더 첨부 + 정상 서명 → 200", hres.status === 200 && hres.j.ok === true, JSON.stringify(hres));
+  hres = await postH(henv, { action: "add", title: "HMAC 변조", owner: "me" }, { ...sigH("/ai/board", tsH, "n-work-0002", "{}"), authorization: "Bearer agent-claude-1" });
+  check("HMAC-W: 서명과 본문 다름 → 401 hmac_bad_sig", hres.status === 401 && hres.j.error === "hmac_bad_sig", JSON.stringify(hres));
+  hres = await postH(henv, { action: "add", title: "HMAC 리플레이", owner: "me" }, sigH("/ai/board", tsH, "n-work-0001", JSON.stringify({ action: "add", title: "HMAC 리플레이", owner: "me" })));
+  check("HMAC-W: 이미 쓴 nonce 다시 → 401 hmac_replay", hres.status === 401 && hres.j.error === "hmac_replay", JSON.stringify(hres));
+  const oldTs = tsH - 30;
+  hres = await postH(henv, { action: "add", title: "HMAC 만료", owner: "me" }, sigH("/ai/board", oldTs, "n-work-0003", JSON.stringify({ action: "add", title: "HMAC 만료", owner: "me" })));
+  check("HMAC-W: 만료 ts(-30s) → 401 hmac_skew", hres.status === 401 && hres.j.error === "hmac_skew", JSON.stringify(hres));
+  const hreqEnv = { ...henv, HMAC_REQUIRED: "1" };
+  hres = await postH(hreqEnv, { action: "add", title: "HMAC 필수 무헤더", owner: "me" }, { authorization: "Bearer agent-claude-1" });
+  check("HMAC-W: HMAC_REQUIRED=1 + 헤더 없음(POST) → 401 hmac_required", hres.status === 401 && hres.j.error === "hmac_required", JSON.stringify(hres));
+  let gres = await worker.fetch(new Request(base + "/health"), hreqEnv);
+  check("HMAC-W: HMAC_REQUIRED=1 이어도 GET /health 는 그대로 200", gres.status === 200);
+  const tsH2 = Math.floor(Date.now() / 1000);
+  const bodyH2 = JSON.stringify({ action: "add", title: "HMAC 필수 정상", owner: "me" });
+  hres = await postH(hreqEnv, JSON.parse(bodyH2), sigH("/ai/board", tsH2, "n-work-0004", bodyH2));
+  check("HMAC-W: HMAC_REQUIRED=1 + 정상 서명 → 200", hres.status === 200 && hres.j.ok === true, JSON.stringify(hres));
+  const noSecretEnv = { ...henv, HMAC_SECRET: "", FLEET_HMAC_SECRET: "" };
+  const bodyH3 = JSON.stringify({ action: "add", title: "HMAC 비밀 없음", owner: "me" });
+  hres = await postH(noSecretEnv, JSON.parse(bodyH3), sigH("/ai/board", tsH2, "n-work-0005", bodyH3));
+  check("HMAC-W: 헤더 첨부인데 HMAC_SECRET 없음 → 401 hmac_secret_missing", hres.status === 401 && hres.j.error === "hmac_secret_missing", JSON.stringify(hres));
+  const bodyH4 = JSON.stringify({ action: "add", title: "HMAC 서명만 맞고 토큰 없음", owner: "me" });
+  hres = await postH(henv, JSON.parse(bodyH4), { ...sigH("/ai/board", tsH2, "n-work-0006", bodyH4), authorization: "Bearer wrong-token" });
+  check("HMAC-W: 서명이 맞아도 Bearer 토큰 인증은 그대로(401 unauthorized)", hres.status === 401 && hres.j.error === "unauthorized", JSON.stringify(hres));
+}
+
+// 19-C) 2026-12-29 — FleetEventHub 경량 Outbox + DLQ · 실패 적재 · 재연결 재시도 성공 · DLQ 격리 · stats 지표
+{
+  class WsFake5 {
+    constructor() { this.att = null; this.sent = []; this.closed = false; this.failSend = false; this.noClose = false; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att; }
+    send(s) { if (this.closed) throw new Error("closed"); if (this.failSend) throw new Error("boom"); this.sent.push(s); }
+    close(code, reason) { if (this.noClose) { this.closeCode = code; return; } this.closed = true; this.closeCode = code; this.closeReason = reason; }
+  }
+  function wsState5() {
+    const m = new Map(); const sockets = []; const waits = [];
+    return { _m: m, _sockets: sockets, _waits: waits,
+      storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); }, async list() { return new Map(m); } },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); }, getWebSockets() { return sockets.filter((w) => !w.closed); },
+      setWebSocketAutoResponse() {}, waitUntil(p) { waits.push(p); } };
+  }
+  const sleep5 = (ms) => new Promise((r) => setTimeout(r, ms));
+  const RealResponse5 = globalThis.Response;
+  const hadPair5 = Object.prototype.hasOwnProperty.call(globalThis, "WebSocketPair");
+  const RealPair5 = globalThis.WebSocketPair;
+  class NodeResponse101f extends RealResponse5 {
+    constructor(body, init) {
+      if (init && Number(init.status) === 101) { super(null, { headers: init.headers || {} }); this._wsStatus = 101; this.webSocket = init.webSocket || null; }
+      else super(body, init);
+    }
+    get status() { return this._wsStatus || super.status; }
+  }
+  globalThis.Response = NodeResponse101f;
+  globalThis.WebSocketPair = class { constructor() { this[0] = { side: "client" }; this[1] = new WsFake5(); this[1].side = "server"; } };
+  try {
+    const st = wsState5();
+    const oenv = { EVENTS_PING_MS: "1000", EVENTS_WAKE_DEBOUNCE_MS: "50", EVENTS_WAKE_MAXWAIT_MS: "120",
+      EVENTS_OUTBOX_MAX: "3", EVENTS_OUTBOX_MAX_ATTEMPTS: "2", EVENTS_DLQ_MAX: "2" };
+    const hub = new FleetEventHub(st, oenv);
+    const conn = async (qs) => {
+      const res = await hub.fetch(new Request("https://events/ws?" + qs, { headers: { upgrade: "websocket" } }));
+      return { res, sock: st._sockets[st._sockets.length - 1] };
+    };
+    const statsOf = async (h = hub) => (await h.fetch(new Request("https://events/stats"))).json();
+
+    // 1) wake 소켓 전달 실패 → 조용히 버리지 않고 outbox 적재 · 소켓은 1011 로 닫힘
+    const w1 = (await conn("slot=ob-w1&mode=wake&debounce=0")).sock;
+    w1.failSend = true;
+    const e1 = await hub.publish({ type: "board", action: "update", id: "T1", at: "2026-12-29T10:00:01.000Z" });
+    let sj = await statsOf();
+    check("OBOX: wake 전달 실패 → 소켓 1011 · outbox 에 적재(ws_outbox_pending=1) · DLQ 0", w1.closed === true && w1.closeCode === 1011 &&
+      sj.ws_outbox_pending === 1 && sj.ws_dlq_count === 0 && sj.ws_outbox_retried === 0, JSON.stringify(sj));
+    check("OBOX: stats 기존 칸 유지 + 새 칸 타입", typeof sj.ws_clients === "number" && typeof sj.ws_wake === "number" && typeof sj.ws_unsynced === "number" &&
+      Array.isArray(sj.ws_labels) && typeof sj.clients === "number" && typeof sj.total_clients === "number" && Array.isArray(sj.ws_dlq), JSON.stringify(sj).slice(0, 300));
+    await sleep5(0);
+    check("OBOX: DO 저장소 ev:outbox 에 적재본 저장(재시작 뒤에도 남는다)", !!st._m.get("ev:outbox") && st._m.get("ev:outbox").outbox.length === 1 &&
+      st._m.get("ev:outbox").outbox[0].seq === e1.id, JSON.stringify(st._m.get("ev:outbox")));
+
+    // 2) 재연결(wake) → retryOutbox 가 밀린 wake 신호를 다시 보낸다
+    const w2 = (await conn("slot=ob-w2&mode=wake&debounce=0")).sock;
+    const w2f = JSON.parse(w2.sent[w2.sent.length - 1] || "{}");
+    sj = await statsOf();
+    check("OBOX: 새 wake 연결이 밀린 이벤트를 재시도로 받는다(type wake · seq 일치)", w2f.type === "wake" && w2f.seq === e1.id, JSON.stringify(w2.sent));
+    check("OBOX: 재시도 성공 → outbox 0 · retried 1 · DLQ 0", sj.ws_outbox_pending === 0 && sj.ws_outbox_retried === 1 && sj.ws_dlq_count === 0, JSON.stringify(sj));
+    w2.closed = true;
+
+    // 3) full(legacy) 소켓 전달 실패 → outbox → 새 full 연결이 SSE 한 덩이로 받는다
+    const l1 = (await conn("slot=ob-l1")).sock;
+    l1.failSend = true;
+    const e2 = await hub.publish({ type: "note", text: "legacy-retry", agent: "pickle", at: "2026-12-29T10:00:02.000Z" });
+    sj = await statsOf();
+    check("OBOX: full 소켓 전달 실패도 outbox 적재", l1.closed === true && sj.ws_outbox_pending === 1, JSON.stringify(sj));
+    const l2 = (await conn("slot=ob-l2")).sock;
+    const l2ok = l2.sent.some((s) => s.startsWith(`id: ${e2.id}\n`));
+    sj = await statsOf();
+    check("OBOX: 새 full 연결이 밀린 이벤트를 SSE 로 받고 outbox 비움", l2ok && sj.ws_outbox_pending === 0 && sj.ws_outbox_retried === 2, JSON.stringify({ sent: l2.sent, sj }));
+    l2.closed = true;
+
+    // 4) 받을 곳은 있는데 계속 실패 → 제한 재시도(2) 초과 시 DLQ 격리
+    const d1 = (await conn("slot=ob-d1&mode=wake&debounce=0")).sock;
+    d1.failSend = true; d1.noClose = true;   // 계속 살아 있는 척하며 전송만 실패
+    const p1 = await hub.publish({ type: "node", id: "h1", at: "2026-12-29T10:00:10.000Z" });
+    const p2 = await hub.publish({ type: "node", id: "h2", at: "2026-12-29T10:00:11.000Z" });
+    sj = await statsOf();
+    check("OBOX: 실패 1회차는 재시도 대기(attempts 1) · pending 2", sj.ws_outbox_pending === 2 && sj.ws_dlq_count === 0, JSON.stringify(sj));
+    const p3 = await hub.publish({ type: "node", id: "h1", at: "2026-12-29T10:00:12.000Z" });
+    sj = await statsOf();
+    check("OBOX: 재시도 상한(2) 초과분은 DLQ 로 격리(reason max_attempts) · 목록에 seq", sj.ws_dlq_count === 1 &&
+      sj.ws_dlq.some((x) => x.seq === p1.id && x.reason === "max_attempts" && x.attempts === 2) && sj.ws_outbox_pending === 2,
+      JSON.stringify({ dlq: sj.ws_dlq, n: sj.ws_outbox_pending }));
+    check("OBOX: DLQ 로 간 이벤트는 outbox 에 남지 않는다", !(st._m.get("ev:outbox").outbox || []).some((x) => x.seq === p1.id),
+      JSON.stringify(st._m.get("ev:outbox")));
+    d1.closed = true;
+
+    // 5) hibernation — 새 인스턴스도 저장소(ev:outbox)에서 pending · DLQ · dlqTotal 을 되살린다
+    const hubNew = new FleetEventHub(st, oenv);
+    const sjNew = await statsOf(hubNew);
+    check("OBOX: 새 인스턴스 stats 가 저장소의 pending · dlq_count · ws_dlq 를 되살림", sjNew.ws_outbox_pending === sj.ws_outbox_pending &&
+      sjNew.ws_dlq_count === 1 && sjNew.ws_dlq.some((x) => x.seq === p1.id), JSON.stringify({ before: sj, after: sjNew }));
+
+    // 6) outbox 상한 넘침 — 가장 오래된 것부터 DLQ(outbox_full), 상한 유지(메모리·DO 안전)
+    const stCap = wsState5();
+    const hubCap = new FleetEventHub(stCap, { EVENTS_OUTBOX_MAX: "2", EVENTS_DLQ_MAX: "5", EVENTS_OUTBOX_MAX_ATTEMPTS: "2" });
+    hubCap.outboxAdd({ n: 9001, type: "note", at: "2026-12-29T10:01:00.000Z" }, "send_failed");
+    hubCap.outboxAdd({ n: 9002, type: "note", at: "2026-12-29T10:01:01.000Z" }, "send_failed");
+    hubCap.outboxAdd({ n: 9003, type: "note", at: "2026-12-29T10:01:02.000Z" }, "send_failed");
+    const sjCap = await (await hubCap.fetch(new Request("https://events/stats"))).json();
+    check("OBOX: 상한 넘치면 가장 오래된 seq → DLQ(outbox_full) · pending 은 상한 2 유지", sjCap.ws_outbox_pending === 2 &&
+      sjCap.ws_dlq_count === 1 && sjCap.ws_dlq[0].seq === 9001 && sjCap.ws_dlq[0].reason === "outbox_full", JSON.stringify(sjCap));
+    hubCap.outboxAdd({ n: 9001, type: "note" }, "send_failed");
+    check("OBOX: outbox 안의 같은 seq 는 두 번 적재하지 않는다", (await (await hubCap.fetch(new Request("https://events/stats"))).json()).ws_outbox_pending === 2);
+  } finally {
+    globalThis.Response = RealResponse5;
+    if (hadPair5) globalThis.WebSocketPair = RealPair5; else delete globalThis.WebSocketPair;
+  }
 }
 
 // 11) 없는 경로
