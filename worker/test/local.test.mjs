@@ -4747,6 +4747,166 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   resetCircuitBreakers();
 }
 
+// 19-G) 2026-12-30 — FleetEventHub 명시적 gap 마커(침묵 유실 방지) · synced oldest_seq/requested_seq · ws_gap_sent
+{
+  class WsFakeG {
+    constructor() { this.att = null; this.sent = []; this.closed = false; this.failSend = false; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att; }
+    send(s) { if (this.closed) throw new Error("closed"); if (this.failSend) throw new Error("boom"); this.sent.push(s); }
+    close(code, reason) { this.closed = true; this.closeCode = code; this.closeReason = reason; }
+  }
+  function wsStateG() {
+    const m = new Map(); const sockets = [];
+    return { _m: m, _sockets: sockets,
+      storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); }, async list() { return new Map(m); } },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); }, getWebSockets() { return sockets.filter((w) => !w.closed); },
+      setWebSocketAutoResponse() {}, waitUntil() {} };
+  }
+  const RealResponseG = globalThis.Response;
+  const hadPairG = Object.prototype.hasOwnProperty.call(globalThis, "WebSocketPair");
+  const RealPairG = globalThis.WebSocketPair;
+  class NodeResponse101g extends RealResponseG {
+    constructor(body, init) {
+      if (init && Number(init.status) === 101) { super(null, { headers: init.headers || {} }); this._wsStatus = 101; this.webSocket = init.webSocket || null; }
+      else super(body, init);
+    }
+    get status() { return this._wsStatus || super.status; }
+  }
+  globalThis.Response = NodeResponse101g;
+  globalThis.WebSocketPair = class { constructor() { this[0] = { side: "client" }; this[1] = new WsFakeG(); this[1].side = "server"; } };
+  try {
+    const st = wsStateG();
+    const genv = { EVENTS_PING_MS: "1000", EVENTS_OUTBOX_MAX: "2", EVENTS_OUTBOX_MAX_ATTEMPTS: "2", EVENTS_DLQ_MAX: "5" };
+    const hub = new FleetEventHub(st, genv);
+    const conn = async (qs, h = hub) => {
+      const res = await h.fetch(new Request("https://events/ws?" + qs, { headers: { upgrade: "websocket" } }));
+      return { res, sock: st._sockets[st._sockets.length - 1] };
+    };
+    const statsOf = async (h = hub) => (await h.fetch(new Request("https://events/stats"))).json();
+    const envG = { FLEET_KV: makeKV(), EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hub.fetch(new Request(i, init)) }) } };
+
+    // 1) 기본 stats — ws_gap_sent 정수 0 · 기존 칸 유지
+    let sj = await statsOf();
+    check("GAP: stats 기본 ws_gap_sent=0(정수) · ws_dropped_seq=0", sj.ws_gap_sent === 0 && Number.isInteger(sj.ws_gap_sent) && sj.ws_dropped_seq === 0,
+      JSON.stringify({ g: sj.ws_gap_sent, d: sj.ws_dropped_seq }));
+    const pubStats = await (await worker.fetch(new Request(base + "/ai/events?stats=1"), envG)).json();
+    check("GAP: GET /ai/events?stats=1 에 ws_gap_sent(정수) 추가 · 기존 칸 이름·타입 유지", pubStats.ok === true && pubStats.ws_gap_sent === 0 &&
+      typeof pubStats.ws_clients === "number" && typeof pubStats.ws_wake === "number" && typeof pubStats.ws_unsynced === "number" &&
+      typeof pubStats.ws_outbox_pending === "number" && typeof pubStats.ws_dlq_count === "number" && Array.isArray(pubStats.ws_dlq),
+      JSON.stringify(pubStats).slice(0, 260));
+
+    // 이벤트 6개 — e1..e6
+    const es = [];
+    for (let i = 1; i <= 6; i++) es.push(await hub.publish({ type: "note", text: "gap-" + i, agent: "pickle", at: `2026-12-30T00:00:0${i}.000Z` }));
+    const [e1, e2, e3, e4, e5, e6] = es;
+
+    // 2) gap 없는 synced — oldest_seq · requested_seq 를 확실히 채운다(기존 칸 그대로)
+    const { sock: sx } = await conn("slot=g-sync&sync=1");
+    await hub.webSocketMessage(sx, JSON.stringify({ type: "sync", afterSeq: e4.id }));
+    let syn = JSON.parse(sx.sent[sx.sent.length - 1]);
+    check("GAP: synced(정상) — gap:false · oldest_seq=recent[0] · requested_seq=afterSeq · 기존 칸 유지",
+      syn.type === "synced" && syn.synced === true && syn.gap === false && syn.afterSeq === e4.id && syn.requested_seq === e4.id &&
+      syn.oldest === e1.id && syn.oldest_seq === e1.id && syn.latest === e6.id && syn.replayed === 2, JSON.stringify(syn));
+
+    // 3) 링 버퍼 evicted — afterSeq 가 recent 창보다 오래되면 gap:true · oldest_seq · requested_seq
+    await hub.webSocketMessage(sx, JSON.stringify({ type: "sync", afterSeq: 1 }));
+    syn = JSON.parse(sx.sent[sx.sent.length - 1]);
+    check("GAP: evicted afterSeq → gap:true · oldest_seq · requested_seq=1", syn.gap === true && syn.requested_seq === 1 &&
+      syn.oldest_seq === e1.id && syn.oldest === e1.id && syn.replayed === 6, JSON.stringify(syn));
+
+    // 4) afterSeq 생략(ackedSeq fallback) — requested_seq 는 실제 적용 커서 · 예전과 같은 gap
+    const { sock: sxNo } = await conn("slot=g-sync2&sync=1");
+    await hub.webSocketMessage(sxNo, JSON.stringify({ type: "sync" }));
+    syn = JSON.parse(sxNo.sent[sxNo.sent.length - 1]);
+    check("GAP: afterSeq 생략 → requested_seq=실제 커서(0) · gap:true · replayed 6", syn.afterSeq === 0 && syn.requested_seq === 0 &&
+      syn.gap === true && syn.replayed === 6 && syn.oldest_seq === e1.id, JSON.stringify(syn));
+    sx.closed = true; sxNo.closed = true;   // 아래 라이브 gap 알림 수를 세기 쉽게 정리
+
+    // 5) 라이브 드롭 — 재시도 중 evicted → DLQ → 살아 있는 wake 소켓에 {"type":"gap",oldest_seq,reason}
+    const { sock: wLive } = await conn("slot=g-live&mode=wake&debounce=0");
+    await hub.webSocketMessage(wLive, JSON.stringify({ type: "sync", afterSeq: e6.id }));
+    const wSyn = JSON.parse(wLive.sent[wLive.sent.length - 1]);
+    check("GAP: wake 소켓 sync(afterSeq=latest) → gap:false · replayed 0", wSyn.type === "synced" && wSyn.gap === false && wSyn.replayed === 0,
+      JSON.stringify(wSyn));
+    const before5 = wLive.sent.length;
+    hub.recent = hub.recent.filter((x) => x.n !== e3.id);   // e3 본문이 recent 창에서 밀려난 상태
+    hub.outboxAdd({ n: e3.id, type: "note", at: "2026-12-30T00:00:03.000Z" }, "send_failed");
+    await hub.retryOutbox();
+    const frames5 = wLive.sent.slice(before5).map((s) => JSON.parse(s));
+    const gf = frames5.find((m) => m.type === "gap");
+    check("GAP: evicted 드롭 → 살아 있는 wake 소켓에 {type:gap, oldest_seq, reason}(키 3개) · reason=evicted", !!gf &&
+      Object.keys(gf).sort().join(",") === "oldest_seq,reason,type" && gf.reason === "evicted" && gf.oldest_seq === e1.id,
+      JSON.stringify(frames5));
+    sj = await statsOf();
+    check("GAP: ws_gap_sent=1 · ws_dropped_seq=드롭 seq(e3) · dlq_count 1", sj.ws_gap_sent === 1 && sj.ws_dropped_seq === e3.id && sj.ws_dlq_count === 1,
+      JSON.stringify({ g: sj.ws_gap_sent, d: sj.ws_dropped_seq, dlq: sj.ws_dlq_count }));
+
+    // 6) Outbox 오버플로(outbox_full) 드롭 → 같은 gap 프레임 · reason=outbox_full
+    const before6 = wLive.sent.length;
+    hub.outboxAdd({ n: e4.id, type: "note" }, "send_failed");
+    hub.outboxAdd({ n: e5.id, type: "note" }, "send_failed");
+    const before6b = wLive.sent.length;
+    hub.outboxAdd({ n: e6.id, type: "note" }, "send_failed");   // 상한 2 초과 → 가장 오래된 e4 → DLQ(outbox_full)
+    const gf2 = wLive.sent.slice(before6b).map((s) => JSON.parse(s)).find((m) => m.type === "gap");
+    check("GAP: outbox_full 드롭 → gap 프레임 reason=outbox_full · oldest_seq 최고령", !!gf2 && gf2.reason === "outbox_full" &&
+      gf2.oldest_seq === e1.id && before6 <= before6b, JSON.stringify(gf2));
+    sj = await statsOf();
+    check("GAP: 두 번째 gap 프레임 — ws_gap_sent=2 · ws_dropped_seq=e4", sj.ws_gap_sent === 2 && sj.ws_dropped_seq === e4.id,
+      JSON.stringify({ g: sj.ws_gap_sent, d: sj.ws_dropped_seq }));
+
+    // 7) Outbox 드롭 워터마크 — afterSeq 가 창 안이어도 드롭 뒤 커서면 synced.gap:true
+    const { sock: sx2 } = await conn("slot=g-sync3&sync=1");
+    await hub.webSocketMessage(sx2, JSON.stringify({ type: "sync", afterSeq: e2.id }));
+    syn = JSON.parse(sx2.sent[sx2.sent.length - 1]);
+    check("GAP: Outbox 드롭 뒤 커서 → 창(evicted) 아니어도 synced.gap:true · requested_seq · oldest_seq",
+      syn.gap === true && syn.oldest_seq === e1.id && syn.requested_seq === e2.id && syn.afterSeq === e2.id && syn.replayed === 3, JSON.stringify(syn));
+    await hub.webSocketMessage(sx2, JSON.stringify({ type: "sync", afterSeq: e5.id }));
+    syn = JSON.parse(sx2.sent[sx2.sent.length - 1]);
+    check("GAP: 드롭보다 뒤 커서면 gap:false(정상 replay)", syn.gap === false && syn.requested_seq === e5.id && syn.replayed === 1,
+      JSON.stringify(syn));
+    sx2.closed = true;
+
+    // 8) hibernation — 새 인스턴스도 ev:outbox 의 droppedSeq 를 되살려 gap:true
+    const hubR = new FleetEventHub(st, genv);
+    const { sock: syR } = await conn("slot=g-sync4&sync=1", hubR);
+    await hubR.webSocketMessage(syR, JSON.stringify({ type: "sync", afterSeq: e2.id }));
+    syn = JSON.parse(syR.sent[syR.sent.length - 1]);
+    check("GAP: 잠에서 깬 새 인스턴스도 droppedSeq 되살려 gap:true · requested_seq · oldest_seq", syn.gap === true &&
+      syn.requested_seq === e2.id && syn.oldest_seq === e1.id, JSON.stringify(syn));
+    syR.closed = true;
+
+    // 9) 레거시 full 소켓 — `event: gap` + 같은 JSON(id 없음) 로 받고 · gap 뒤에도 정상 SSE/wake 계속(하위 호환)
+    const { sock: legacyG } = await conn("slot=g-full");
+    const beforeLeg = legacyG.sent.length;
+    hub.outbox = [];
+    hub.outboxAdd({ n: e1.id, type: "note" }, "send_failed");
+    hub.outboxAdd({ n: e2.id, type: "note" }, "send_failed");
+    const beforeLeg2 = legacyG.sent.length;
+    hub.outboxAdd({ n: e5.id, type: "note" }, "send_failed");   // 상한 2 초과 → e1 → DLQ(outbox_full)
+    const legFrames = legacyG.sent.slice(beforeLeg2);
+    const legGap = legFrames.find((s) => s.startsWith("event: gap\ndata: "));
+    let legGapObj = null;
+    try { legGapObj = legGap ? JSON.parse(legGap.slice(legGap.indexOf("data: ") + 6).trim()) : null; } catch (_) { legGapObj = null; }
+    check("GAP: full(레거시) 소켓은 `event: gap` + data JSON(같은 마커 · id 없음)", !!legGapObj && legGapObj.type === "gap" &&
+      legGapObj.reason === "outbox_full" && legGapObj.oldest_seq === e1.id && !/^id:/m.test(legGap) && beforeLeg <= beforeLeg2,
+      String(legGap));
+    const pAfter = await hub.publish({ type: "note", text: "after-gap", agent: "pickle", at: "2026-12-30T00:00:09.000Z" });
+    check("GAP: gap 뒤에도 레거시 소켓은 SSE update 를 그대로 받는다",
+      legacyG.sent.some((s) => s.startsWith("id: " + pAfter.id + "\nevent: update\n")), String(legacyG.sent.slice(-1)).slice(0, 120));
+    check("GAP: gap 뒤에도 wake 소켓은 wake 1줄을 그대로 받는다",
+      wLive.sent.some((s) => { try { const m = JSON.parse(s); return m.type === "wake" && m.seq === pAfter.id; } catch (_) { return false; } }),
+      String(wLive.sent.slice(-1)).slice(0, 120));
+    sj = await statsOf();
+    check("GAP: ws_gap_sent 최종 4(정수 누적 — wake 1 + full 1 추가)", sj.ws_gap_sent === 4 && Number.isInteger(sj.ws_gap_sent),
+      JSON.stringify({ g: sj.ws_gap_sent }));
+  } finally {
+    globalThis.Response = RealResponseG;
+    if (hadPairG) globalThis.WebSocketPair = RealPairG; else delete globalThis.WebSocketPair;
+  }
+}
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);
