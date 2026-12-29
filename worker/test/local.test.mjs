@@ -4,7 +4,8 @@ import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelo
   parseTraceparent, createTraceparent, deriveChildTraceparent, traceIdOf,
   CircuitBreaker, circuitBreakers, breakerSnapshot, resetCircuitBreakers,
   WS_MAX_FRAME_CHARS, WS_MAX_RELAY_FRAME_CHARS, wsFrameTooLarge, wsSendableCloseCode, safeClosePeer,
-  boardEtagOf, hmacKidOf, parseHmacSig } from "../src/index.js";
+  boardEtagOf, hmacKidOf, parseHmacSig,
+  validateHlc, hlcCompare, hlcMerge, canonicalJson, sha256HexSync, MAX_HLC_FUTURE_SKEW_MS, WS_BACKPRESSURE_HIGH_WATER } from "../src/index.js";
 
 function makeKV() {
   const m = new Map();
@@ -5557,6 +5558,315 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   } finally {
     globalThis.Response = RealResponseA;
     if (hadPairA) globalThis.WebSocketPair = RealPairA; else delete globalThis.WebSocketPair;
+  }
+}
+
+// 21) 2026-12-30 — DLQ SHA-256 체크섬 · poison-pill · 안전 재전송(redrive) · HLC 검증/비교/병합 · ws.bufferedAmount 백프레셔
+{
+  const { createHash } = await import("node:crypto");
+  const sha256Ref = (s) => createHash("sha256").update(s, "utf8").digest("hex");
+  class WsFake21 {
+    constructor(tag) { this.att = tag ? { slot: tag, since: Date.now() } : null; this.sent = []; this.closed = false;
+      this.failSend = false; this.noClose = false; this.readyState = 1; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att; }
+    send(s) { if (this.closed) throw new Error("closed"); if (this.failSend) throw new Error("boom"); this.sent.push(s); }
+    close(code, reason) { if (this.noClose) { this.closeCode = code; return; } this.closed = true; this.readyState = 3; this.closeCode = code; this.closeReason = reason; }
+  }
+  function wsState21() {
+    const m = new Map(); const sockets = [];
+    const st = { _m: m, _sockets: sockets, _alarm: null, _setCalls: 0, _delCalls: 0,
+      storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); }, async list() { return new Map(m); },
+        async getAlarm() { return st._alarm; },
+        async setAlarm(ts) { st._setCalls++; st._alarm = ts; },
+        async deleteAlarm() { st._delCalls++; st._alarm = null; } },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); }, getWebSockets() { return sockets.filter((w) => !w.closed); },
+      setWebSocketAutoResponse() {}, waitUntil() {} };
+    return st;
+  }
+  const sleep21 = (ms) => new Promise((r) => setTimeout(r, ms));
+  const RealResponse21 = globalThis.Response;
+  const hadPair21 = Object.prototype.hasOwnProperty.call(globalThis, "WebSocketPair");
+  const RealPair21 = globalThis.WebSocketPair;
+  class NodeResponse101_21 extends RealResponse21 {
+    constructor(body, init) {
+      if (init && Number(init.status) === 101) { super(null, { headers: init.headers || {} }); this._wsStatus = 101; this.webSocket = init.webSocket || null; }
+      else super(body, init);
+    }
+    get status() { return this._wsStatus || super.status; }
+  }
+  globalThis.Response = NodeResponse101_21;
+  globalThis.WebSocketPair = class { constructor() { this[0] = { side: "client" }; this[1] = new WsFake21(); this[1].side = "server"; } };
+  try {
+    // ── A) DLQ 체크섬 · poison-pill · fail-closed · 단건 redrive(worker 경유) ──
+    const denv = { EVENTS_PING_MS: "1000", EVENTS_WAKE_DEBOUNCE_MS: "50", EVENTS_WAKE_MAXWAIT_MS: "120",
+      EVENTS_OUTBOX_MAX: "4", EVENTS_OUTBOX_MAX_ATTEMPTS: "2", EVENTS_DLQ_MAX: "10",
+      EVENTS_OUTBOX_ALARM_MS: "40", EVENTS_OUTBOX_ALARM_MAX_MS: "100000", EVENTS_OUTBOX_DEADMAN_MS: "60" };
+    const st = wsState21();
+    const hub = new FleetEventHub(st, denv);
+    const conn = async (qs) => {
+      const res = await hub.fetch(new Request("https://events/ws?" + qs, { headers: { upgrade: "websocket" } }));
+      return { res, sock: st._sockets[st._sockets.length - 1] };
+    };
+    const statsOf = async (h = hub) => (await h.fetch(new Request("https://events/stats"))).json();
+    const d1 = (await conn("slot=dlq-d1&mode=wake&debounce=0")).sock;
+    d1.failSend = true; d1.noClose = true;
+    const ev1 = { type: "note", text: "dlq-redrive-1", agent: "pickle", source: "hub", idempotency_key: "dlq-k1", at: "2026-12-30T01:00:01.000Z" };
+    const p1 = await hub.publish(ev1);
+    const p2 = await hub.publish({ type: "note", text: "dlq-filler-2", at: "2026-12-30T01:00:02.000Z" });
+    const p3 = await hub.publish({ type: "note", text: "dlq-filler-3", at: "2026-12-30T01:00:03.000Z" });
+    let sj = await statsOf();
+    check("DLQ21: 재시도 상한(2) 소진 → DLQ 1건(max_attempts) · poison_pill=true · poison count 1", sj.ws_dlq_count === 1 &&
+      sj.ws_dlq.length === 1 && sj.ws_dlq[0].seq === p1.id && sj.ws_dlq[0].reason === "max_attempts" && sj.ws_dlq[0].poison_pill === true &&
+      sj.ws_dlq_poison_count === 1 && sj.ws_dlq_replayed === 0 && sj.ws_backpressure_deferred === 0, JSON.stringify(sj).slice(0, 600));
+    const ent = hub.dlq.find((x) => x.seq === p1.id);
+    const cks = ent ? ent.payload_checksum : null;
+    const refCks = ent && ent.payload ? sha256Ref(canonicalJson(ent.payload)) : null;
+    check("DLQ21: payload_checksum = SHA-256(canonical payload) · payload 보관(n 제외 · idempotency_key 포함)",
+      typeof cks === "string" && /^[0-9a-f]{64}$/.test(cks) && cks === refCks && !!ent.payload && ent.payload.idempotency_key === "dlq-k1" &&
+      ent.payload.text === "dlq-redrive-1" && !("n" in ent.payload) && ent.payload_bytes === canonicalJson(ent.payload).length, JSON.stringify(ent && { cks, refCks, keys: Object.keys(ent.payload || {}) }));
+    check("DLQ21: stats ws_dlq 항목은 기존 칸 유지 + payload 원문은 빼고 체크섬·poison 노출",
+      sj.ws_dlq[0].payload === undefined && typeof sj.ws_dlq[0].payload_checksum === "string" && typeof sj.ws_dlq[0].kind === "string" && typeof sj.ws_dlq[0].dlqAt === "number", JSON.stringify(sj.ws_dlq[0]));
+    check("DLQ21: sha256HexSync 가 node:crypto SHA-256 과 같다", sha256HexSync("꿀벌".repeat(50) + "") === sha256Ref("꿀벌".repeat(50) + "") &&
+      sha256HexSync("") === sha256Ref(""), sha256HexSync("abc"));
+
+    // 위조(tamper) → fail-closed 422, 절대 재전송되지 않는다(새 n 없음 · DLQ 유지)
+    const origText = ent.payload.text;
+    ent.payload.text = "tampered";
+    const nBeforeTamper = hub.n;
+    let rr = await hub.fetch(new Request("https://events/dlq/replay", { method: "POST", body: JSON.stringify({ id: String(p1.id), allow_poison: true }) }));
+    let rj = await rr.json();
+    check("DLQ21: payload 변조 → 422 corrupt_dlq_entry(fail-closed) · DLQ 유지 · 새 이벤트 없음",
+      rr.status === 422 && rj.ok === false && rj.error === "corrupt_dlq_entry" && hub.dlq.length === 1 && hub.n === nBeforeTamper,
+      JSON.stringify({ status: rr.status, rj, dlq: hub.dlq.length }));
+    ent.payload.text = origText;
+
+    // poison-pill 가드 — allow_poison 없이 거절
+    rr = await hub.fetch(new Request("https://events/dlq/replay", { method: "POST", body: JSON.stringify({ id: String(p1.id) }) }));
+    rj = await rr.json();
+    check("DLQ21: poison_pill 항목은 allow_poison 없이 409 poison_pill · DLQ 유지", rr.status === 409 && rj.ok === false &&
+      rj.error === "poison_pill" && hub.dlq.length === 1 && hub.n === nBeforeTamper, JSON.stringify({ status: rr.status, rj }));
+
+    // 워커 경유 인증
+    const wenvD = { FLEET_KV: makeKV(), HUB_TOKEN: "test-token-123", FOURAI_TOKEN_CLAUDE: "agent-claude-1",
+      EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hub.fetch(new Request(i, init)) }) } };
+    const postReplay = (body, token) => worker.fetch(new Request(base + "/ai/events/dlq/replay", { method: "POST",
+      headers: token ? { authorization: "Bearer " + token, "content-type": "application/json" } : { "content-type": "application/json" },
+      body: JSON.stringify(body) }), wenvD);
+    let pr = await postReplay({ id: String(p1.id) });
+    check("DLQ21-API: 토큰 없음 → 401 unauthorized", pr.status === 401, `got ${pr.status}`);
+    pr = await postReplay({ id: String(p1.id) }, "wrong-token-xx");
+    check("DLQ21-API: 틀린 토큰 → 401", pr.status === 401, `got ${pr.status}`);
+    pr = await postReplay({ id: "no-such-id-404" }, "agent-claude-1");
+    let pj = await pr.json();
+    check("DLQ21-API: 없는 id → 404 dlq_entry_not_found JSON(슬롯 토큰 인증 통과)", pr.status === 404 && pj.ok === false && pj.error === "dlq_entry_not_found", JSON.stringify(pj));
+
+    // 전달 받을 건강한 소켓 연결 → outbox(p2·p3) 가 먼저 비워진다
+    d1.closed = true;
+    const w2 = (await conn("slot=dlq-w2&mode=wake&debounce=0")).sock;
+    sj = await statsOf();
+    check("DLQ21: 새 소켓 연결로 밀린 outbox(p2·p3) 배출 · outbox 0", w2.sent.length === 2 && sj.ws_outbox_pending === 0, JSON.stringify({ sent: w2.sent.length, p: sj.ws_outbox_pending }));
+    w2.sent.length = 0;
+
+    // 단건 redrive — HUB_TOKEN · allow_poison:true
+    pr = await postReplay({ id: String(p1.id), allow_poison: true }, "test-token-123");
+    pj = await pr.json();
+    const newSeq = pj && pj.replayed ? pj.replayed.new_seq : null;
+    const wFrame = w2.sent.length ? JSON.parse(w2.sent[w2.sent.length - 1]) : {};
+    const recNew = hub.recent.find((e) => e.n === newSeq);
+    check("DLQ21-API: 단건 redrive(allow_poison:true) → 200 · 새 seq 발급 · 소켓에 wake 프레임 전달",
+      pr.status === 200 && pj.ok === true && pj.replayed.seq === p1.id && newSeq > p3.id && wFrame.seq === newSeq && wFrame.type === "wake",
+      JSON.stringify({ status: pr.status, pj, wFrame }));
+    check("DLQ21: 재전송 이벤트는 원래 idempotency_key 보존 · 새 n · DLQ 비움 · ws_dlq_replayed 1",
+      !!recNew && recNew.idempotency_key === "dlq-k1" && recNew.text === "dlq-redrive-1" && hub.dlq.length === 0 && pj.ws_dlq_replayed === 1,
+      JSON.stringify({ recNew, dlq: hub.dlq.length, rep: pj.ws_dlq_replayed }));
+    sj = await statsOf();
+    check("DLQ21: redrive 뒤 stats — ws_dlq 비었고 poison 0 · replayed 1 · ws_dlq_count 누적 유지 · ev:outbox 에 dlqReplayed 저장",
+      sj.ws_dlq_count === 1 && sj.ws_dlq.length === 0 && sj.ws_dlq_poison_count === 0 && sj.ws_dlq_replayed === 1 &&
+      !!st._m.get("ev:outbox") && st._m.get("ev:outbox").dlqReplayed === 1 && (st._m.get("ev:outbox").dlq || []).length === 0,
+      JSON.stringify({ sj: sj.ws_dlq_replayed, q: st._m.get("ev:outbox") && { r: st._m.get("ev:outbox").dlqReplayed, d: st._m.get("ev:outbox").dlq.length } }));
+
+    // 재전송 뒤 같은 idempotency_key 로 다시 publish → PR #88 dedup 이 중복으로 접는다(이중 반영 방지)
+    const dup = await hub.publish({ ...ev1 });
+    check("DLQ21: redrive 뒤 같은 idempotency_key publish → duplicate:true(새 seq = 재전송 seq) · 이중 반영 방지",
+      dup.ok === true && dup.duplicate === true && dup.n === newSeq, JSON.stringify(dup));
+    w2.closed = true;
+
+    // ── B) 일괄 redrive(all) — 손상 skip · poison 가드 · cap · 알람 재무장 · alarmTries 0 ──
+    const stB = wsState21();
+    const envB = { EVENTS_PING_MS: "1000", EVENTS_OUTBOX_MAX: "2", EVENTS_OUTBOX_MAX_ATTEMPTS: "3", EVENTS_DLQ_MAX: "10", EVENTS_DLQ_REPLAY_MAX: "1",
+      EVENTS_OUTBOX_ALARM_MS: "40", EVENTS_OUTBOX_ALARM_MAX_MS: "100000", EVENTS_OUTBOX_DEADMAN_MS: "60" };
+    const hubB = new FleetEventHub(stB, envB);
+    const statsB = async () => (await hubB.fetch(new Request("https://events/stats"))).json();
+    const b1 = await hubB.publish({ type: "note", text: "batch-1", at: "2026-12-30T01:10:01.000Z" });
+    const b2 = await hubB.publish({ type: "note", text: "batch-2", source: "hub", idempotency_key: "bk-2", at: "2026-12-30T01:10:02.000Z" });
+    const b3 = await hubB.publish({ type: "note", text: "batch-3", at: "2026-12-30T01:10:03.000Z" });
+    const b4 = await hubB.publish({ type: "note", text: "batch-4", at: "2026-12-30T01:10:04.000Z" });
+    const recOf = (id) => hubB.recent.find((x) => x.n === id);
+    hubB.outboxAdd(recOf(b1.id), "send_failed");
+    hubB.outboxAdd(recOf(b2.id), "send_failed");
+    hubB.outboxAdd(recOf(b3.id), "send_failed");   // 상한 2 초과 → b1 → DLQ(outbox_full · 비-poison)
+    hubB.outboxAdd(recOf(b4.id), "send_failed");   // 상한 2 초과 → b2 → DLQ(outbox_full · 비-poison)
+    await sleep21(0);
+    hubB.dlqPush({ seq: 999001, kind: "note", payload: { type: "note", text: "poison-dead", source: "hub", idempotency_key: "pk-dead" } }, "max_attempts");
+    let sjB = await statsB();
+    const eB1 = hubB.dlq.find((x) => x.seq === b1.id), eB2 = hubB.dlq.find((x) => x.seq === b2.id), ePois = hubB.dlq.find((x) => x.seq === 999001);
+    check("DLQ21B: outbox_full 격리는 poison_pill=false(복구 가능) · max_attempts 는 poison_pill=true",
+      !!eB1 && eB1.reason === "outbox_full" && eB1.poison_pill === false && !!eB2 && eB2.poison_pill === false && !!ePois && ePois.poison_pill === true &&
+      sjB.ws_dlq_poison_count === 1 && sjB.ws_dlq_count === 3, JSON.stringify({ d: hubB.dlq.map((x) => ({ s: x.seq, r: x.reason, p: x.poison_pill })) }));
+    // b1 을 손상시킨다 → 일괄에서 corrupt_dlq_entry 로 skip 되어야 한다
+    eB1.payload.text = "CORRUPTED";
+    // outbox 상한을 풀어 재전송분이 다시 overflow 하지 않게
+    envB.EVENTS_OUTBOX_MAX = "10";
+    stB._alarm = null; stB._setCalls = 0;
+
+    const seenIdsB = new Set(hubB.recent.map((e) => e.n));
+    const replayB = async (body) => { const res = await hubB.fetch(new Request("https://events/dlq/replay", { method: "POST", body: JSON.stringify(body) })); return { status: res.status, j: await res.json() }; };
+    // 1차 — all:true, cap 1(EVENTS_DLQ_REPLAY_MAX) → b1 손상 skip · b2 재전송 · poison 은 cap
+    let rb = await replayB({ all: true });
+    check("DLQ21B: all 1차 — 손상(b1)은 corrupt_dlq_entry skip · b2 는 재전송 · 나머지는 cap_reached",
+      rb.status === 200 && rb.j.ok === true && rb.j.all === true && rb.j.replayed.length === 1 && rb.j.replayed[0].seq === b2.id &&
+      rb.j.skipped.some((s) => s.seq === b1.id && s.reason === "corrupt_dlq_entry") && rb.j.skipped.some((s) => s.seq === 999001 && s.reason === "cap_reached") &&
+      rb.j.dlq_remaining === 2 && !!rb.j.replayed[0].idempotency_key && rb.j.replayed[0].idempotency_key === "bk-2",
+      JSON.stringify({ rb }));
+    sjB = await statsB();
+    const nB2 = rb.j.replayed[0].new_seq;
+    const obB2 = (hubB.outbox || []).find((x) => x.seq === nB2);
+    check("DLQ21B: 받는 곳 0 → 재전송분을 outbox 에 alarmTries 0 으로 재적재 · 조건부 알람 무장 · replayed 1",
+      !!obB2 && obB2.alarmTries === 0 && obB2.attempts === 0 && obB2.reason === "replay_pending" && stB._alarm !== null &&
+      sjB.ws_outbox_alarm_armed === true && sjB.ws_dlq_replayed === 1 && sjB.ws_dlq_count === 3,
+      JSON.stringify({ obB2, alarm: stB._alarm, armed: sjB.ws_outbox_alarm_armed, rep: sjB.ws_dlq_replayed }));
+    // 2차 — allow_poison 없음: 손상 skip · poison skip
+    rb = await replayB({ all: true });
+    check("DLQ21B: all 2차(allow_poison 없음) — 손상은 계속 skip · poison_pill skip · 재전송 0",
+      rb.status === 200 && rb.j.replayed.length === 0 && rb.j.skipped.some((s) => s.seq === b1.id && s.reason === "corrupt_dlq_entry") &&
+      rb.j.skipped.some((s) => s.seq === 999001 && s.reason === "poison_pill") && rb.j.dlq_remaining === 2, JSON.stringify(rb.j));
+    // 3차 — allow_poison:true: poison 만 재전송, 손상은 여전히 절대 안 된다
+    rb = await replayB({ all: true, allow_poison: true });
+    const newSeqPois = rb.j.replayed[0] ? rb.j.replayed[0].new_seq : null;
+    const recPois = hubB.recent.find((e) => e.n === newSeqPois);
+    const newTextsB = hubB.recent.filter((e) => !seenIdsB.has(e.n)).map((e) => e.text).sort();
+    check("DLQ21B: all 3차(allow_poison:true) — poison 만 재전송(idempotency_key 보존) · 손상 항목은 DLQ 에 남아 계속 거부",
+      rb.status === 200 && rb.j.replayed.length === 1 && rb.j.replayed[0].seq === 999001 && rb.j.replayed[0].poison_pill === true &&
+      rb.j.replayed[0].idempotency_key === "pk-dead" && rb.j.dlq_remaining === 1 && hubB.dlq.length === 1 && hubB.dlq[0].seq === b1.id &&
+      !!recPois && recPois.idempotency_key === "pk-dead" && recPois.text === "poison-dead" &&
+      JSON.stringify(newTextsB) === JSON.stringify(["batch-2", "poison-dead"]) && !hubB.recent.some((e) => e.text === "CORRUPTED"),
+      JSON.stringify({ rb: rb.j, recPois, dlq: hubB.dlq.map((x) => x.seq), newTextsB }));
+
+    // ── C) HLC — 순수 헬퍼 · opt-in 검증 · 방송 payload 보존 ──
+    const nowC = 1767050000000;
+    let vh = validateHlc({ physical: nowC - 10, logical: 3, node_id: "h1" }, nowC);
+    check("HLC: 정상 모양 통과 · 정규화 {physical, logical, node_id}", vh.ok === true && vh.hlc.physical === nowC - 10 && vh.hlc.logical === 3 && vh.hlc.node_id === "h1", JSON.stringify(vh));
+    const badHlcs = [null, undefined, [], {}, { physical: -1, logical: 0 }, { physical: 1.5, logical: 0 }, { physical: 0, logical: -1 },
+      { physical: "1", logical: 0 }, { physical: 0, logical: "1" }, { physical: 0, logical: 0, node_id: 5 }, { physical: NaN, logical: 0 }];
+    check("HLC: 모양이 깨진 값은 모두 hlc_invalid", badHlcs.every((x) => { const r = validateHlc(x, nowC); return r.ok === false && r.error === "hlc_invalid"; }),
+      JSON.stringify(badHlcs.map((x) => validateHlc(x, nowC).error)));
+    check("HLC: 경계 — now+MAX_HLC_FUTURE_SKEW_MS 는 통과 · +1ms 는 hlc_future_skew",
+      validateHlc({ physical: nowC + MAX_HLC_FUTURE_SKEW_MS, logical: 0 }, nowC).ok === true &&
+      (() => { const r = validateHlc({ physical: nowC + MAX_HLC_FUTURE_SKEW_MS + 1, logical: 0 }, nowC); return r.ok === false && r.error === "hlc_future_skew"; })(),
+      JSON.stringify(validateHlc({ physical: nowC + MAX_HLC_FUTURE_SKEW_MS + 1, logical: 0 }, nowC)));
+    check("HLC: 사용자 maxSkew 인자 — 5000ms 기준 +5000 통과 · +5001 거부",
+      validateHlc({ physical: nowC + 5000, logical: 0 }, nowC, 5000).ok === true && validateHlc({ physical: nowC + 5001, logical: 0 }, nowC, 5000).error === "hlc_future_skew");
+    check("HLC: node_id 64자 상한으로 절단", validateHlc({ physical: 0, logical: 0, node_id: "x".repeat(100) }, nowC).hlc.node_id.length === 64);
+    const hA = { physical: 100, logical: 2, node_id: "a" }, hB = { physical: 100, logical: 2, node_id: "b" }, hC = { physical: 100, logical: 3, node_id: "a" }, hD = { physical: 101, logical: 0 };
+    check("HLC: hlcCompare — physical → logical → node_id 순 · 같으면 0", hlcCompare(hA, hB) === -1 && hlcCompare(hB, hA) === 1 &&
+      hlcCompare(hA, hB) !== hlcCompare(hB, hA) && hlcCompare(hB, hC) === -1 && hlcCompare(hC, hD) === -1 && hlcCompare(hA, { ...hA }) === 0);
+    const m1 = hlcMerge(hA, hD), m2 = hlcMerge(hD, hA);
+    check("HLC: hlcMerge — 큰 쪽(사전식 최대) 반환 · 교환법칙 · 멱등 · 원본 불변", hlcCompare(m1, hD) === 0 && hlcCompare(m2, hD) === 0 &&
+      hlcCompare(hlcMerge(hB, hA), hB) === 0 && hlcCompare(hlcMerge(hC, hA), hC) === 0 && hlcCompare(hlcMerge(hC, hC), hC) === 0 && hA.logical === 2);
+
+    const stC = wsState21();
+    const hubC = new FleetEventHub(stC, { EVENTS_PING_MS: "1000" });
+    const connC = async (qs) => {
+      await hubC.fetch(new Request("https://events/ws?" + qs, { headers: { upgrade: "websocket" } }));
+      return stC._sockets[stC._sockets.length - 1];
+    };
+    const fullC = await connC("slot=hlc-full");
+    const wakeC = await connC("slot=hlc-wake&mode=wake&debounce=0");
+    const noH = await hubC.publish({ type: "note", text: "no-hlc", at: "2026-12-30T02:00:00.000Z" });
+    const recNoH = hubC.recent[hubC.recent.length - 1];
+    const wNoH = JSON.parse(wakeC.sent[wakeC.sent.length - 1] || "{}");
+    check("HLC: hlc 없는 이벤트는 예전과 100% 같다 — 저장·wake·SSE 어디에도 hlc 없음", noH.ok === true && !("hlc" in recNoH) && !("hlc" in wNoH) &&
+      !fullC.sent[fullC.sent.length - 1].includes("\"hlc\""), JSON.stringify({ rec: recNoH, w: wNoH }));
+    const nBeforeHlc = hubC.n;
+    let hr = await hubC.fetch(new Request("https://events/publish", { method: "POST", body: JSON.stringify({ type: "note", text: "bad-hlc", hlc: { physical: -5, logical: 0 } }) }));
+    let hj = await hr.json();
+    check("HLC: /publish 모양 깨진 hlc → HTTP 400 hlc_invalid · 이벤트 미저장 · 방송 0", hr.status === 400 && hj.ok === false && hj.error === "hlc_invalid" &&
+      hubC.n === nBeforeHlc && hubC.recent.length === 1, JSON.stringify({ status: hr.status, hj }));
+    hr = await hubC.fetch(new Request("https://events/publish", { method: "POST", body: JSON.stringify({ type: "note", text: "future-hlc", hlc: { physical: Date.now() + MAX_HLC_FUTURE_SKEW_MS + 60000, logical: 0 } }) }));
+    hj = await hr.json();
+    check("HLC: /publish 미래 편차 초과 → HTTP 400 hlc_future_skew · 이벤트 미저장", hr.status === 400 && hj.ok === false && hj.error === "hlc_future_skew" &&
+      hubC.n === nBeforeHlc && typeof hj.max_future_skew_ms === "number", JSON.stringify({ status: hr.status, hj }));
+    const goodHlc = { physical: Date.now() - 500, logical: 7, node_id: "h1" };
+    const okH = await hubC.publish({ type: "note", text: "with-hlc", at: "2026-12-30T02:00:05.000Z", hlc: { ...goodHlc, junk: "ignored" } });
+    const recH = hubC.recent[hubC.recent.length - 1];
+    const wH = JSON.parse(wakeC.sent[wakeC.sent.length - 1] || "{}");
+    const sseDataH = JSON.parse((fullC.sent[fullC.sent.length - 1].split("\n").find((l) => l.startsWith("data: ")) || "data: {}").slice(6));
+    check("HLC: 검증된 hlc 가 저장·wake·SSE 방송 payload 에 그대로 실린다(여분 필드 제거)", okH.ok === true &&
+      recH.hlc && recH.hlc.physical === goodHlc.physical && recH.hlc.logical === 7 && recH.hlc.node_id === "h1" && recH.hlc.junk === undefined &&
+      wH.hlc && wH.hlc.physical === goodHlc.physical && wH.hlc.logical === 7 && wH.hlc.node_id === "h1" &&
+      sseDataH.hlc && sseDataH.hlc.physical === goodHlc.physical && sseDataH.hlc.node_id === "h1", JSON.stringify({ rec: recH, w: wH, sse: sseDataH }));
+    hubC.env.MAX_HLC_FUTURE_SKEW_MS = "5000";
+    const over = await hubC.publish({ type: "note", text: "env-skew", hlc: { physical: Date.now() + 10000, logical: 0 } });
+    const under = await hubC.publish({ type: "note", text: "env-ok", hlc: { physical: Date.now() + 3000, logical: 0 } });
+    check("HLC: env MAX_HLC_FUTURE_SKEW_MS=5000 — +10s 거부(hlc_future_skew) · +3s 통과", over.ok === false && over.error === "hlc_future_skew" && under.ok === true,
+      JSON.stringify({ over, under }));
+    fullC.closed = true; wakeC.closed = true;
+
+    // ── D) ws.bufferedAmount 백프레셔 가드 ──
+    const stD = wsState21();
+    const hubD = new FleetEventHub(stD, { EVENTS_PING_MS: "1000", WS_BACKPRESSURE_HIGH_WATER: "1024", EVENTS_WAKE_DEBOUNCE_MS: "50", EVENTS_WAKE_MAXWAIT_MS: "120",
+      EVENTS_OUTBOX_ALARM_MS: "40", EVENTS_OUTBOX_ALARM_MAX_MS: "100000", EVENTS_OUTBOX_DEADMAN_MS: "60" });
+    const connD = async (qs) => {
+      await hubD.fetch(new Request("https://events/ws?" + qs, { headers: { upgrade: "websocket" } }));
+      return stD._sockets[stD._sockets.length - 1];
+    };
+    const statsD = async () => (await hubD.fetch(new Request("https://events/stats"))).json();
+    check("BP: 기본 상한 상수 = 4 MiB", WS_BACKPRESSURE_HIGH_WATER === 4 * 1024 * 1024);
+    const bp = await connD("slot=bp-1&mode=wake&debounce=0");
+    bp.bufferedAmount = 2048;   // 상한 1024 초과
+    const bp1 = await hubD.publish({ type: "note", text: "bp-1", at: "2026-12-30T03:00:01.000Z" });
+    await sleep21(0);
+    let sjD = await statsD();
+    check("BP: bufferedAmount > 상한 → 전송 보류(sent 0) · 소켓 유지 · outbox 적재 · ws_backpressure_deferred 1 · 알람 무장",
+      bp.sent.length === 0 && bp.closed === false && sjD.ws_outbox_pending === 1 && sjD.ws_backpressure_deferred === 1 && sjD.ws_outbox_alarm_armed === true,
+      JSON.stringify({ sent: bp.sent.length, closed: bp.closed, p: sjD.ws_outbox_pending, d: sjD.ws_backpressure_deferred, armed: sjD.ws_outbox_alarm_armed }));
+    check("BP: 보류된 outbox 항목 reason=backpressure · alarmTries 0", hubD.outbox.length === 1 && hubD.outbox[0].seq === bp1.id &&
+      hubD.outbox[0].reason === "backpressure" && hubD.outbox[0].alarmTries === 0, JSON.stringify(hubD.outbox));
+    bp.bufferedAmount = 1024;   // 경계값(같으면 정상 전송) → 먼저 밀린 outbox 재시도 + 새 publish
+    const bp2 = await hubD.publish({ type: "note", text: "bp-2", at: "2026-12-30T03:00:02.000Z" });
+    sjD = await statsD();
+    const bpSent = bp.sent.map((s) => JSON.parse(s));
+    check("BP: bufferedAmount == 상한이면 정상 전송 · 밀린 outbox 도 재시도로 전송 · pending 0 · deferred 1 유지",
+      bp.sent.length === 2 && bpSent[0].seq === bp1.id && bpSent[1].seq === bp2.id && sjD.ws_outbox_pending === 0 && sjD.ws_backpressure_deferred === 1,
+      JSON.stringify({ sent: bpSent, p: sjD.ws_outbox_pending, d: sjD.ws_backpressure_deferred }));
+    delete bp.bufferedAmount;   // 옛 런타임·목 = undefined → 예전과 100% 같다
+    const bp3 = await hubD.publish({ type: "note", text: "bp-3", at: "2026-12-30T03:00:03.000Z" });
+    sjD = await statsD();
+    check("BP: bufferedAmount undefined → 예전처럼 즉시 전송 · deferred 증가 없음 · outbox 0", bp.sent.length === 3 &&
+      JSON.parse(bp.sent[2]).seq === bp3.id && sjD.ws_backpressure_deferred === 1 && sjD.ws_outbox_pending === 0,
+      JSON.stringify({ n: bp.sent.length, d: sjD.ws_backpressure_deferred, p: sjD.ws_outbox_pending }));
+    // 디바운스 flush 경로도 같은 가드
+    const bpDeb = await connD("slot=bp-deb&mode=wake");
+    bpDeb.bufferedAmount = 4096;
+    const bp4 = await hubD.publish({ type: "note", text: "bp-4", at: "2026-12-30T03:00:04.000Z" });
+    await sleep21(120);
+    sjD = await statsD();
+    check("BP: 디바운스 flush 때도 상한 초과면 outbox 로 미룸(소켓 유지) · deferred 증가", bpDeb.sent.length === 0 && bpDeb.closed === false &&
+      hubD.outbox.some((x) => x.seq === bp4.id && x.reason === "backpressure") && sjD.ws_backpressure_deferred === 2,
+      JSON.stringify({ sent: bpDeb.sent.length, closed: bpDeb.closed, outbox: hubD.outbox, d: sjD.ws_backpressure_deferred }));
+    // 워커 경유 /ai/events?stats=1 노출
+    const wenvD2 = { FLEET_KV: makeKV(), EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hubD.fetch(new Request(i, init)) }) } };
+    const wresD = await worker.fetch(new Request(base + "/ai/events?stats=1"), wenvD2);
+    const wjD = await wresD.json();
+    check("BP: GET /ai/events?stats=1 에 ws_backpressure_deferred · ws_dlq_poison_count · ws_dlq_replayed 숫자로 노출",
+      wresD.status === 200 && wjD.ws_backpressure_deferred === 2 && typeof wjD.ws_dlq_poison_count === "number" && typeof wjD.ws_dlq_replayed === "number" &&
+      typeof wjD.ws_clients === "number" && Array.isArray(wjD.ws_dlq), JSON.stringify(wjD).slice(0, 400));
+    bp.closed = true; bpDeb.closed = true;
+  } finally {
+    globalThis.Response = RealResponse21;
+    if (hadPair21) globalThis.WebSocketPair = RealPair21; else delete globalThis.WebSocketPair;
   }
 }
 
