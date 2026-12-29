@@ -5917,63 +5917,73 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   check("TB: 기본값은 관대(초당 10 · 버스트 60) — env 없이도 그대로 · 기본 켜짐", hubDef.ratePerSec() === 10 && hubDef.rateBurst() === 60 && hubDef.rateEnabled() === true);
 
   // ── B) DO publish — per-source 격리 · 429 + Retry-After · _default · 경과 충전 · replay 예외 · env 스위치 ──
-  const rateEnv = { EVENTS_PING_MS: "1000", EVENTS_RATE_PER_SEC: "10", EVENTS_RATE_BURST: "3",
-    EVENTS_OUTBOX_ALARM_MS: "40", EVENTS_OUTBOX_ALARM_MAX_MS: "100000", EVENTS_OUTBOX_DEADMAN_MS: "60" };
-  const hubR = new FleetEventHub(wsState22(), rateEnv);
-  const pubR = async (ev) => { const res = await hubR.fetch(new Request("https://events/publish", { method: "POST", body: JSON.stringify(ev) }));
-    return { status: res.status, retryAfter: res.headers.get("retry-after"), j: await res.json() }; };
-  const r1 = await pubR({ type: "note", text: "noisy-1", source: "noisy" });
-  const r2 = await pubR({ type: "note", text: "noisy-2", source: "noisy" });
-  const r3 = await pubR({ type: "note", text: "noisy-3", source: "noisy" });
-  const r4 = await pubR({ type: "note", text: "noisy-4", source: "noisy" });
-  check("TB-DO: 같은 source(noisy) 버스트 3 소진 → 4번째 HTTP 429 · {ok:false, error:rate_limited, source, retry_after_ms:100}",
-    r1.status === 200 && r2.status === 200 && r3.status === 200 && r4.status === 429 && r4.j.ok === false && r4.j.error === "rate_limited" &&
-    r4.j.source === "noisy" && r4.j.retry_after_ms === 100, JSON.stringify(r4));
-  check("TB-DO: 429 헤더 Retry-After = ceil(retry_after_ms/1000) = 1", r4.retryAfter === "1", String(r4.retryAfter));
-  const r5 = await pubR({ type: "note", text: "healthy-1", source: "healthy" });
-  const r6 = await pubR({ type: "note", text: "nosource-1" });
-  check("TB-DO: 다른 source(healthy) · source 없는 이벤트(_default) 는 영향 없이 200 · 저장됨 · 거절된 noisy-4 는 미저장",
-    r5.status === 200 && r6.status === 200 && hubR.recent.some((e) => e.text === "healthy-1") && hubR.recent.some((e) => e.text === "nosource-1") &&
-    !hubR.recent.some((e) => e.text === "noisy-4") && hubR.recent.length === 5, JSON.stringify(hubR.recent.map((e) => e.text)));
-  let stRj = await (await hubR.fetch(new Request("https://events/stats"))).json();
-  check("TB-DO: stats — ws_rate_limited 1 · ws_compacted_total 0 · 기존 칸 유지", stRj.ws_rate_limited === 1 && stRj.ws_compacted_total === 0 &&
-    typeof stRj.ws_clients === "number" && typeof stRj.ws_dlq_count === "number" && typeof stRj.ws_outbox_pending === "number" &&
-    typeof stRj.ws_dedup_hits === "number", JSON.stringify(stRj).slice(0, 300));
-  const d1 = await pubR({ type: "note", text: "ns-2" });
-  const d2 = await pubR({ type: "note", text: "ns-3" });
-  const d3 = await pubR({ type: "note", text: "ns-4" });
-  check("TB-DO: source 없는 이벤트는 '_default' 버킷(별도) — 3번째까지 200 · 4번째 429 source=_default",
-    d1.status === 200 && d2.status === 200 && d3.status === 429 && d3.j.source === "_default" && d3.j.error === "rate_limited", JSON.stringify(d3));
+  //  시계 고정(Date.now 가짜) — CI 속도에 따라 경과 충전이 끼어 retry_after_ms 가 흔들리지 않게 결정적으로 본다.
+  const RealNow22 = Date.now;
+  try {
+    let fakeNow = 1790000000000;
+    Date.now = () => fakeNow;
+    const rateEnv = { EVENTS_PING_MS: "1000", EVENTS_RATE_PER_SEC: "10", EVENTS_RATE_BURST: "3",
+      EVENTS_OUTBOX_ALARM_MS: "40", EVENTS_OUTBOX_ALARM_MAX_MS: "100000", EVENTS_OUTBOX_DEADMAN_MS: "60" };
+    const hubR = new FleetEventHub(wsState22(), rateEnv);
+    const pubR = async (ev) => { const res = await hubR.fetch(new Request("https://events/publish", { method: "POST", body: JSON.stringify(ev) }));
+      return { status: res.status, retryAfter: res.headers.get("retry-after"), j: await res.json() }; };
+    const r1 = await pubR({ type: "note", text: "noisy-1", source: "noisy" });
+    const r2 = await pubR({ type: "note", text: "noisy-2", source: "noisy" });
+    const r3 = await pubR({ type: "note", text: "noisy-3", source: "noisy" });
+    const r4 = await pubR({ type: "note", text: "noisy-4", source: "noisy" });
+    check("TB-DO: 같은 source(noisy) 버스트 3 소진 → 4번째 HTTP 429 · {ok:false, error:rate_limited, source, retry_after_ms:100}",
+      r1.status === 200 && r2.status === 200 && r3.status === 200 && r4.status === 429 && r4.j.ok === false && r4.j.error === "rate_limited" &&
+      r4.j.source === "noisy" && r4.j.retry_after_ms === 100, JSON.stringify(r4));
+    check("TB-DO: 429 헤더 Retry-After = ceil(retry_after_ms/1000) = 1", r4.retryAfter === "1", String(r4.retryAfter));
+    const r5 = await pubR({ type: "note", text: "healthy-1", source: "healthy" });
+    const r6 = await pubR({ type: "note", text: "nosource-1" });
+    check("TB-DO: 다른 source(healthy) · source 없는 이벤트(_default) 는 영향 없이 200 · 저장됨 · 거절된 noisy-4 는 미저장",
+      r5.status === 200 && r6.status === 200 && hubR.recent.some((e) => e.text === "healthy-1") && hubR.recent.some((e) => e.text === "nosource-1") &&
+      !hubR.recent.some((e) => e.text === "noisy-4") && hubR.recent.length === 5, JSON.stringify(hubR.recent.map((e) => e.text)));
+    let stRj = await (await hubR.fetch(new Request("https://events/stats"))).json();
+    check("TB-DO: stats — ws_rate_limited 1 · ws_compacted_total 0 · 기존 칸 유지", stRj.ws_rate_limited === 1 && stRj.ws_compacted_total === 0 &&
+      typeof stRj.ws_clients === "number" && typeof stRj.ws_dlq_count === "number" && typeof stRj.ws_outbox_pending === "number" &&
+      typeof stRj.ws_dedup_hits === "number", JSON.stringify(stRj).slice(0, 300));
+    const d1 = await pubR({ type: "note", text: "ns-2" });
+    const d2 = await pubR({ type: "note", text: "ns-3" });
+    const d3 = await pubR({ type: "note", text: "ns-4" });
+    check("TB-DO: source 없는 이벤트는 '_default' 버킷(별도) — 3번째까지 200 · 4번째 429 source=_default",
+      d1.status === 200 && d2.status === 200 && d3.status === 429 && d3.j.source === "_default" && d3.j.error === "rate_limited" &&
+      d3.j.retry_after_ms === 100, JSON.stringify(d3));
 
-  const hubR2 = new FleetEventHub(wsState22(), { EVENTS_PING_MS: "1000", EVENTS_RATE_PER_SEC: "1000", EVENTS_RATE_BURST: "1" });
-  const p1 = await hubR2.fetch(new Request("https://events/publish", { method: "POST", body: JSON.stringify({ type: "note", source: "s1" }) }));
-  const p2 = await hubR2.fetch(new Request("https://events/publish", { method: "POST", body: JSON.stringify({ type: "note", source: "s1" }) }));
-  const retryMs = (await p2.json()).retry_after_ms;
-  await sleep22(5);
-  const p3 = await hubR2.fetch(new Request("https://events/publish", { method: "POST", body: JSON.stringify({ type: "note", source: "s1" }) }));
-  check("TB-DO: 경과 시간 충전(타이머 0개) — rate 1000/초 · 버스트 1 → 직후 429(retry 1ms) · 5ms 뒤 200",
-    p1.status === 200 && p2.status === 429 && retryMs === 1 && p3.status === 200, JSON.stringify({ a: p1.status, b: p2.status, retryMs, c: p3.status }));
+    const hubR2 = new FleetEventHub(wsState22(), { EVENTS_PING_MS: "1000", EVENTS_RATE_PER_SEC: "1000", EVENTS_RATE_BURST: "1" });
+    const r2pub = (ev) => hubR2.fetch(new Request("https://events/publish", { method: "POST", body: JSON.stringify(ev) }));
+    const p1 = await r2pub({ type: "note", source: "s1" });
+    const p2 = await r2pub({ type: "note", source: "s1" });
+    const retryMs = (await p2.json()).retry_after_ms;
+    fakeNow += 1;   // 경과 1ms → rate 1000/초 = 1토큰 충전(타이머 0개 · 경과 시간만)
+    const p3 = await r2pub({ type: "note", source: "s1" });
+    check("TB-DO: 경과 시간 충전(타이머 0개) — rate 1000/초 · 버스트 1 → 직후 429(retry 1ms) · 1ms 경과 뒤 200",
+      p1.status === 200 && p2.status === 429 && retryMs === 1 && p3.status === 200, JSON.stringify({ a: p1.status, b: p2.status, retryMs, c: p3.status }));
 
-  const hubR3 = new FleetEventHub(wsState22(), { EVENTS_RATE_PER_SEC: "10", EVENTS_RATE_BURST: "1" });
-  await hubR3.publish({ type: "note", source: "x", text: "first" });
-  const blocked = await hubR3.publish({ type: "note", source: "x", text: "second" });
-  const rp = await hubR3.publish({ type: "note", source: "x", text: "replayed" }, { replay: true });
-  check("TB-DO: 버킷이 비어도 관리자 replay(DLQ 재전송)는 429 없이 통과", blocked.ok === false && blocked.status === 429 && rp.ok === true &&
-    hubR3.recent.some((e) => e.text === "replayed") && !hubR3.recent.some((e) => e.text === "second"), JSON.stringify({ blocked, rp }));
+    const hubR3 = new FleetEventHub(wsState22(), { EVENTS_RATE_PER_SEC: "10", EVENTS_RATE_BURST: "1" });
+    await hubR3.publish({ type: "note", source: "x", text: "first" });
+    const blocked = await hubR3.publish({ type: "note", source: "x", text: "second" });
+    const rp = await hubR3.publish({ type: "note", source: "x", text: "replayed" }, { replay: true });
+    check("TB-DO: 버킷이 비어도 관리자 replay(DLQ 재전송)는 429 없이 통과", blocked.ok === false && blocked.status === 429 && rp.ok === true &&
+      hubR3.recent.some((e) => e.text === "replayed") && !hubR3.recent.some((e) => e.text === "second"), JSON.stringify({ blocked, rp }));
 
-  const hubR4 = new FleetEventHub(wsState22(), { EVENTS_RATE_PER_SEC: "1", EVENTS_RATE_BURST: "1", EVENTS_RATE_ENABLED: "0" });
-  let all200 = true;
-  for (let i = 0; i < 5; i++) { const z = await hubR4.fetch(new Request("https://events/publish", { method: "POST", body: JSON.stringify({ type: "note", source: "flood", text: "f" + i }) })); if (z.status !== 200) all200 = false; }
-  const stR4j = await (await hubR4.fetch(new Request("https://events/stats"))).json();
-  check("TB-DO: EVENTS_RATE_ENABLED=0 → 버킷 무시, 같은 source 5연속 200 · ws_rate_limited 0", all200 === true && stR4j.ws_rate_limited === 0 && hubR4.recent.length === 5,
-    JSON.stringify({ all200, l: stR4j.ws_rate_limited, n: hubR4.recent.length }));
+    const hubR4 = new FleetEventHub(wsState22(), { EVENTS_RATE_PER_SEC: "1", EVENTS_RATE_BURST: "1", EVENTS_RATE_ENABLED: "0" });
+    let all200 = true;
+    for (let i = 0; i < 5; i++) { const z = await hubR4.fetch(new Request("https://events/publish", { method: "POST", body: JSON.stringify({ type: "note", source: "flood", text: "f" + i }) })); if (z.status !== 200) all200 = false; }
+    const stR4j = await (await hubR4.fetch(new Request("https://events/stats"))).json();
+    check("TB-DO: EVENTS_RATE_ENABLED=0 → 버킷 무시, 같은 source 5연속 200 · ws_rate_limited 0", all200 === true && stR4j.ws_rate_limited === 0 && hubR4.recent.length === 5,
+      JSON.stringify({ all200, l: stR4j.ws_rate_limited, n: hubR4.recent.length }));
 
-  const wenvR = { FLEET_KV: makeKV(), EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hubR.fetch(new Request(i, init)) }) } };
-  const wresR = await worker.fetch(new Request(base + "/ai/events?stats=1"), wenvR);
-  const wjR = await wresR.json();
-  check("TB-W: GET /ai/events?stats=1 에 ws_rate_limited=2 · ws_compacted_total=0 노출 · 기존 칸 유지", wresR.status === 200 && wjR.ok === true &&
-    wjR.ws_rate_limited === 2 && wjR.ws_compacted_total === 0 && typeof wjR.ws_clients === "number" && typeof wjR.ws_unsynced === "number" &&
-    typeof wjR.ws_dlq_count === "number" && typeof wjR.ws_outbox_alarm_armed === "boolean", JSON.stringify(wjR).slice(0, 400));
+    const wenvR = { FLEET_KV: makeKV(), EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hubR.fetch(new Request(i, init)) }) } };
+    const wresR = await worker.fetch(new Request(base + "/ai/events?stats=1"), wenvR);
+    const wjR = await wresR.json();
+    check("TB-W: GET /ai/events?stats=1 에 ws_rate_limited=2 · ws_compacted_total=0 노출 · 기존 칸 유지", wresR.status === 200 && wjR.ok === true &&
+      wjR.ws_rate_limited === 2 && wjR.ws_compacted_total === 0 && typeof wjR.ws_clients === "number" && typeof wjR.ws_unsynced === "number" &&
+      typeof wjR.ws_dlq_count === "number" && typeof wjR.ws_outbox_alarm_armed === "boolean", JSON.stringify(wjR).slice(0, 400));
+  } finally {
+    Date.now = RealNow22;
+  }
 
   // ── C) POST /ai/events/compact — 인증 · TTL 가지치기 · max_items · DLQ · 누적 카운터 ──
   const nowSec22 = Math.floor(Date.now() / 1000);
