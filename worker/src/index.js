@@ -5379,6 +5379,9 @@ const EVENTS_MAX_STREAM_S = 300;     // 스트림 수명 상한 — 넘으면 �
 const EVENTS_PING_MS = 10000;        // keepalive 주석 간격
 const EVENTS_KEEP = 32;              // 재접속(Last-Event-ID) 메꾸기용 최근 이벤트
 const EVENTS_MAX_CLIENTS = 64;       // 감시 슬롯 30 + 여유
+// 2026-12-29: wake 버스트 묶음(debounce) — trailing-edge 200ms · maxWait 1000ms. 시험은 env 로 줄인다.
+const EVENTS_WAKE_DEBOUNCE_MS = 200;
+const EVENTS_WAKE_MAXWAIT_MS = 1000;
 const SSE_HEADERS = {
   "content-type": "text/event-stream; charset=utf-8",
   "cache-control": "no-store, no-cache, must-revalidate",
@@ -5622,8 +5625,9 @@ async function eventsResponse(request, env, ctx) {
 // GET /4ai/events/ws (또는 /4ai/events + Upgrade: websocket) → FleetEventHub WebSocket Hibernation.
 // SSE 와 같은 이벤트(hello → update …, 같은 rev · sig · muse_changed)를 같은 글(`id/event/data` + 빈 줄)로 보낸다.
 // 클라이언트 → 서버: 글자 `ping` → `pong`(DO 를 깨우지 않는 자동 응답) · {"type":"resume","last_id":N} 로 메꾸기 ·
-//   {"type":"sync","afterSeq":N} · {"type":"mode","mode":"wake"|"full"} (2026-12-28).
+//   {"type":"sync","afterSeq":N} · {"type":"mode","mode":"wake"|"full"} (2026-12-28) · {"type":"ack","seq":N} (2026-12-29).
 // ?mode=wake — wake-only: 본문 대신 {"type":"wake",seq,kind,at} 1줄만 보내고 내용은 HTTP pull 로 받는다.
+// ?debounce=0|false — wake 묶음(200ms trailing · 1000ms maxWait) 끄고 즉시 전송(2026-12-29, 기본은 wake 소켓만 묶음).
 // ?sync=1 — sync-first: {"type":"sync","afterSeq":N} 가 오기 전에는 live 를 보내지 않고, 오면 seq>N 만 한 번에 replay
 //   한 뒤 synced:true 로 바꿔 live 를 잇는다(Replay XOR Live). 둘 다 opt-in — 안 주면 기존과 100% 같다.
 // ?last_id= · Last-Event-ID 헤더 둘 다 받는다. 접근 규칙은 SSE 와 같은 공개 읽기(PUBLIC_READ).
@@ -5647,6 +5651,9 @@ async function eventsWsResponse(request, env) {
   const mode = String(url.searchParams.get("mode") || "").toLowerCase();
   if (mode === "wake") q.set("mode", "wake");
   if (["1", "true"].includes(String(url.searchParams.get("sync") || "").toLowerCase())) q.set("sync", "1");
+  // 2026-12-29: debounce·dedupe 끄기 스위치를 DO 까지 넘긴다(안 넘기면 공개 주소에서는 옵트아웃이 먹지 않는다).
+  if (["0", "false"].includes(String(url.searchParams.get("debounce") || "").toLowerCase())) q.set("debounce", "0");
+  if (["0", "false"].includes(String(url.searchParams.get("dedupe") || "").toLowerCase())) q.set("dedupe", "0");
   const last = String(request.headers.get("last-event-id") || url.searchParams.get("last_id") || "").slice(0, 24);
   // 101 응답은 webSocket 속성이 붙어야 하므로 SSE 처럼 새 Response 로 감싸지 않고 그대로 돌려준다.
   // 업그레이드 요청은 원래 request 를 이어받아 새 주소로만 바꿔 넘긴다(Upgrade · Sec-WebSocket-* 헤더 보존).
@@ -5668,6 +5675,12 @@ async function eventsWsResponse(request, env) {
 //      - sync-first(Replay XOR Live): ?sync=1 로 붙으면 synced:false 로 시작해 live 를 받지 않고,
 //        {"type":"sync","afterSeq":N} 가 오면 seq>N 인 recent 이벤트만 await 없는 동기 루프로 한 번에 replay 한 뒤
 //        synced:true 로 바꾼다. 그 뒤 publish 부터 live — 끊긴 사이 이벤트가 정확히 한 번, 순서대로 온다.
+//  · 2026-12-29 둘 더 (wake 모드 안에서만 · 기존 프레임 모양 유지):
+//      - wake 디바운스(burst coalescing): wake 소켓에 이벤트가 잇달으면 trailing-edge 200ms(최대 1000ms) 묶어 wake 1줄로.
+//        count>1 이면 {type:wake, seq, kind, at, count, first_seq}, 1건이면 예전과 같은 {type, seq, kind, at}.
+//        ?debounce=0|false 는 즉시 전송(예전과 같다). sync replay · 연결 때 last_id 메꾸기 · hello · pong 은 묶지 않는다.
+//      - ack(seq): {"type":"ack","seq":N} → 슬롯 ackedSeq 를 단조 증가(역행 무시)로 첨부 + DO 저장(ev:ack:<slot>)에 기록,
+//        {"type":"acked", slot, seq} 응답. {"type":"sync"} 가 afterSeq 를 생략하면 ackedSeq 로 이어받는다.
 export class FleetEventHub {
   constructor(state, env) {
     this.state = state;
@@ -5677,6 +5690,9 @@ export class FleetEventHub {
     this.n = 0;            // 이벤트 번호(밀리초 기준 증가) — Last-Event-ID 메꾸기에 쓴다
     this.recent = [];
     this.loaded = false;   // hibernation 뒤 저장소에서 n · recent 를 한 번만 읽는다
+    this.wakeBuf = new Map(); // wake 소켓별 보류 중인 묶음 {first,last,count,firstAt,timer,done}
+    this.wsDebounced = 0;  // 이번 인스턴스에서 묶음으로 접은 wake 프레임 수(통계용 · hibernation 에서 0 으로 돌아간다)
+    this.wsAcked = 0;      // 이번 인스턴스에서 ackedSeq 가 실제로 전진한 ack 수(통계용)
     try {
       if (typeof WebSocketRequestResponsePair !== "undefined" && state && typeof state.setWebSocketAutoResponse === "function") {
         state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -5703,6 +5719,10 @@ export class FleetEventHub {
         const ws = this.wsSocketInfo();
         return json({ ok: true, clients: this.clients.size, ws_clients: ws.length, total_clients: this.clients.size + ws.length,
           ws_wake: ws.filter((x) => x.wake).length, ws_unsynced: ws.filter((x) => x.synced === false).length,
+          ws_debounce_on: ws.filter((x) => x.wake && x.debounce).length,
+          ws_debounce_pending: this.wakeBuf ? this.wakeBuf.size : 0,
+          ws_debounced: this.wsDebounced || 0, ws_acked: this.wsAcked || 0,
+          ws_acked_seq: Object.fromEntries(ws.filter((x) => x.label && x.ackedSeq > 0).map((x) => [x.label, x.ackedSeq])),
           recent: this.recent.length,
           last_id: this.recent.length ? this.recent[this.recent.length - 1].n : null,
           labels: [...this.clients.values()].map((c) => c.label).filter(Boolean).slice(0, 64),
@@ -5741,7 +5761,8 @@ export class FleetEventHub {
       let a = {};
       try { a = ws.deserializeAttachment() || {}; } catch (_) { a = {}; }
       out.push({ ws, label: typeof a.slot === "string" ? a.slot : "", since: Number(a.since) || 0,
-        wake: a.wake === true, synced: a.synced !== false });
+        wake: a.wake === true, synced: a.synced !== false, debounce: a.wake === true && a.debounce !== false,
+        ackedSeq: Number(a.ackedSeq) || 0 });
     }
     return out;
   }
@@ -5751,7 +5772,7 @@ export class FleetEventHub {
     const oldestSse = [...this.clients.values()].sort((a, b) => a.since - b.since)[0];
     const oldestWs = (wsNow || this.wsSocketInfo()).filter((x) => x.since).sort((a, b) => a.since - b.since)[0];
     if (oldestSse && (!oldestWs || oldestSse.since <= oldestWs.since)) { this.drop(oldestSse.id, "replaced"); return; }
-    if (oldestWs) { try { oldestWs.ws.close(1012, "replaced"); } catch (_) { /* 이미 닫힘 */ } }
+    if (oldestWs) { this.clearWake(oldestWs.ws); try { oldestWs.ws.close(1012, "replaced"); } catch (_) { /* 이미 닫힘 */ } }
   }
 
   // WebSocket 업그레이드 — state.acceptWebSocket 으로 넘기고 101 응답을 그대로 돌려준다.
@@ -5767,7 +5788,12 @@ export class FleetEventHub {
     const hello = (url.searchParams.get("hello") || "").slice(0, 700);
     const wake = String(url.searchParams.get("mode") || "").toLowerCase() === "wake";
     const syncFirst = ["1", "true"].includes(String(url.searchParams.get("sync") || "").toLowerCase());
+    // 2026-12-29: wake 소켓은 기본으로 burst 묶음(debounce). ?debounce=0|false 만 즉시 전송(예전과 같다).
+    const debounce = !["0", "false"].includes(String(url.searchParams.get("debounce") || "").toLowerCase());
     const lastId = Number(request.headers.get("last-event-id") || url.searchParams.get("last_id") || 0) || 0;
+    // 2026-12-29: 같은 slot 이 예전에 ack 한 커서(ev:ack:<slot>)를 새 소켓 첨부로 이어받는다(재접속 fallback).
+    //  acceptWebSocket 과 serializeAttachment 사이에 await 가 끼지 않도록 여기서 먼저 읽어 둔다.
+    const prevAck = slot ? await this.loadAck(slot) : 0;
     // 2026-12-29: 같은 비어 있지 않은 slot 으로 재연결하면 옛 좀비/중복 소켓을 1012 "replaced" 로 닫는다(RelayHubDO 와 같은 방식).
     //  ?dedupe=0|false 면 예전과 100% 같다. 빈 slot(익명)은 건드리지 않는다.
     //  정원(EVENTS_MAX_CLIENTS)은 닫은 옛 소켓을 뺀 activeWs 로 센다 — 재연결이 다른 정상 슬롯을 쫓아내지 않게.
@@ -5776,7 +5802,7 @@ export class FleetEventHub {
     let activeWs = wsNow;
     if (dedupe) {
       for (const x of wsNow) {
-        if (x.label === slot) { try { x.ws.close(1012, "replaced"); } catch (_) { /* 이미 닫힘 */ } }
+        if (x.label === slot) { this.clearWake(x.ws); try { x.ws.close(1012, "replaced"); } catch (_) { /* 이미 닫힘 */ } }
       }
       activeWs = wsNow.filter((x) => x.label !== slot);
     }
@@ -5787,6 +5813,8 @@ export class FleetEventHub {
     const att = { slot, since: Date.now() };
     if (wake) att.wake = true;
     if (syncFirst) att.synced = false;     // sync 메시지가 올 때까지 live 를 받지 않는다(Replay XOR Live)
+    if (!debounce) att.debounce = false;   // wake 묶음 끄기 — 안 적으면 기본(묶음)
+    if (prevAck > 0) att.ackedSeq = prevAck;
     try { server.serializeAttachment(att); } catch (_) { /* 없음 */ }
     try {
       if (hello) server.send(wake ? wakeHello(hello, this.n || null) : `event: hello\ndata: ${hello}\n\n`);
@@ -5870,7 +5898,14 @@ export class FleetEventHub {
     const ws = this.wsSocketInfo();
     for (const x of ws) {
       if (x.synced === false) continue;     // sync-first — sync 전에는 live 를 보내지 않는다(밀린 것은 sync 가 recent 에서 replay)
-      try { x.ws.send(x.wake ? (wakeText ??= wakeLine(e)) : text); }
+      if (x.wake) {
+        // 2026-12-29: wake 소켓은 기본으로 burst 묶음(debounce). ?debounce=0|false · a.debounce=false 만 즉시.
+        if (x.debounce) { this.queueWake(x.ws, e); continue; }
+        try { x.ws.send(wakeText ??= wakeLine(e)); }
+        catch (_) { try { x.ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
+        continue;
+      }
+      try { x.ws.send(text); }
       catch (_) { try { x.ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
     }
     for (const c of [...this.clients.values()]) c.send(text);
@@ -5890,9 +5925,74 @@ export class FleetEventHub {
     return { ok: true, id: n, clients: this.clients.size, ws: ws.length };
   }
 
+  // ── wake 디바운스(burst coalescing · 2026-12-29) ──────────────────────────────────────────
+  //  · wake 소켓에 이벤트가 잇달으면 trailing-edge 200ms(마지막 이벤트 뒤) · maxWait 1000ms(첫 이벤트부터) 로 묶어 1줄.
+  //  · Hibernation: 보류 타이머(setTimeout)가 남아 있는 동안 DO 는 잠들지 않는다 — 짧게(≤ maxWait)만 들고
+  //    state.waitUntil(p) 로 그 창 동안만 살아 있게 한다. flush · 취소 · 닫힘에서 즉시 resolve 되어 다시 잠들 수 있다.
+  //    (배포 · eviction 으로 보류분이 사라져도 클라이언트는 HTTP pull · sync 로 복구한다 — wake 는 신호일 뿐이다.)
+  wakeDebounceMs() { return clampInt(this.env && this.env.EVENTS_WAKE_DEBOUNCE_MS, 0, 5000, EVENTS_WAKE_DEBOUNCE_MS); }
+  wakeMaxWaitMs() { return Math.max(this.wakeDebounceMs(), clampInt(this.env && this.env.EVENTS_WAKE_MAXWAIT_MS, 0, 30000, EVENTS_WAKE_MAXWAIT_MS)); }
+
+  queueWake(ws, e) {
+    const now = Date.now();
+    let b = this.wakeBuf.get(ws);
+    if (!b) {
+      b = { first: e, last: e, count: 0, firstAt: now, timer: null, done: null };
+      this.wakeBuf.set(ws, b);
+      const p = new Promise((resolve) => { b.done = resolve; });
+      try { if (this.state && typeof this.state.waitUntil === "function") this.state.waitUntil(p); } catch (_) { /* waitUntil 없음 */ }
+    }
+    b.last = e;
+    b.count++;
+    const delay = Math.max(0, Math.min(this.wakeDebounceMs(), this.wakeMaxWaitMs() - (now - b.firstAt)));
+    if (b.timer) { try { clearTimeout(b.timer); } catch (_) { /* 없음 */ } b.timer = null; }
+    if (delay <= 0) { this.flushWake(ws); return; }
+    b.timer = setTimeout(() => { b.timer = null; this.flushWake(ws); }, delay);
+  }
+
+  flushWake(ws) {
+    const b = this.wakeBuf && this.wakeBuf.get(ws);
+    if (!b) return;
+    this.wakeBuf.delete(ws);
+    try { if (b.timer) clearTimeout(b.timer); } catch (_) { /* 없음 */ }
+    b.timer = null;
+    const done = b.done; b.done = null;
+    try {
+      if (typeof ws.readyState === "number" && ws.readyState !== 1) throw new Error("not_open");
+      // 1건이면 예전과 같은 모양 그대로 — count>1 일 때만 count · first_seq 를 더한다.
+      if (b.count > 1) {
+        this.wsDebounced = (this.wsDebounced || 0) + (b.count - 1);
+        ws.send(wakeBurstLine(b.last, b.count, b.first.n));
+      } else ws.send(wakeLine(b.last));
+    } catch (_) { try { ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
+    try { if (typeof done === "function") done(); } catch (_) { /* 없음 */ }
+  }
+
+  clearWake(ws) {
+    const b = this.wakeBuf && this.wakeBuf.get(ws);
+    if (!b) return;
+    this.wakeBuf.delete(ws);
+    try { if (b.timer) clearTimeout(b.timer); } catch (_) { /* 없음 */ }
+    b.timer = null;
+    const done = b.done; b.done = null;
+    try { if (typeof done === "function") done(); } catch (_) { /* 없음 */ }
+  }
+
+  // slot 별 ack 커서(ev:ack:<slot>) — 깊지 않은 저장소 읽기 하나. 없으면 0.
+  async loadAck(slot) {
+    const st = this.state && this.state.storage;
+    if (!slot || !st || typeof st.get !== "function") return 0;
+    try {
+      const v = await st.get("ev:ack:" + slot);
+      const n = v && typeof v === "object" ? Number(v.seq) : Number(v);
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    } catch (_) { return 0; }
+  }
+
   // ── Hibernation WebSocket 이벤트 — DO 가 잠들었다 깨어날 때마다 불린다 ──
   // 클라이언트가 보내는 것: 글자 `ping`(자동 응답 pong — 여기까지 오지 않는다)과 JSON
-  //   {type:"hello", slot} · {type:"resume", last_id} · {type:"sync", afterSeq} · {type:"mode", mode:"wake"|"full"} · {type:"wake"}.
+  //   {type:"hello", slot} · {type:"resume", last_id} · {type:"sync", afterSeq} · {type:"mode", mode:"wake"|"full"} · {type:"wake"}
+  //   · {type:"ack", seq} (2026-12-29 — 명시적 커서 이동).
   //   그 밖은 조용히 무시한다.
   async webSocketMessage(ws, message) {
     if (typeof message !== "string") return;
@@ -5917,8 +6017,35 @@ export class FleetEventHub {
       if (m.type === "wake" || mode === "wake") a.wake = true;
       else if (["full", "default", "sse"].includes(mode)) a.wake = false;
       else return;
+      if (!a.wake) this.clearWake(ws);   // full 로 돌아갈 때 보류 중인 wake 묶음은 버린다
       try { ws.serializeAttachment(a); } catch (_) { /* 없음 */ }
       try { ws.send(JSON.stringify({ type: "mode", ok: true, mode: a.wake ? "wake" : "full" })); } catch (_) { /* 닫힘 */ }
+      return;
+    }
+    if (m.type === "ack") {
+      // 2026-12-29: 명시적 커서 이동 — {type:"ack", seq:N} → 슬롯 ackedSeq 를 단조 증가(역행 무시)로 기록,
+      //  첨부(serializeAttachment) + DO 저장소(ev:ack:<slot>, 비어 있지 않은 slot 만) 에 두고 {type:"acked", slot, seq} 로 답한다.
+      const seqN = Number(m.seq);
+      if (!Number.isFinite(seqN) || seqN <= 0) return;   // 잘못된 seq 는 조용히 무시
+      const seq = Math.floor(seqN);
+      let a = {};
+      try { a = ws.deserializeAttachment() || {}; } catch (_) { a = {}; }
+      const slot = typeof a.slot === "string" ? a.slot : "";
+      const prev = Number(a.ackedSeq) || 0;
+      const cur = seq > prev ? seq : prev;             // 역행(seq <= prev)은 무시 — 커서는 뒤로 가지 않는다
+      if (seq > prev) {
+        a.ackedSeq = seq;
+        a.ackedAt = nowSec();
+        try { ws.serializeAttachment(a); } catch (_) { /* 없음 */ }
+        this.wsAcked = (this.wsAcked || 0) + 1;
+        if (slot) {
+          const st = this.state && this.state.storage;
+          if (st && typeof st.put === "function") {
+            try { await st.put("ev:ack:" + slot, { seq, at: a.ackedAt }); } catch (_) { /* 저장 실패해도 첨부 커서는 남는다 */ }
+          }
+        }
+      }
+      try { ws.send(JSON.stringify({ type: "acked", slot, seq: cur })); } catch (_) { /* 닫힘 */ }
       return;
     }
     if (m.type === "resume") {
@@ -5938,11 +6065,19 @@ export class FleetEventHub {
       //  · gap:true 면 afterSeq 가 recent 창(최근 32건 · 32KB)보다 오래되어 다 못 메꿨을 수 있다 — 클라이언트는 HTTP pull.
       await this.ensureLoaded();
       const raw = m.afterSeq !== undefined ? m.afterSeq : m.after_seq;
-      const asN = Number(raw);
-      const afterSeq = Number.isFinite(asN) && asN > 0 ? Math.floor(asN) : 0;
       let a = {};
       try { a = ws.deserializeAttachment() || {}; } catch (_) { a = {}; }
+      let afterSeq;
+      if (raw === undefined || raw === null || raw === "") {
+        // 2026-12-29: afterSeq 생략 → 이 슬롯의 ackedSeq(명시 ack 커서) 로 이어받는다(없으면 0 = recent 전부, 예전과 같다).
+        const ac = Number(a.ackedSeq) || 0;
+        afterSeq = Number.isFinite(ac) && ac > 0 ? Math.floor(ac) : 0;
+      } else {
+        const asN = Number(raw);
+        afterSeq = Number.isFinite(asN) && asN > 0 ? Math.floor(asN) : 0;   // 명시 afterSeq 는 그대로 사용(예전과 같다)
+      }
       const wake = a.wake === true;
+      this.clearWake(ws);   // replay 가 latest 까지 던진다 — 보류 중인 wake 묶음은 중복이 되므로 버린다
       let replayed = 0;
       for (const e of this.recent) {
         if (!(e.n > afterSeq)) continue;
@@ -5959,8 +6094,8 @@ export class FleetEventHub {
     }
   }
 
-  async webSocketClose(ws) { try { ws.close(1000, "bye"); } catch (_) { /* 이미 닫힘 */ } }
-  async webSocketError(ws) { try { ws.close(1011, "error"); } catch (_) { /* 이미 닫힘 */ } }
+  async webSocketClose(ws) { this.clearWake(ws); try { ws.close(1000, "bye"); } catch (_) { /* 이미 닫힘 */ } }
+  async webSocketError(ws) { this.clearWake(ws); try { ws.close(1011, "error"); } catch (_) { /* 이미 닫힘 */ } }
 }
 
 // SSE 한 덩이 — id 는 이벤트 번호, event 는 update(첫 마디는 hello 는 stream 이 직접 쓴다).
@@ -5982,6 +6117,12 @@ function wakeAt(e) {
 function wakeLine(e) {
   const kind = typeof e.type === "string" && e.type ? e.type : (typeof e.event === "string" && e.event ? e.event : "event");
   return JSON.stringify({ type: "wake", seq: e.n, kind, at: wakeAt(e) });
+}
+// 디바운스로 묶인 wake 1줄 — 최신 seq/kind/at + 묶은 건수 count + 처음 seq first_seq(2건 이상일 때만).
+//  받은 쪽은 최신 seq 로 HTTP pull 한 번이면 이 묶음 전체의 최신 상태를 읽는다.
+function wakeBurstLine(e, count, firstSeq) {
+  const kind = typeof e.type === "string" && e.type ? e.type : (typeof e.event === "string" && e.event ? e.event : "event");
+  return JSON.stringify({ type: "wake", seq: e.n, kind, at: wakeAt(e), count, first_seq: firstSeq });
 }
 // ?mode=wake 첫 마디 — SSE hello 글 대신 같은 내용의 JSON 1줄(+ latest = 마지막 seq).
 function wakeHello(hello, latest) {
