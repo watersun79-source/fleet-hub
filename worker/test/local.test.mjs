@@ -2,7 +2,8 @@
 // 실행: node test/local.test.mjs
 import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelope, hmacBodyHash, createNonceCache,
   parseTraceparent, createTraceparent, deriveChildTraceparent, traceIdOf,
-  CircuitBreaker, circuitBreakers, breakerSnapshot, resetCircuitBreakers } from "../src/index.js";
+  CircuitBreaker, circuitBreakers, breakerSnapshot, resetCircuitBreakers,
+  WS_MAX_FRAME_CHARS, WS_MAX_RELAY_FRAME_CHARS, wsFrameTooLarge, wsSendableCloseCode, safeClosePeer } from "../src/index.js";
 
 function makeKV() {
   const m = new Map();
@@ -4904,6 +4905,200 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   } finally {
     globalThis.Response = RealResponseG;
     if (hadPairG) globalThis.WebSocketPair = RealPairG; else delete globalThis.WebSocketPair;
+  }
+}
+
+// 17) WS 방어 (2026-12-30 R7) — 32 KiB 프레임 상한(JSON.parse 전) · close 코드 반영 · reason 절단 · clearWake 유지
+{
+  class WsGuardFake {
+    constructor() { this.att = null; this.sent = []; this.closed = false; this.closeCalls = []; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att; }
+    send(s) { if (this.closed) throw new Error("closed"); this.sent.push(s); }
+    close(...args) { this.closed = true; this.closeCalls.push(args); this.closeCode = args[0]; this.closeReason = args[1]; }
+  }
+  function guardState() {
+    const m = new Map();
+    return {
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+      },
+      acceptWebSocket() {}, getWebSockets() { return []; }, setWebSocketAutoResponse() {},
+    };
+  }
+  const enc = new TextEncoder();
+  const withPad = (o, target) => {
+    const probe = JSON.stringify({ ...o, pad: "" }).length;
+    return JSON.stringify({ ...o, pad: "x".repeat(target - probe) });
+  };
+
+  // 17-1) 공용 상수 · 헬퍼 경계
+  check("R7: WS_MAX_FRAME_CHARS = 32768", WS_MAX_FRAME_CHARS === 32768);
+  check("R7: wsFrameTooLarge 경계 — 32768자 통과 · 32769자 거부",
+    wsFrameTooLarge("a".repeat(32768)) === false && wsFrameTooLarge("a".repeat(32769)) === true);
+  const krOk = "가".repeat(10922) + "ab";   // 32766 + 2 = 32768바이트 · 문자 수 10924(<=32768)
+  const krBig = "가".repeat(10923);         // 32769바이트 · 문자 수 10923(<=32768)
+  check("R7: wsFrameTooLarge UTF-8 바이트 — 한글 32768바이트 통과 · 32769바이트(문자 수 이하) 거부",
+    krOk.length < 32768 && enc.encode(krOk).length === 32768 && wsFrameTooLarge(krOk) === false &&
+    krBig.length < 32768 && enc.encode(krBig).length === 32769 && wsFrameTooLarge(krBig) === true);
+  const emoOk = "😀".repeat(8192);          // 4바이트×8192 = 32768바이트 · 문자 수 16384
+  const emoBig = "😀".repeat(8193);         // 32772바이트
+  check("R7: wsFrameTooLarge 이모지(4바이트) — 32768 통과 · 32772 거부",
+    enc.encode(emoOk).length === 32768 && wsFrameTooLarge(emoOk) === false &&
+    enc.encode(emoBig).length === 32772 && wsFrameTooLarge(emoBig) === true);
+  check("R7: sendable close 코드 판정 — 1000·1001·1002·1003·1011·4403 통과 / 1004·1005·1006·1015·999·NaN 거부",
+    wsSendableCloseCode(1000) === 1000 && wsSendableCloseCode(1001) === 1001 && wsSendableCloseCode(1002) === 1002 &&
+    wsSendableCloseCode(1003) === 1003 && wsSendableCloseCode(1011) === 1011 && wsSendableCloseCode(4403) === 4403 &&
+    wsSendableCloseCode(1004) === null && wsSendableCloseCode(1005) === null && wsSendableCloseCode(1006) === null &&
+    wsSendableCloseCode(1015) === null && wsSendableCloseCode(999) === null && wsSendableCloseCode(undefined) === null);
+  {
+    const w = new WsGuardFake();
+    safeClosePeer(w, 1000, "ok");
+    check("R7: safeClosePeer 직접 호출 — 1000 그대로 전달", w.closed === true && w.closeCalls.length === 1 &&
+      w.closeCalls[0][0] === 1000 && w.closeCalls[0][1] === "ok", JSON.stringify(w.closeCalls));
+  }
+
+  // 17-2) BrowserRelay(RelayHub) — 중계 계약(큰 browse 결과) 유지: 1 MiB 상한 · 정상 32 KiB 초과 프레임 통과
+  const relay = new BrowserRelay(guardState(), {});
+  const rs = new WsGuardFake();
+  rs.serializeAttachment({ since: 1 });
+  await relay.webSocketMessage(rs, JSON.stringify({ type: "hello", node: "h1", caps: ["fetch"], pad: "x".repeat(32000) }));
+  check("R7: RelayHub 32KiB 이하 정상 프레임 통과", rs.closed === false && Array.isArray(rs.att.caps) && rs.att.caps[0] === "fetch", JSON.stringify(rs.att).slice(0, 120));
+  const rBigHello = withPad({ type: "hello", node: "h1", caps: ["big"], code: "b" }, 400000);
+  await relay.webSocketMessage(rs, rBigHello);
+  check("R7: RelayHub 32KiB 초과 정상 중계 프레임 통과(1 MiB 상한)", rBigHello.length === 400000 && rs.att.caps[0] === "big" && rs.closed === false,
+    `${rBigHello.length} ${JSON.stringify(rs.att.caps)}`);
+  {
+    // browse 스크린샷 결과(약 520KB) — 예전처럼 waiter 를 깨운다(하위 호환 100%)
+    let resolved = null;
+    relay.waiters.set("jobR7", { resolve: (m) => { resolved = m; }, timer: setTimeout(() => {}, 1000) });
+    const resultFrame = JSON.stringify({ type: "result", id: "jobR7", ok: true, mem_mb: 500,
+      result: { ok: true, title: "t", text: "x".repeat(30000), screenshot: { mime: "image/png", bytes: 300000, b64: "a".repeat(400000) } } });
+    await relay.webSocketMessage(rs, resultFrame);
+    const w = relay.waiters.get("jobR7");
+    if (w && w.timer) clearTimeout(w.timer);
+    relay.waiters.delete("jobR7");
+    check("R7: RelayHub 32KiB 초과 result 프레임(스크린샷 b64 포함) 정상 전달 · waiter resolve",
+      resultFrame.length > 400000 && resolved && resolved.result && resolved.result.screenshot.b64.length === 400000 && rs.closed === false,
+      `len=${resultFrame.length} got=${!!resolved}`);
+  }
+  const rExactRelay = withPad({ type: "hello", node: "h1", caps: ["edge"], code: "b" }, WS_MAX_RELAY_FRAME_CHARS);
+  await relay.webSocketMessage(rs, rExactRelay);
+  check("R7: RelayHub 정확히 1 MiB(1048576자) 프레임 통과", rExactRelay.length === WS_MAX_RELAY_FRAME_CHARS && rs.att.caps[0] === "edge",
+    `${rExactRelay.length} ${JSON.stringify(rs.att.caps)}`);
+  const rBefore = JSON.stringify(rs.att);
+  const rBig = withPad({ type: "hello", node: "h1", caps: ["evil"], code: "b" }, WS_MAX_RELAY_FRAME_CHARS + 1);
+  let parseCalls = 0;
+  const realParse = JSON.parse;
+  JSON.parse = function (...args) { parseCalls++; return realParse.apply(this, args); };
+  try { await relay.webSocketMessage(rs, rBig); } finally { JSON.parse = realParse; }
+  check("R7: RelayHub 1 MiB 초과 프레임 무시 — JSON.parse 호출 0 · 첨부 불변 · 소켓 유지",
+    rBig.length === WS_MAX_RELAY_FRAME_CHARS + 1 && parseCalls === 0 && JSON.stringify(rs.att) === rBefore && rs.closed === false,
+    `len=${rBig.length} parse=${parseCalls}`);
+  const rKrOver = JSON.stringify({ type: "hello", node: "h1", caps: ["한글"], pad: "가".repeat(Math.ceil((WS_MAX_RELAY_FRAME_CHARS - 80) / 3) + 10) });
+  let parseCallsKr = 0;
+  JSON.parse = function (...args) { parseCallsKr++; return realParse.apply(this, args); };
+  try { await relay.webSocketMessage(rs, rKrOver); } finally { JSON.parse = realParse; }
+  check("R7: RelayHub 한글 대형 프레임(문자 수 이하 · UTF-8 바이트 1 MiB 초과) 무시 — JSON.parse 0 · 첨부 불변",
+    rKrOver.length < WS_MAX_RELAY_FRAME_CHARS && enc.encode(rKrOver).length > WS_MAX_RELAY_FRAME_CHARS && parseCallsKr === 0 &&
+    JSON.stringify(rs.att) === rBefore && rs.closed === false,
+    `len=${rKrOver.length} bytes=${enc.encode(rKrOver).length} parse=${parseCallsKr}`);
+  await relay.webSocketMessage(rs, "ping");
+  check("R7: RelayHub 초과 프레임 뒤에도 소켓 정상 · ping→pong", rs.sent.includes("pong") && rs.closed === false);
+  await relay.webSocketMessage(rs, JSON.stringify({ type: "hello", node: "h2", caps: ["after"], code: "c" }));
+  check("R7: RelayHub 거부 뒤 정상 프레임은 그대로 처리", rs.att.caps[0] === "after", JSON.stringify(rs.att.caps));
+
+  // 17-3) BrowserRelay webSocketClose — sendable 코드 그대로 · 1006 비전송(코드 없이 close) · reason 절단
+  for (const [code, reason] of [[1000, "done"], [1001, "going away"], [4403, "nope"]]) {
+    const w = new WsGuardFake();
+    await relay.webSocketClose(w, code, reason);
+    check(`R7: RelayHub webSocketClose ${code} 그대로 반영`, w.closed === true && w.closeCalls.length === 1 &&
+      w.closeCalls[0].length === 2 && w.closeCalls[0][0] === code && w.closeCalls[0][1] === reason, JSON.stringify(w.closeCalls));
+  }
+  {
+    const w = new WsGuardFake();
+    await relay.webSocketClose(w, 1006, "abnormal");
+    check("R7: RelayHub webSocketClose 1006 → close frame 없이 코드 없이 close()", w.closed === true &&
+      w.closeCalls.length === 1 && w.closeCalls[0].length === 0, JSON.stringify(w.closeCalls));
+  }
+  {
+    const w = new WsGuardFake();
+    await relay.webSocketClose(w, 1015, "tls");
+    check("R7: RelayHub webSocketClose 1015 → 코드 없이 close()", w.closed === true && w.closeCalls[0].length === 0, JSON.stringify(w.closeCalls));
+  }
+  {
+    const w = new WsGuardFake();
+    await relay.webSocketClose(w, 1000, "x".repeat(500));
+    check("R7: RelayHub webSocketClose reason 120자 절단", w.closed === true && w.closeReason.length === 120 && w.closeReason === "x".repeat(120), String(w.closeReason && w.closeReason.length));
+  }
+  {
+    const w = new WsGuardFake();
+    await relay.webSocketClose(w, 1000, "가".repeat(100));
+    check("R7: RelayHub 한글 reason 은 UTF-8 120바이트 이하로 절단", w.closed === true && w.closeReason.length > 0 &&
+      enc.encode(w.closeReason).length <= 120 && "가".repeat(w.closeReason.length) === w.closeReason,
+      `chars=${w.closeReason.length} bytes=${enc.encode(w.closeReason).length}`);
+  }
+
+  // 17-4) FleetEventHub — 같은 상한 · close 코드 · clearWake 유지
+  const hub = new FleetEventHub(guardState(), { EVENTS_PING_MS: "1000", EVENTS_WAKE_DEBOUNCE_MS: "5000" });
+  const hs = new WsGuardFake();
+  hs.serializeAttachment({ slot: "slotA", since: 1 });
+  await hub.webSocketMessage(hs, JSON.stringify({ type: "hello", slot: "slotB" }));
+  check("R7: FleetEventHub 32KiB 이하 정상 프레임 통과(hello slot 갱신)", hs.att.slot === "slotB", JSON.stringify(hs.att));
+  const fExact = withPad({ type: "hello", slot: "slotC" }, 32768);
+  await hub.webSocketMessage(hs, fExact);
+  check("R7: FleetEventHub 정확히 32768자 프레임 통과", fExact.length === 32768 && hs.att.slot === "slotC", `${fExact.length} ${hs.att.slot}`);
+  const fBefore = JSON.stringify(hs.att);
+  const fBig = withPad({ type: "hello", slot: "evil" }, 32769);
+  let fParse = 0;
+  JSON.parse = function (...args) { fParse++; return realParse.apply(this, args); };
+  try { await hub.webSocketMessage(hs, fBig); } finally { JSON.parse = realParse; }
+  check("R7: FleetEventHub 32769자 프레임 무시 — JSON.parse 0 · slot 불변 · 소켓 유지",
+    fBig.length === 32769 && fParse === 0 && JSON.stringify(hs.att) === fBefore && hs.closed === false,
+    `len=${fBig.length} parse=${fParse}`);
+  const fKrBig = JSON.stringify({ type: "hello", slot: "evil", pad: "가".repeat(12000) });
+  let fParseKr = 0;
+  JSON.parse = function (...args) { fParseKr++; return realParse.apply(this, args); };
+  try { await hub.webSocketMessage(hs, fKrBig); } finally { JSON.parse = realParse; }
+  check("R7: FleetEventHub 한글 대형 프레임(바이트 초과) 무시 — JSON.parse 0 · slot 불변",
+    fKrBig.length < 32768 && enc.encode(fKrBig).length > 32768 && fParseKr === 0 && JSON.stringify(hs.att) === fBefore,
+    `len=${fKrBig.length} bytes=${enc.encode(fKrBig).length}`);
+  await hub.webSocketMessage(hs, "ping");
+  check("R7: FleetEventHub 초과 프레임 뒤에도 소켓 정상 · ping→pong", hs.sent.includes("pong") && hs.closed === false);
+  await hub.webSocketMessage(hs, JSON.stringify({ type: "hello", slot: "slotD" }));
+  check("R7: FleetEventHub 거부 뒤 정상 프레임은 그대로 처리", hs.att.slot === "slotD", JSON.stringify(hs.att));
+  for (const [code, reason] of [[1000, "bye"], [1001, "away"], [4403, "denied"]]) {
+    const w = new WsGuardFake();
+    await hub.webSocketClose(w, code, reason);
+    check(`R7: FleetEventHub webSocketClose ${code} 그대로 반영`, w.closed === true && w.closeCalls.length === 1 &&
+      w.closeCalls[0].length === 2 && w.closeCalls[0][0] === code && w.closeCalls[0][1] === reason, JSON.stringify(w.closeCalls));
+  }
+  {
+    const w = new WsGuardFake();
+    await hub.webSocketClose(w, 1006, "gone");
+    check("R7: FleetEventHub webSocketClose 1006 → 코드 없이 close()", w.closed === true &&
+      w.closeCalls.length === 1 && w.closeCalls[0].length === 0, JSON.stringify(w.closeCalls));
+  }
+  {
+    const w = new WsGuardFake();
+    await hub.webSocketClose(w, 1000, "y".repeat(400));
+    check("R7: FleetEventHub webSocketClose reason 120자 절단", w.closed === true && w.closeReason.length === 120 && w.closeReason === "y".repeat(120), String(w.closeReason && w.closeReason.length));
+  }
+  // clearWake 유지 — 보류 중인 wake 묶음을 닫을 때 버리고 타이머를 끈다(뒤늦게 flush 되지 않는다)
+  {
+    const w = new WsGuardFake();
+    w.serializeAttachment({ slot: "wake1", wake: true, since: 1 });
+    hub.queueWake(w, { n: 1, type: "note", at: "2026-12-30T00:00:00.000Z" });
+    const pendingBefore = hub.wakeBuf.has(w) && !!hub.wakeBuf.get(w).timer;
+    await hub.webSocketClose(w, 1000, "bye");
+    check("R7: FleetEventHub webSocketClose → clearWake(ws) 호출(보류 wake 제거 · 타이머 정리)", pendingBefore && hub.wakeBuf.has(w) === false &&
+      hub.wakeBuf.size === 0, JSON.stringify({ before: pendingBefore, size: hub.wakeBuf.size }));
+    await new Promise((res) => setTimeout(res, 30));
+    check("R7: clearWake 뒤 늦은 wake flush 없음 · close 1회뿐", w.closeCalls.length === 1 && w.sent.length === 0,
+      JSON.stringify({ closeCalls: w.closeCalls.length, sent: w.sent.length }));
   }
 }
 
