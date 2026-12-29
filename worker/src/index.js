@@ -6125,6 +6125,8 @@ export class FleetEventHub {
     this.dlqTotal = 0;     // DLQ 로 보낸 누적 수(ws_dlq_count)
     this.outboxRetried = 0;   // 재시도 성공 누적 수(이번 인스턴스)
     this.outboxDirty = false;
+    this.wsGapSent = 0;       // 2026-12-30: 이번 인스턴스에서 WS 소켓에 보낸 명시적 gap 마커 수(통계용)
+    this.droppedSeq = 0;      // 2026-12-30: DLQ 로 버려진 이벤트 중 가장 큰 seq — sync(afterSeq) 의 gap 판정(ev:outbox 에 저장)
     try {
       if (typeof WebSocketRequestResponsePair !== "undefined" && state && typeof state.setWebSocketAutoResponse === "function") {
         state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -6153,7 +6155,8 @@ export class FleetEventHub {
           ws_wake: ws.filter((x) => x.wake).length, ws_unsynced: ws.filter((x) => x.synced === false).length,
           ws_debounce_on: ws.filter((x) => x.wake && x.debounce).length,
           ws_debounce_pending: this.wakeBuf ? this.wakeBuf.size : 0,
-          ws_debounced: this.wsDebounced || 0, ws_acked: this.wsAcked || 0,
+          ws_debounced: this.wsDebounced || 0, ws_acked: this.wsAcked || 0, ws_gap_sent: this.wsGapSent || 0,
+          ws_dropped_seq: this.droppedSeq || 0,
           ws_acked_seq: Object.fromEntries(ws.filter((x) => x.label && x.ackedSeq > 0).map((x) => [x.label, x.ackedSeq])),
           ws_outbox_pending: (this.outbox || []).length, ws_outbox_retried: this.outboxRetried || 0,
           ws_dlq_count: this.dlqTotal || 0, ws_dlq: (this.dlq || []).slice(-5),
@@ -6192,6 +6195,7 @@ export class FleetEventHub {
           this.dlq = savedQ.dlq.filter((x) => x && Number.isFinite(Number(x.seq))).slice(-this.dlqMax());
         }
         if (Number(savedQ.dlqTotal) > this.dlqTotal) this.dlqTotal = Number(savedQ.dlqTotal) || 0;
+        if (Number(savedQ.droppedSeq) > this.droppedSeq) this.droppedSeq = Number(savedQ.droppedSeq) || 0;
       }
     } catch (_) { /* 저장소를 못 읽어도 실시간 푸시는 그대로 */ }
   }
@@ -6213,7 +6217,7 @@ export class FleetEventHub {
     if (!st || typeof st.put !== "function") return;
     try {
       await st.put("ev:outbox", { outbox: (this.outbox || []).slice(-this.outboxMax()), dlq: (this.dlq || []).slice(-this.dlqMax()),
-        dlqTotal: this.dlqTotal || 0 });
+        dlqTotal: this.dlqTotal || 0, droppedSeq: this.droppedSeq || 0 });
     } catch (_) { /* 저장 실패는 푸시를 막지 않는다 */ }
   }
 
@@ -6222,7 +6226,33 @@ export class FleetEventHub {
       reason: reason || "max_attempts", dlqAt: nowSec() });
     while (this.dlq.length > this.dlqMax()) this.dlq.shift();
     this.dlqTotal = (this.dlqTotal || 0) + 1;
+    // 2026-12-30: 유실 워터마크 — 이 seq 이후를 못 받은 클라이언트는 sync 응답에서 gap:true 를 받는다.
+    const seq = Number(entry.seq) || 0;
+    if (seq > (this.droppedSeq || 0)) this.droppedSeq = seq;
     this.outboxDirty = true;
+    // 2026-12-30: 침묵 유실 방지 — 지금 살아 있는 소켓에 명시적 gap 프레임(outbox_full · evicted · max_attempts).
+    try { this.notifyGap(seq, reason || "max_attempts"); } catch (_) { /* 알림 실패가 DLQ 기록을 막지 않는다 */ }
+  }
+
+  // 2026-12-30: 유실(DLQ 드롭)을 지금 살아 있는 소켓에 즉시 알린다 — 침묵 대신 명시적 gap 마커.
+  //  · wake 소켓 → JSON 1줄 {"type":"gap","oldest_seq":<recent 최고령 seq>,"reason":"…"}
+  //  · full(레거시 SSE) 소켓 → `event: gap` + data(같은 JSON) — `id:` 는 싣지 않는다(커서를 거짓 전진시키지 않는다)
+  //  · sync 전(synced:false) 소켓은 sync 응답의 gap:true · oldest_seq 로 알게 되므로 건너뛴다.
+  //  · ws_gap_sent 통계는 WS 소켓에 실제로 보낸 프레임만 센다.
+  notifyGap(seq, reason) {
+    const oldest_seq = this.recent.length ? this.recent[0].n : (this.n || null);
+    const frame = JSON.stringify({ type: "gap", oldest_seq, reason: reason || "dropped" });
+    let sent = 0;
+    for (const x of this.wsSocketInfo()) {
+      if (x.synced === false) continue;
+      try {
+        x.ws.send(x.wake ? frame : `event: gap\ndata: ${frame}\n\n`);
+        sent++;
+      } catch (_) { /* 이미 끊긴 소켓 — 재연결 뒤 sync 가 gap:true 로 알린다 */ }
+    }
+    if (sent) this.wsGapSent = (this.wsGapSent || 0) + sent;
+    for (const c of [...this.clients.values()]) c.send(`event: gap\ndata: ${frame}\n\n`);
+    return sent;
   }
 
   outboxAdd(e, reason) {
@@ -6613,13 +6643,16 @@ export class FleetEventHub {
       let a = {};
       try { a = ws.deserializeAttachment() || {}; } catch (_) { a = {}; }
       let afterSeq;
+      let requestedSeq;
       if (raw === undefined || raw === null || raw === "") {
         // 2026-12-29: afterSeq 생략 → 이 슬롯의 ackedSeq(명시 ack 커서) 로 이어받는다(없으면 0 = recent 전부, 예전과 같다).
         const ac = Number(a.ackedSeq) || 0;
         afterSeq = Number.isFinite(ac) && ac > 0 ? Math.floor(ac) : 0;
+        requestedSeq = afterSeq;   // 2026-12-30: 요청 커서를 생략하면 실제로 적용한 커서(ackedSeq fallback)를 싣는다
       } else {
         const asN = Number(raw);
         afterSeq = Number.isFinite(asN) && asN > 0 ? Math.floor(asN) : 0;   // 명시 afterSeq 는 그대로 사용(예전과 같다)
+        requestedSeq = afterSeq;
       }
       const wake = a.wake === true;
       this.clearWake(ws);   // replay 가 latest 까지 던진다 — 보류 중인 wake 묶음은 중복이 되므로 버린다
@@ -6630,12 +6663,18 @@ export class FleetEventHub {
       }
       const oldest = this.recent.length ? this.recent[0].n : null;
       const latest = this.n || null;
-      const gap = (this.n || 0) > 0 && afterSeq < (oldest === null ? this.n : oldest);
+      // 2026-12-30: 명시적 gap 마커 — 유실 경로 둘을 모두 본다(침묵 유실 금지).
+      //  ① recent 링 버퍼가 afterSeq 직후 이벤트를 이미 덮어씀(연속 replay 불가)
+      //  ② Outbox 오버플로/재시도 초과로 이벤트가 DLQ 로 드롭됨(droppedSeq 가 afterSeq 보다 뒤)
+      const gapEvicted = (this.n || 0) > 0 && afterSeq < (oldest === null ? this.n : oldest);
+      const gapDropped = (this.droppedSeq || 0) > 0 && afterSeq < (this.droppedSeq || 0);
+      const gap = gapEvicted || gapDropped;
       a.synced = true;
       a.afterSeq = afterSeq;
       a.syncedAt = nowSec();
       try { ws.serializeAttachment(a); } catch (_) { /* 없음 */ }
-      try { ws.send(JSON.stringify({ type: "synced", synced: true, afterSeq, latest, oldest, replayed, gap })); } catch (_) { /* 닫힘 */ }
+      try { ws.send(JSON.stringify({ type: "synced", synced: true, afterSeq, latest, oldest, replayed, gap,
+        oldest_seq: oldest, requested_seq: requestedSeq })); } catch (_) { /* 닫힘 */ }
     }
   }
 
