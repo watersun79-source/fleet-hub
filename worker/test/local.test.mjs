@@ -5,7 +5,8 @@ import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelo
   CircuitBreaker, circuitBreakers, breakerSnapshot, resetCircuitBreakers,
   WS_MAX_FRAME_CHARS, WS_MAX_RELAY_FRAME_CHARS, wsFrameTooLarge, wsSendableCloseCode, safeClosePeer,
   boardEtagOf, hmacKidOf, parseHmacSig,
-  validateHlc, hlcCompare, hlcMerge, canonicalJson, sha256HexSync, MAX_HLC_FUTURE_SKEW_MS, WS_BACKPRESSURE_HIGH_WATER } from "../src/index.js";
+  validateHlc, hlcCompare, hlcMerge, canonicalJson, sha256HexSync, MAX_HLC_FUTURE_SKEW_MS, WS_BACKPRESSURE_HIGH_WATER,
+  tokenBucketTake, EVENTS_RATE_PER_SEC, EVENTS_RATE_BURST, EVENTS_RECENT_TTL_MS } from "../src/index.js";
 
 function makeKV() {
   const m = new Map();
@@ -5868,6 +5869,171 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     globalThis.Response = RealResponse21;
     if (hadPair21) globalThis.WebSocketPair = RealPair21; else delete globalThis.WebSocketPair;
   }
+}
+
+// 22) 2026-12-30 — 타이머 0개 Per-Agent Token Bucket(429 · Retry-After · source 격리 · env 스위치) · POST /ai/events/compact(TTL 압축)
+{
+  function wsState22() {
+    const m = new Map(); const sockets = [];
+    const st = { _m: m, _sockets: sockets, _alarm: null,
+      storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); }, async list() { return new Map(m); },
+        async getAlarm() { return st._alarm; }, async setAlarm(ts) { st._alarm = ts; }, async deleteAlarm() { st._alarm = null; } },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); }, getWebSockets() { return sockets.filter((w) => !w.closed); },
+      setWebSocketAutoResponse() {}, waitUntil() {} };
+    return st;
+  }
+  const sleep22 = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // ── A) 순수 헬퍼 tokenBucketTake ──
+  check("TB: 기본 상수 — 초당 10 · 버스트 60 · TTL 24h", EVENTS_RATE_PER_SEC === 10 && EVENTS_RATE_BURST === 60 && EVENTS_RECENT_TTL_MS === 24 * 3600 * 1000,
+    JSON.stringify({ r: EVENTS_RATE_PER_SEC, b: EVENTS_RATE_BURST, t: EVENTS_RECENT_TTL_MS }));
+  let tk = tokenBucketTake(null, 1000000, 10, 60, 1);
+  check("TB: 새 버킷(null)은 꽉 찬 상태에서 1개 소비 — ok · tokens=burst-1 · retry 0", tk.ok === true && tk.bucket.tokens === 59 && tk.bucket.last === 1000000 && tk.retry_after_ms === 0,
+    JSON.stringify(tk));
+  const inputB = { tokens: 0.25, last: 1000 };
+  tk = tokenBucketTake(inputB, 1000, 10, 60, 1);
+  check("TB: 0.25 토큰 · rate 10 → 부족 · retry_after_ms 정확히 75 · 입력 객체 불변(순수)", tk.ok === false && tk.retry_after_ms === 75 && tk.bucket.tokens === 0.25 &&
+    inputB.tokens === 0.25 && inputB.last === 1000, JSON.stringify(tk));
+  let bkt = null, okCount = 0, lastRes = null;
+  for (let i = 0; i < 61; i++) { const z = tokenBucketTake(bkt, 5000, 10, 60, 1); if (z.ok) { okCount++; bkt = z.bucket; } else lastRes = z; }
+  check("TB: 버스트 60 소진 뒤 61번째 거절 · retry_after_ms 정확히 100(rate 10) · tokens 0", okCount === 60 && lastRes && lastRes.ok === false &&
+    lastRes.retry_after_ms === 100 && lastRes.bucket.tokens === 0 && lastRes.bucket.last === 5000, JSON.stringify(lastRes));
+  const z50 = tokenBucketTake(lastRes.bucket, 5050, 10, 60, 1);
+  check("TB: 경과 50ms → 0.5 토큰 충전 · 아직 부족 · retry_after_ms 정확히 50 · 충전분 보존", z50.ok === false && z50.bucket.tokens === 0.5 && z50.retry_after_ms === 50,
+    JSON.stringify(z50));
+  const z100 = tokenBucketTake(z50.bucket, 5100, 10, 60, 1);
+  check("TB: 누적 경과 100ms(1토큰) → 통과 · tokens 0", z100.ok === true && Math.abs(z100.bucket.tokens) < 1e-9 && z100.retry_after_ms === 0, JSON.stringify(z100));
+  const zcap = tokenBucketTake(lastRes.bucket, 5000 + 1000000, 10, 60, 1);
+  check("TB: 오래 기다려도 버스트 상한(60)을 넘지 않는다 — 소비 후 59", zcap.ok === true && zcap.bucket.tokens === 59, JSON.stringify(zcap));
+  const zback = tokenBucketTake({ tokens: 3, last: 5000 }, 4000, 10, 60, 1);
+  check("TB: 시계가 뒤로 가도(Δt<0) 토큰이 줄지 않는다 — 3→2", zback.ok === true && zback.bucket.tokens === 2, JSON.stringify(zback));
+  const zc = tokenBucketTake({ tokens: 1.5, last: 0 }, 0, 10, 60, 2);
+  check("TB: cost 2 · 1.5 토큰 → 거절 · retry_after_ms 50", zc.ok === false && zc.retry_after_ms === 50 && zc.bucket.tokens === 1.5, JSON.stringify(zc));
+  const zr3 = tokenBucketTake({ tokens: 0, last: 0 }, 0, 3, 10, 1);
+  check("TB: rate 3 → retry_after_ms ceil(1000/3)=334 · rate 0 → 충전 없음(retry null)", zr3.ok === false && zr3.retry_after_ms === 334 &&
+    tokenBucketTake({ tokens: 0, last: 0 }, 99999, 0, 10, 1).retry_after_ms === null, JSON.stringify(zr3));
+  const hubDef = new FleetEventHub(wsState22(), {});
+  check("TB: 기본값은 관대(초당 10 · 버스트 60) — env 없이도 그대로 · 기본 켜짐", hubDef.ratePerSec() === 10 && hubDef.rateBurst() === 60 && hubDef.rateEnabled() === true);
+
+  // ── B) DO publish — per-source 격리 · 429 + Retry-After · _default · 경과 충전 · replay 예외 · env 스위치 ──
+  const rateEnv = { EVENTS_PING_MS: "1000", EVENTS_RATE_PER_SEC: "10", EVENTS_RATE_BURST: "3",
+    EVENTS_OUTBOX_ALARM_MS: "40", EVENTS_OUTBOX_ALARM_MAX_MS: "100000", EVENTS_OUTBOX_DEADMAN_MS: "60" };
+  const hubR = new FleetEventHub(wsState22(), rateEnv);
+  const pubR = async (ev) => { const res = await hubR.fetch(new Request("https://events/publish", { method: "POST", body: JSON.stringify(ev) }));
+    return { status: res.status, retryAfter: res.headers.get("retry-after"), j: await res.json() }; };
+  const r1 = await pubR({ type: "note", text: "noisy-1", source: "noisy" });
+  const r2 = await pubR({ type: "note", text: "noisy-2", source: "noisy" });
+  const r3 = await pubR({ type: "note", text: "noisy-3", source: "noisy" });
+  const r4 = await pubR({ type: "note", text: "noisy-4", source: "noisy" });
+  check("TB-DO: 같은 source(noisy) 버스트 3 소진 → 4번째 HTTP 429 · {ok:false, error:rate_limited, source, retry_after_ms:100}",
+    r1.status === 200 && r2.status === 200 && r3.status === 200 && r4.status === 429 && r4.j.ok === false && r4.j.error === "rate_limited" &&
+    r4.j.source === "noisy" && r4.j.retry_after_ms === 100, JSON.stringify(r4));
+  check("TB-DO: 429 헤더 Retry-After = ceil(retry_after_ms/1000) = 1", r4.retryAfter === "1", String(r4.retryAfter));
+  const r5 = await pubR({ type: "note", text: "healthy-1", source: "healthy" });
+  const r6 = await pubR({ type: "note", text: "nosource-1" });
+  check("TB-DO: 다른 source(healthy) · source 없는 이벤트(_default) 는 영향 없이 200 · 저장됨 · 거절된 noisy-4 는 미저장",
+    r5.status === 200 && r6.status === 200 && hubR.recent.some((e) => e.text === "healthy-1") && hubR.recent.some((e) => e.text === "nosource-1") &&
+    !hubR.recent.some((e) => e.text === "noisy-4") && hubR.recent.length === 5, JSON.stringify(hubR.recent.map((e) => e.text)));
+  let stRj = await (await hubR.fetch(new Request("https://events/stats"))).json();
+  check("TB-DO: stats — ws_rate_limited 1 · ws_compacted_total 0 · 기존 칸 유지", stRj.ws_rate_limited === 1 && stRj.ws_compacted_total === 0 &&
+    typeof stRj.ws_clients === "number" && typeof stRj.ws_dlq_count === "number" && typeof stRj.ws_outbox_pending === "number" &&
+    typeof stRj.ws_dedup_hits === "number", JSON.stringify(stRj).slice(0, 300));
+  const d1 = await pubR({ type: "note", text: "ns-2" });
+  const d2 = await pubR({ type: "note", text: "ns-3" });
+  const d3 = await pubR({ type: "note", text: "ns-4" });
+  check("TB-DO: source 없는 이벤트는 '_default' 버킷(별도) — 3번째까지 200 · 4번째 429 source=_default",
+    d1.status === 200 && d2.status === 200 && d3.status === 429 && d3.j.source === "_default" && d3.j.error === "rate_limited", JSON.stringify(d3));
+
+  const hubR2 = new FleetEventHub(wsState22(), { EVENTS_PING_MS: "1000", EVENTS_RATE_PER_SEC: "1000", EVENTS_RATE_BURST: "1" });
+  const p1 = await hubR2.fetch(new Request("https://events/publish", { method: "POST", body: JSON.stringify({ type: "note", source: "s1" }) }));
+  const p2 = await hubR2.fetch(new Request("https://events/publish", { method: "POST", body: JSON.stringify({ type: "note", source: "s1" }) }));
+  const retryMs = (await p2.json()).retry_after_ms;
+  await sleep22(5);
+  const p3 = await hubR2.fetch(new Request("https://events/publish", { method: "POST", body: JSON.stringify({ type: "note", source: "s1" }) }));
+  check("TB-DO: 경과 시간 충전(타이머 0개) — rate 1000/초 · 버스트 1 → 직후 429(retry 1ms) · 5ms 뒤 200",
+    p1.status === 200 && p2.status === 429 && retryMs === 1 && p3.status === 200, JSON.stringify({ a: p1.status, b: p2.status, retryMs, c: p3.status }));
+
+  const hubR3 = new FleetEventHub(wsState22(), { EVENTS_RATE_PER_SEC: "10", EVENTS_RATE_BURST: "1" });
+  await hubR3.publish({ type: "note", source: "x", text: "first" });
+  const blocked = await hubR3.publish({ type: "note", source: "x", text: "second" });
+  const rp = await hubR3.publish({ type: "note", source: "x", text: "replayed" }, { replay: true });
+  check("TB-DO: 버킷이 비어도 관리자 replay(DLQ 재전송)는 429 없이 통과", blocked.ok === false && blocked.status === 429 && rp.ok === true &&
+    hubR3.recent.some((e) => e.text === "replayed") && !hubR3.recent.some((e) => e.text === "second"), JSON.stringify({ blocked, rp }));
+
+  const hubR4 = new FleetEventHub(wsState22(), { EVENTS_RATE_PER_SEC: "1", EVENTS_RATE_BURST: "1", EVENTS_RATE_ENABLED: "0" });
+  let all200 = true;
+  for (let i = 0; i < 5; i++) { const z = await hubR4.fetch(new Request("https://events/publish", { method: "POST", body: JSON.stringify({ type: "note", source: "flood", text: "f" + i }) })); if (z.status !== 200) all200 = false; }
+  const stR4j = await (await hubR4.fetch(new Request("https://events/stats"))).json();
+  check("TB-DO: EVENTS_RATE_ENABLED=0 → 버킷 무시, 같은 source 5연속 200 · ws_rate_limited 0", all200 === true && stR4j.ws_rate_limited === 0 && hubR4.recent.length === 5,
+    JSON.stringify({ all200, l: stR4j.ws_rate_limited, n: hubR4.recent.length }));
+
+  const wenvR = { FLEET_KV: makeKV(), EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hubR.fetch(new Request(i, init)) }) } };
+  const wresR = await worker.fetch(new Request(base + "/ai/events?stats=1"), wenvR);
+  const wjR = await wresR.json();
+  check("TB-W: GET /ai/events?stats=1 에 ws_rate_limited=2 · ws_compacted_total=0 노출 · 기존 칸 유지", wresR.status === 200 && wjR.ok === true &&
+    wjR.ws_rate_limited === 2 && wjR.ws_compacted_total === 0 && typeof wjR.ws_clients === "number" && typeof wjR.ws_unsynced === "number" &&
+    typeof wjR.ws_dlq_count === "number" && typeof wjR.ws_outbox_alarm_armed === "boolean", JSON.stringify(wjR).slice(0, 400));
+
+  // ── C) POST /ai/events/compact — 인증 · TTL 가지치기 · max_items · DLQ · 누적 카운터 ──
+  const nowSec22 = Math.floor(Date.now() / 1000);
+  const stC = wsState22();
+  const hubC = new FleetEventHub(stC, { EVENTS_PING_MS: "1000", EVENTS_RECENT_TTL_MS: String(24 * 3600 * 1000) });
+  await hubC.publish({ type: "note", text: "old-1", ts: nowSec22 - 48 * 3600 });
+  await hubC.publish({ type: "note", text: "old-2", ts: nowSec22 - 30 * 3600 });
+  await hubC.publish({ type: "note", text: "fresh-1", ts: nowSec22 - 3600 });
+  await hubC.publish({ type: "note", text: "fresh-2", ts: nowSec22 - 1800 });
+  await hubC.publish({ type: "note", text: "fresh-3", ts: nowSec22 - 60 });
+  hubC.dlqPush({ seq: 101, kind: "note", at: new Date((nowSec22 - 72 * 3600) * 1000).toISOString() }, "max_attempts");
+  hubC.dlqPush({ seq: 102, kind: "note", at: new Date((nowSec22 - 48 * 3600) * 1000).toISOString() }, "max_attempts");
+  hubC.dlqPush({ seq: 103, kind: "note", at: new Date((nowSec22 - 60) * 1000).toISOString() }, "outbox_full");
+  hubC.dlq[0].dlqAt = nowSec22 - 72 * 3600; hubC.dlq[1].dlqAt = nowSec22 - 48 * 3600; hubC.dlq[2].dlqAt = nowSec22 - 60;
+  check("CP: 준비 — recent 5건(오래된 2 · 신선 3) · dlq 3건(오래된 2 · 신선 1) · ws_dlq_count 3 · ws_compacted_total 0",
+    hubC.recent.length === 5 && hubC.dlq.length === 3 && hubC.dlqTotal === 3 && hubC.compactedTotal === 0, JSON.stringify({ r: hubC.recent.length, d: hubC.dlq.length, t: hubC.dlqTotal }));
+  const wenvC = { FLEET_KV: makeKV(), HUB_TOKEN: "test-token-123", FOURAI_TOKEN_CLAUDE: "agent-claude-1",
+    EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hubC.fetch(new Request(i, init)) }) } };
+  const postCompact = (body, token) => worker.fetch(new Request(base + "/ai/events/compact", { method: "POST",
+    headers: token ? { authorization: "Bearer " + token, "content-type": "application/json" } : { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body) }), wenvC);
+  let cr = await postCompact({});
+  check("CP-API: 토큰 없음 → 401 unauthorized · 아무것도 지워지지 않음", cr.status === 401 && hubC.recent.length === 5 && hubC.dlq.length === 3, `got ${cr.status}`);
+  cr = await postCompact({}, "wrong-token-xx");
+  check("CP-API: 틀린 토큰 → 401", cr.status === 401, `got ${cr.status}`);
+  cr = await worker.fetch(new Request(base + "/ai/events/compact", { method: "GET", headers: { authorization: "Bearer test-token-123" } }), wenvC);
+  check("CP-API: GET → 405 use_POST", cr.status === 405, `got ${cr.status}`);
+  cr = await worker.fetch(new Request(base + "/ai/events/compact", { method: "POST", headers: { authorization: "Bearer test-token-123" } }), wenvC);
+  let cj = await cr.json();
+  check("CP: 빈 본문 = 기본 TTL(24h) — 오래된 recent 2 · 오래된 dlq 2 제거 · 신선 3 · 1 유지", cr.status === 200 && cj.ok === true &&
+    cj.removed_recent === 2 && cj.removed_dlq === 2 && cj.kept_recent === 3 && cj.kept_dlq === 1 &&
+    hubC.recent.map((e) => e.text).join(",") === "fresh-1,fresh-2,fresh-3", JSON.stringify(cj));
+  check("CP: ws_dlq_count 누적 그대로(3) · ws_compacted_total = 4", hubC.dlqTotal === 3 && hubC.compactedTotal === 4 && cj.ws_compacted_total === 4,
+    JSON.stringify({ d: hubC.dlqTotal, c: hubC.compactedTotal }));
+  const hubC2 = new FleetEventHub(stC, {});
+  await hubC2.ensureLoaded();
+  check("CP: ev:state 저장 — 새 인스턴스가 신선 3건만 되살린다", hubC2.recent.length === 3 && hubC2.recent[0].text === "fresh-1" && hubC2.recent[2].text === "fresh-3",
+    JSON.stringify(hubC2.recent.map((e) => e.text)));
+  check("CP: ev:outbox 저장 — 새 인스턴스가 ws_compacted_total 4 · ws_dlq_count 3 · dlq 1건 되살린다", hubC2.compactedTotal === 4 && hubC2.dlqTotal === 3 && hubC2.dlq.length === 1 &&
+    hubC2.dlq[0].seq === 103, JSON.stringify({ c: hubC2.compactedTotal, d: hubC2.dlqTotal, l: hubC2.dlq.length }));
+  cr = await postCompact({ max_age_ms: 365 * 24 * 3600 * 1000, max_items: 1 }, "agent-claude-1");
+  cj = await cr.json();
+  check("CP-API: 슬롯 토큰 인증 통과 · max_items:1 → 최신 1건(fresh-3)만 유지(2건 제거)", cr.status === 200 && cj.ok === true && cj.removed_recent === 2 &&
+    cj.kept_recent === 1 && hubC.recent.length === 1 && hubC.recent[0].text === "fresh-3", JSON.stringify(cj));
+  cr = await postCompact({ max_age_ms: 365 * 24 * 3600 * 1000, max_items: 0 }, "agent-claude-1");
+  cj = await cr.json();
+  check("CP: max_items 0 이어도 비어 있지 않으면 최소 1건 유지", cr.status === 200 && cj.kept_recent === 1 && hubC.recent.length === 1, JSON.stringify(cj));
+  const compBefore = hubC.compactedTotal;
+  cr = await postCompact({ max_age_ms: 365 * 24 * 3600 * 1000 }, "test-token-123");
+  cj = await cr.json();
+  check("CP: 지울 것 없으면 removed 0 · ws_compacted_total 불변", cr.status === 200 && cj.removed_recent === 0 && cj.removed_dlq === 0 &&
+    cj.ws_compacted_total === compBefore && hubC.compactedTotal === compBefore, JSON.stringify(cj));
+  cr = await postCompact({ max_age_ms: -5 }, "test-token-123");
+  cj = await cr.json();
+  check("CP: 음수 max_age_ms 는 무시하고 기본 TTL 사용", cr.status === 200 && cj.max_age_ms === 24 * 3600 * 1000, JSON.stringify(cj).slice(0, 200));
+  const wresC = await worker.fetch(new Request(base + "/ai/events?stats=1"), wenvC);
+  const wjC = await wresC.json();
+  check("CP-W: GET /ai/events?stats=1 → ws_compacted_total 6 · ws_dlq_count 3(누적 유지) · ws_rate_limited 0 · 기존 칸 유지", wresC.status === 200 &&
+    wjC.ws_compacted_total === 6 && wjC.ws_dlq_count === 3 && wjC.ws_rate_limited === 0 && wjC.recent === 1 && typeof wjC.ws_clients === "number" &&
+    typeof wjC.ws_unsynced === "number" && typeof wjC.ws_outbox_alarm_armed === "boolean" && wjC.last_id !== null, JSON.stringify(wjC).slice(0, 400));
 }
 
 // 11) 없는 경로

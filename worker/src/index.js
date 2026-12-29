@@ -34,10 +34,10 @@ const ALLOWED_FIELDS = [
   "4ai_round", "4ai_turn", "4ai_progress", "4ai_consensus", "4ai_reward", "4ai_agents",
 ];
 
-function json(obj, status = 200) {
+function json(obj, status = 200, extra = null) {
   return new Response(JSON.stringify(obj), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...(extra || {}) },
   });
 }
 
@@ -5967,6 +5967,12 @@ const EVENTS_OUTBOX_STORE_MAX = 110000;   // ev:outbox 저장 값 최대 글자�
 export const MAX_HLC_FUTURE_SKEW_MS = 120000;   // 기본 ±120s — 고장 난 피어 시계가 타임라인을 앞으로 밀지 못하게
 // 2026-12-30: 선택적 ws.bufferedAmount 백프레셔 가드 — 런타임이 bufferedAmount 를 안 주면 예전과 100% 같다
 export const WS_BACKPRESSURE_HIGH_WATER = 4 * 1024 * 1024;   // 4 MiB · isolate 128MB OOM(1006) 예방(env 로 조정)
+// 2026-12-30: 타이머 0개 Per-Agent Token Bucket — 경과 시간만으로 충전(hibernation 100% 보존) · 관대한 기본값(정상 다중 에이전트 트래픽은 안 걸린다)
+export const EVENTS_RATE_PER_SEC = 10;          // source 당 초당 보충 토큰(env.EVENTS_RATE_PER_SEC)
+export const EVENTS_RATE_BURST = 60;            // source 당 버킷 최대 크기(env.EVENTS_RATE_BURST)
+const EVENTS_RATE_MAX_SOURCES = 256;            // 버킷 맵 상한 — 넘으면 가장 오래된 source 부터 버린다(새 source 는 꽉 찬 버킷으로 시작)
+// 2026-12-30: DO 저장소 명시적 압축·보존 TTL(POST /ai/events/compact) — 기본 24h
+export const EVENTS_RECENT_TTL_MS = 24 * 60 * 60 * 1000;   // env.EVENTS_RECENT_TTL_MS
 const SSE_HEADERS = {
   "content-type": "text/event-stream; charset=utf-8",
   "cache-control": "no-store, no-cache, must-revalidate",
@@ -6286,6 +6292,33 @@ async function eventsDlqReplayResponse(request, env) {
   }
 }
 
+// POST /4ai/events/compact (별칭 /ai/events/compact) — DO 저장소 명시적 압축·보존 TTL (2026-12-30).
+//  인증: /ai/events/dlq/replay 와 같은 Bearer(HUB_TOKEN 관리자 또는 AI 슬롯 토큰). 없으면 401.
+//  본문(선택): {"max_age_ms"?:N, "dlq_max_age_ms"?:N, "max_items"?:N} — 빈 본문이면 기본 TTL(24h).
+//  응답: {ok:true, removed_recent, removed_dlq, kept_recent, kept_dlq, …}
+async function eventsCompactResponse(request, env) {
+  if (request.method !== "POST") return json({ ok: false, error: "use_POST" }, 405);
+  const auth = request.headers.get("authorization") || "";
+  if (!tokenOk(auth, env.HUB_TOKEN) && !agentForToken(auth, env)) {
+    return json({ ok: false, error: "unauthorized", hint: "Authorization: Bearer <HUB_TOKEN 또는 슬롯 토큰>" }, 401);
+  }
+  const raw = await request.text();
+  if (raw.length > 4096) return json({ ok: false, error: "too_large" }, 413);
+  let body = {};
+  try { body = raw ? JSON.parse(raw) : {}; } catch (_) { return json({ ok: false, error: "bad_json" }, 400); }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return json({ ok: false, error: "bad_body" }, 400);
+  const stub = eventsStub(env);
+  if (!stub) return json({ ok: false, error: "events_not_deployed",
+    hint: "Durable Object EVENTS 바인딩이 없다" }, 503);
+  try {
+    const r = await eventsDoFetch(stub, "/compact", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const js = await r.json().catch(() => null);
+    return json(js || { ok: false, error: "events_bad_response" }, r.status || 502);
+  } catch (e) {
+    return json({ ok: false, error: "events_unreachable", detail: scrubText(String((e && e.message) || e)).slice(0, 120) }, 503);
+  }
+}
+
 // ── DLQ 무결성 · HLC · 백프레셔 순수 헬퍼 (2026-12-30) ──────────────────────────────────────────
 // DLQ 항목을 통계 응답에 싣는 모양 — payload 원문은 빼고 크기·체크섬·poison 여부만(응답 작게).
 function dlqPublicView(x) {
@@ -6353,6 +6386,42 @@ export function sha256HexSync(input) {
     h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
   }
   return [h0, h1, h2, h3, h4, h5, h6, h7].map((x) => (x >>> 0).toString(16).padStart(8, "0")).join("");
+}
+
+// ── 타이머 0개 Per-Agent Token Bucket (2026-12-30) ──────────────────────────────────────────────
+//  · 순수 함수 — setInterval/setTimeout 없음. 경과 시간(now - last, 음수는 0으로 본다) × ratePerSec 만으로 토큰을 채운다.
+//  · bucket 은 { tokens, last } 또는 null/undefined(새 버킷 = burst 꽉 찬 상태). 입력을 바꾸지 않고 새 객체를 돌려준다.
+//  · 돌려주는 값: { ok, bucket: { tokens, last }, retry_after_ms }
+//      - ok:true  → cost 를 빼고 남은 토큰 · retry_after_ms = 0
+//      - ok:false → 충전분은 보존하고 부족분만 남긴다 · retry_after_ms = ceil((cost - tokens) * 1000 / ratePerSec) (최소 1ms)
+//      - ratePerSec <= 0 이면 충전이 없다 — retry_after_ms 는 null(호출자가 env 로 1 이상을 보장한다).
+export function tokenBucketTake(bucket, now, ratePerSec, burst, cost = 1) {
+  const b = Number.isFinite(Number(burst)) && Number(burst) > 0 ? Number(burst) : 1;
+  const r = Number.isFinite(Number(ratePerSec)) && Number(ratePerSec) > 0 ? Number(ratePerSec) : 0;
+  const c = Number.isFinite(Number(cost)) && Number(cost) > 0 ? Number(cost) : 1;
+  const t = Number.isFinite(Number(now)) ? Number(now) : 0;
+  let tokens;
+  if (bucket && typeof bucket === "object" && Number.isFinite(Number(bucket.tokens)) && Number.isFinite(Number(bucket.last))) {
+    tokens = Math.min(b, Math.max(0, Number(bucket.tokens)));
+    const dt = Math.max(0, t - Number(bucket.last));   // 단조 경과 시간 — 시계가 뒤로 가도 토큰이 줄지 않는다
+    tokens = Math.min(b, tokens + (dt * r) / 1000);
+  } else {
+    tokens = b;   // 새 버킷은 꽉 찬 상태
+  }
+  if (tokens >= c) return { ok: true, bucket: { tokens: tokens - c, last: t }, retry_after_ms: 0 };
+  const retry = r > 0 ? Math.max(1, Math.ceil((((c - tokens) * 1000) / r) - 1e-9)) : null;
+  return { ok: false, bucket: { tokens, last: t }, retry_after_ms: retry };
+}
+
+// 이벤트 시각(ms) — ts(초, 1e12 넘으면 ms) → at(ISO) → n(nextId = Date.now() ms 기반). 모르면 null.
+function eventTimeMsOf(e) {
+  if (!e || typeof e !== "object") return null;
+  const ts = Number(e.ts);
+  if (Number.isFinite(ts) && ts > 0) return ts > 1e12 ? ts : ts * 1000;
+  if (typeof e.at === "string" && e.at) { const p = Date.parse(e.at); if (Number.isFinite(p)) return p; }
+  const n = Number(e.n);
+  if (Number.isFinite(n) && n > 1e12) return n;
+  return null;
 }
 
 // ── 선택적 HLC 검증/비교/병합 (2026-12-30) ──────────────────────────────────────────────────────
@@ -6437,6 +6506,9 @@ export class FleetEventHub {
     this.outboxDeadmanArmed = 0;     // 이번 인스턴스에서 deadman 선알람을 건 횟수
     this.dlqReplayed = 0;            // 2026-12-30: DLQ 에서 안전 재전송(redrive)된 누적 수(ws_dlq_replayed · ev:outbox 에 저장)
     this.wsBackpressureDeferred = 0; // 2026-12-30: ws.bufferedAmount 상한 초과로 outbox 로 미룬 전송 수(ws_backpressure_deferred)
+    this.rateBuckets = new Map();      // 2026-12-30: source → { tokens, last } — 경과 시간 충전 · 타이머 0개(인스턴스 메모리, hibernation 뒤엔 꽉 찬 버킷으로 시작)
+    this.rateLimited = 0;              // 2026-12-30: 이번 인스턴스에서 429 로 거절한 publish 수(ws_rate_limited)
+    this.compactedTotal = 0;           // 2026-12-30: 압축으로 지운 항목 누적 수(ws_compacted_total · ev:outbox 에 저장)
     try {
       if (typeof WebSocketRequestResponsePair !== "undefined" && state && typeof state.setWebSocketAutoResponse === "function") {
         state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -6457,7 +6529,23 @@ export class FleetEventHub {
         try { body = JSON.parse(raw); } catch (_) { return json({ ok: false, error: "bad_json" }, 400); }
         if (!body || typeof body !== "object") return json({ ok: false, error: "bad_body" }, 400);
         const out = await this.publish(body);
-        return json(out, out && out.ok === false && Number(out.status) ? Number(out.status) : 200);
+        const st = out && out.ok === false && Number(out.status) ? Number(out.status) : 200;
+        // 2026-12-30: Token Bucket 거절 → 429 + Retry-After(초, 올림 · 최소 1).
+        if (st === 429) return json(out, 429, { "retry-after": String(Math.max(1, Math.ceil((Number(out.retry_after_ms) || 0) / 1000))) });
+        return json(out, st);
+      }
+      if (url.pathname === "/compact") {
+        // 2026-12-30: DO 저장소 명시적 압축·보존 TTL — 오래된 recent · dlq 를 지운다(누적 카운터는 그대로).
+        if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
+        const raw = await request.text();
+        if (raw.length > 4096) return json({ ok: false, error: "too_large" }, 413);
+        let body = {};
+        try { body = raw ? JSON.parse(raw) : {}; } catch (_) { return json({ ok: false, error: "bad_json" }, 400); }
+        if (!body || typeof body !== "object" || Array.isArray(body)) return json({ ok: false, error: "bad_body" }, 400);
+        let out;
+        try { out = await this.compact(body); }
+        catch (e) { return json({ ok: false, error: "compact_failed", detail: scrubText(String((e && e.message) || e)).slice(0, 120) }, 500); }
+        return json(out.body, out.status);
       }
       if (url.pathname === "/dlq/replay") {
         // 2026-12-30: DLQ 안전 재전송(redrive) — 체크섬 fail-closed · poison-pill 가드.
@@ -6490,6 +6578,8 @@ export class FleetEventHub {
           ws_dlq_poison_count: (this.dlq || []).filter((x) => x && x.poison_pill === true).length,
           ws_dlq_replayed: this.dlqReplayed || 0,
           ws_backpressure_deferred: this.wsBackpressureDeferred || 0,
+          ws_rate_limited: this.rateLimited || 0,
+          ws_compacted_total: this.compactedTotal || 0,
           recent: this.recent.length,
           last_id: this.recent.length ? this.recent[this.recent.length - 1].n : null,
           labels: [...this.clients.values()].map((c) => c.label).filter(Boolean).slice(0, 64),
@@ -6532,6 +6622,7 @@ export class FleetEventHub {
         if (Number(savedQ.dlqTotal) > this.dlqTotal) this.dlqTotal = Number(savedQ.dlqTotal) || 0;
         if (Number(savedQ.droppedSeq) > this.droppedSeq) this.droppedSeq = Number(savedQ.droppedSeq) || 0;
         if (Number(savedQ.dlqReplayed) > this.dlqReplayed) this.dlqReplayed = Number(savedQ.dlqReplayed) || 0;
+        if (Number(savedQ.compactedTotal) > this.compactedTotal) this.compactedTotal = Number(savedQ.compactedTotal) || 0;
       }
     } catch (_) { /* 저장소를 못 읽어도 실시간 푸시는 그대로 */ }
   }
@@ -6554,7 +6645,7 @@ export class FleetEventHub {
     try {
       let dlq = (this.dlq || []).slice(-this.dlqMax()).map((x) => ({ ...x }));
       const base = { outbox: (this.outbox || []).slice(-this.outboxMax()), dlqTotal: this.dlqTotal || 0,
-        dlqReplayed: this.dlqReplayed || 0, droppedSeq: this.droppedSeq || 0 };
+        dlqReplayed: this.dlqReplayed || 0, droppedSeq: this.droppedSeq || 0, compactedTotal: this.compactedTotal || 0 };
       let val = { ...base, dlq };
       // 2026-12-30: DO 저장 값 128KiB 보호 — 넘치면 가장 오래된 항목의 payload 부터 덜어 낸다(체크섬은 남아 fail-closed).
       while (JSON.stringify(val).length > EVENTS_OUTBOX_STORE_MAX) {
@@ -6695,6 +6786,85 @@ export class FleetEventHub {
     catch (_) { this.outboxAdd(e, "send_failed"); try { ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } return "failed"; }
   }
   hlcMaxFutureSkewMs() { return clampInt(this.env && this.env.MAX_HLC_FUTURE_SKEW_MS, 0, 3600000, MAX_HLC_FUTURE_SKEW_MS); }
+
+  // ── Per-Agent Token Bucket (2026-12-30) — 타이머 0개 · 관대한 기본값(초당 10 · 버스트 60) ──────────
+  ratePerSec() { return clampInt(this.env && this.env.EVENTS_RATE_PER_SEC, 1, 100000, EVENTS_RATE_PER_SEC); }
+  rateBurst() { return clampInt(this.env && this.env.EVENTS_RATE_BURST, 1, 1000000, EVENTS_RATE_BURST); }
+  rateEnabled() {
+    const v = this.env && this.env.EVENTS_RATE_ENABLED;
+    if (v === undefined || v === null) return true;
+    return !["0", "false", "off", "no"].includes(String(v).trim().toLowerCase());
+  }
+  rateSourceOf(ev) {
+    const s = ev && typeof ev.source === "string" ? ev.source.trim().slice(0, 64) : "";
+    return s || "_default";
+  }
+  //  토큰 하나를 쓴다 — 부족하면 {ok:false, retry_after_ms}. keyed by source 라 다른 source 버킷은 손대지 않는다.
+  rateTake(source, nowMs) {
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const cur = this.rateBuckets.get(source) || null;
+    const res = tokenBucketTake(cur, now, this.ratePerSec(), this.rateBurst(), 1);
+    if (this.rateBuckets.has(source)) this.rateBuckets.delete(source);
+    this.rateBuckets.set(source, res.bucket);   // FIFO 순서 갱신
+    while (this.rateBuckets.size > EVENTS_RATE_MAX_SOURCES) {
+      const oldest = this.rateBuckets.keys().next().value;
+      this.rateBuckets.delete(oldest);
+    }
+    return res;
+  }
+
+  // ── DO 저장소 명시적 압축 · 보존 TTL (2026-12-30) ──────────────────────────────────────────────
+  //  · recent: max_age_ms(기본 EVENTS_RECENT_TTL_MS = 24h) 보다 오래된 이벤트를 지운다(시각: ts(초) → at(ISO) → n(ms)).
+  //  · max_items 가 있으면 recent 를 최신 max_items 건으로 줄인다(최소 1건 — 비어 있지 않으면 0으로 만들지 않는다).
+  //  · dlq: dlq_max_age_ms(생략 시 max_age_ms) 보다 오래된 항목을 지운다. ws_dlq_count · droppedSeq · dlqReplayed 는 누적 그대로.
+  //  · 지운 수는 ws_compacted_total 에 누적(ev:outbox 에 저장). 지운 것이 없으면 저장소에 쓰지 않는다.
+  //  · dedup 고리는 recent 에서 다시 채운다(지워진 이벤트의 키는 사라진다 — ensureLoaded 와 같은 규칙).
+  async compact(args) {
+    await this.ensureLoaded();
+    const a = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+    const now = Date.now();
+    const dfltTtl = clampInt(this.env && this.env.EVENTS_RECENT_TTL_MS, 0, 365 * 24 * 3600 * 1000, EVENTS_RECENT_TTL_MS);
+    const maxAge = Number.isFinite(Number(a.max_age_ms)) && Number(a.max_age_ms) >= 0 ? Math.floor(Number(a.max_age_ms)) : dfltTtl;
+    const dlqRaw = a.dlq_max_age_ms !== undefined && a.dlq_max_age_ms !== null ? Number(a.dlq_max_age_ms) : maxAge;
+    const dlqMaxAge = Number.isFinite(dlqRaw) && dlqRaw >= 0 ? Math.floor(dlqRaw) : maxAge;
+    const cutoff = now - maxAge;
+    const dlqCutoff = now - dlqMaxAge;
+    const recentBefore = (this.recent || []).length;
+    let kept = (this.recent || []).filter((e) => {
+      const t = eventTimeMsOf(e);
+      return t === null || t >= cutoff;   // 시각을 모르는 이벤트는 지우지 않는다
+    });
+    if (a.max_items !== undefined && a.max_items !== null && a.max_items !== "") {
+      const m = clampInt(a.max_items, 1, EVENTS_KEEP, EVENTS_KEEP);
+      if (kept.length > m) kept = kept.slice(-m);
+    }
+    const removedRecent = recentBefore - kept.length;
+    this.recent = kept;
+    const dlqBefore = (this.dlq || []).length;
+    this.dlq = (this.dlq || []).filter((x) => {
+      const t = Number(x && x.dlqAt);
+      if (!Number.isFinite(t) || t <= 0) return true;
+      return t * 1000 >= dlqCutoff;
+    });
+    const removedDlq = dlqBefore - this.dlq.length;
+    const removedTotal = removedRecent + removedDlq;
+    if (removedTotal > 0) {
+      this.compactedTotal = (this.compactedTotal || 0) + removedTotal;
+      if (removedRecent > 0) {
+        this.dedup = new Map();
+        for (const e of this.recent) { const dk = dedupKeyOf(e); if (dk) this.dedupSet(dk, Number(e.n)); }
+        const st = this.state && this.state.storage;
+        if (st && typeof st.put === "function") {
+          try { await st.put("ev:state", { n: this.n, recent: this.recent }); } catch (_) { /* 저장 실패 무시 */ }
+        }
+      }
+      if (removedDlq > 0) this.outboxDirty = true;
+      try { await this.saveOutbox(); } catch (_) { /* 저장 실패는 압축 결과를 막지 않는다 */ }
+    }
+    return { status: 200, body: { ok: true, removed_recent: removedRecent, removed_dlq: removedDlq,
+      kept_recent: this.recent.length, kept_dlq: this.dlq.length,
+      max_age_ms: maxAge, dlq_max_age_ms: dlqMaxAge, ws_compacted_total: this.compactedTotal || 0 } };
+  }
 
   // 2026-12-30: 유실(DLQ 드롭)을 지금 살아 있는 소켓에 즉시 알린다 — 침묵 대신 명시적 gap 마커.
   //  · wake 소켓 → JSON 1줄 {"type":"gap","oldest_seq":<recent 최고령 seq>,"reason":"…"}
@@ -7040,10 +7210,20 @@ export class FleetEventHub {
       }
       src = { ...ev, hlc: v.hlc };
     }
+    const isReplay = !!(opts && opts.replay === true);
+    // 2026-12-30: Per-Agent Token Bucket — keyed by source(없으면 "_default"). 한 source 가 버킷을 비우면 그 source 만 429,
+    //   다른 source 는 그대로다. 타이머 없이 경과 시간만으로 충전(hibernation 100% 보존). 관리자 DLQ 재전송(replay)은 건너뛴다.
+    const rsource = this.rateSourceOf(src);
+    if (this.rateEnabled() && !isReplay) {
+      const tk = this.rateTake(rsource, Date.now());
+      if (!tk.ok) {
+        this.rateLimited = (this.rateLimited || 0) + 1;
+        return { ok: false, error: "rate_limited", status: 429, source: rsource, retry_after_ms: tk.retry_after_ms };
+      }
+    }
     // 2026-12-30: 선택적 멱등성 — 이미 접은 (source, idempotency_key) 면 아무것도 하지 않고 원래 n 을 돌려준다.
     //   opts.replay(DLQ 재전송)는 이미 dedup 고리에 있는 원래 키를 그대로 다시 내보내야 하므로 이 검사만 건넌다.
     const dk = dedupKeyOf(src);
-    const isReplay = !!(opts && opts.replay === true);
     if (dk && this.dedup.has(dk) && !isReplay) {
       this.dedupHits = (this.dedupHits || 0) + 1;
       return { ok: true, duplicate: true, n: this.dedup.get(dk), clients: this.clients.size, ws: this.wsSocketInfo().length };
@@ -8709,6 +8889,7 @@ async function route(request, env, ctx, traceparent) {
     if (path === "/4ai/events" || path === "/events") return eventsResponse(request, env, ctx);
     if (path === "/4ai/events/ws" || path === "/events/ws") return eventsWsResponse(request, env);
     if (path === "/4ai/events/dlq/replay" || path === "/events/dlq/replay") return eventsDlqReplayResponse(request, env);
+    if (path === "/4ai/events/compact" || path === "/events/compact") return eventsCompactResponse(request, env);
     if (path === "/4ai/pair") {
       if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
       return handlePair(request, env);
