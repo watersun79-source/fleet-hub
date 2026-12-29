@@ -5959,6 +5959,14 @@ const EVENTS_OUTBOX_DEADMAN_MS = 30000;   // alarm() 진입 직후 deadman 선�
 // 2026-12-30: 선택적 publish 멱등성(dedup) — (source, idempotency_key) → seq 고리. opt-in · 하위 호환 100%.
 const EVENTS_DEDUP_MAX = 128;             // (source:idempotency_key) → n 고리 상한(FIFO eviction)
 const EVENTS_DEDUP_KEY_MAX = 128;         // 정규화한 dedupKey 최대 길이(문자)
+// 2026-12-30: DLQ 무결성 체크섬(SHA-256) · Poison-Pill · 안전 재전송(redrive) — opt-in · 하위 호환 100%.
+const EVENTS_DLQ_REPLAY_MAX = 20;         // 한 번에 재전송할 수 있는 DLQ 항목 상한(일괄 redrive)
+const EVENTS_DLQ_PAYLOAD_MAX = 8192;      // DLQ 항목에 보관하는 payload(정규 JSON 글자수) 상한 — DO 저장 128KiB 보호
+const EVENTS_OUTBOX_STORE_MAX = 110000;   // ev:outbox 저장 값 최대 글자수 — 넘치면 오래된 payload 부터 덜어 낸다(체크섬은 남아 fail-closed)
+// 2026-12-30: 선택적 HLC(Hybrid Logical Clock) 검증 · 미래 편차 가드 — opt-in(hlc 없는 이벤트는 예전과 100% 같다)
+export const MAX_HLC_FUTURE_SKEW_MS = 120000;   // 기본 ±120s — 고장 난 피어 시계가 타임라인을 앞으로 밀지 못하게
+// 2026-12-30: 선택적 ws.bufferedAmount 백프레셔 가드 — 런타임이 bufferedAmount 를 안 주면 예전과 100% 같다
+export const WS_BACKPRESSURE_HIGH_WATER = 4 * 1024 * 1024;   // 4 MiB · isolate 128MB OOM(1006) 예방(env 로 조정)
 const SSE_HEADERS = {
   "content-type": "text/event-stream; charset=utf-8",
   "cache-control": "no-store, no-cache, must-revalidate",
@@ -6251,6 +6259,138 @@ async function eventsWsResponse(request, env) {
   return stub.fetch(out);
 }
 
+// POST /4ai/events/dlq/replay (별칭 /ai/events/dlq/replay) — DLQ 안전 재전송(redrive) (2026-12-30).
+//  인증: 다른 쓰기 끝점과 같은 Bearer 토큰(HUB_TOKEN 관리자 또는 AI 슬롯 토큰 중 하나). 없으면 401.
+//  본문: {"id":"<seq 또는 이벤트 id>"} 단건 · {"all":true, "max"?:N} 일괄(상한 기본 20) · {"allow_poison":true} 로 poison-pill 해제.
+//  응답: 200 재전송 결과 · 404 dlq_entry_not_found · 409 poison_pill · 422 corrupt_dlq_entry(체크섬 불일치 — fail-closed).
+async function eventsDlqReplayResponse(request, env) {
+  if (request.method !== "POST") return json({ ok: false, error: "use_POST" }, 405);
+  const auth = request.headers.get("authorization") || "";
+  if (!tokenOk(auth, env.HUB_TOKEN) && !agentForToken(auth, env)) {
+    return json({ ok: false, error: "unauthorized", hint: "Authorization: Bearer <HUB_TOKEN 또는 슬롯 토큰>" }, 401);
+  }
+  const raw = await request.text();
+  if (raw.length > 4096) return json({ ok: false, error: "too_large" }, 413);
+  let body = {};
+  try { body = raw ? JSON.parse(raw) : {}; } catch (_) { return json({ ok: false, error: "bad_json" }, 400); }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return json({ ok: false, error: "bad_body" }, 400);
+  const stub = eventsStub(env);
+  if (!stub) return json({ ok: false, error: "events_not_deployed",
+    hint: "Durable Object EVENTS 바인딩이 없다" }, 503);
+  try {
+    const r = await eventsDoFetch(stub, "/dlq/replay", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const js = await r.json().catch(() => null);
+    return json(js || { ok: false, error: "events_bad_response" }, r.status || 502);
+  } catch (e) {
+    return json({ ok: false, error: "events_unreachable", detail: scrubText(String((e && e.message) || e)).slice(0, 120) }, 503);
+  }
+}
+
+// ── DLQ 무결성 · HLC · 백프레셔 순수 헬퍼 (2026-12-30) ──────────────────────────────────────────
+// DLQ 항목을 통계 응답에 싣는 모양 — payload 원문은 빼고 크기·체크섬·poison 여부만(응답 작게).
+function dlqPublicView(x) {
+  const o = { seq: x.seq, kind: x.kind, at: x.at, attempts: x.attempts, reason: x.reason, dlqAt: x.dlqAt,
+    payload_checksum: typeof x.payload_checksum === "string" ? x.payload_checksum : null, poison_pill: x.poison_pill === true,
+    payload_bytes: typeof x.payload_bytes === "number" ? x.payload_bytes : null };
+  if (x.id !== undefined) o.id = x.id;
+  if (x.idempotency_key !== undefined) o.idempotency_key = x.idempotency_key;
+  return o;
+}
+
+// 결정적 JSON — 객체 키를 정렬해 같은 payload 는 언제나 같은 글자열(체크섬 기준).
+export function canonicalJson(v) {
+  if (v === undefined || typeof v === "function" || typeof v === "symbol") return "null";
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return "[" + v.map((x) => (x === undefined ? "null" : canonicalJson(x))).join(",") + "]";
+  const keys = Object.keys(v).filter((k) => v[k] !== undefined && typeof v[k] !== "function" && typeof v[k] !== "symbol").sort();
+  return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(v[k])).join(",") + "}";
+}
+
+// 동기 SHA-256(hex) — dlqPush 가 동기라 crypto.subtle(비동기) 대신 순수 JS 로 둔다(DO·워커·노드 모두 동일).
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+export function sha256HexSync(input) {
+  const bytes = typeof input === "string" ? new TextEncoder().encode(input)
+    : input instanceof Uint8Array ? input : new Uint8Array(input || 0);
+  const len = bytes.length;
+  const paddedLen = Math.ceil((len + 9) / 64) * 64;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(bytes);
+  buf[len] = 0x80;
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(paddedLen - 8, Math.floor(len / 0x20000000));   // 비트 길이 상위 32비트(len*8 / 2^32)
+  dv.setUint32(paddedLen - 4, (len << 3) >>> 0);
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4);
+    for (let i = 16; i < 64; i++) {
+      const x = w[i - 15], y = w[i - 2];
+      const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+      const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((x) => (x >>> 0).toString(16).padStart(8, "0")).join("");
+}
+
+// ── 선택적 HLC 검증/비교/병합 (2026-12-30) ──────────────────────────────────────────────────────
+//  모양: { physical: 정수 >= 0 (ms), logical: 정수 >= 0, node_id?: 문자열 <= 64 }
+//  · physical 이 now + maxSkewMs(기본 120000ms) 보다 미래면 hlc_future_skew 로 거부.
+//  · 순수 함수 — 시험·하위 모듈에서 그대로 쓴다.
+export function validateHlc(hlc, nowMs = Date.now(), maxSkewMs = MAX_HLC_FUTURE_SKEW_MS) {
+  if (!hlc || typeof hlc !== "object" || Array.isArray(hlc)) return { ok: false, error: "hlc_invalid" };
+  const p = hlc.physical, l = hlc.logical;
+  if (typeof p !== "number" || !Number.isInteger(p) || p < 0) return { ok: false, error: "hlc_invalid" };
+  if (typeof l !== "number" || !Number.isInteger(l) || l < 0) return { ok: false, error: "hlc_invalid" };
+  if (hlc.node_id !== undefined && typeof hlc.node_id !== "string") return { ok: false, error: "hlc_invalid" };
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const skew = Number.isFinite(Number(maxSkewMs)) ? Math.max(0, Number(maxSkewMs)) : MAX_HLC_FUTURE_SKEW_MS;
+  if (p > now + skew) return { ok: false, error: "hlc_future_skew", physical: p, now, max_future_skew_ms: skew };
+  const out = { physical: p, logical: l };
+  if (hlc.node_id !== undefined) out.node_id = hlc.node_id.slice(0, 64);
+  return { ok: true, hlc: out };
+}
+//  사전식 비교: physical → logical → node_id(없으면 ""). -1/0/1.
+export function hlcCompare(a, b) {
+  const ap = a && Number.isFinite(a.physical) ? a.physical : -1, bp = b && Number.isFinite(b.physical) ? b.physical : -1;
+  if (ap !== bp) return ap < bp ? -1 : 1;
+  const al = a && Number.isFinite(a.logical) ? a.logical : -1, bl = b && Number.isFinite(b.logical) ? b.logical : -1;
+  if (al !== bl) return al < bl ? -1 : 1;
+  const an = a && typeof a.node_id === "string" ? a.node_id : "";
+  const bn = b && typeof b.node_id === "string" ? b.node_id : "";
+  return an < bn ? -1 : an > bn ? 1 : 0;
+}
+//  두 HLC 의 최댓값(사전식 최대) — 교환·결합·멱등(max). 더 큰 쪽을 새 객체로 돌려준다.
+export function hlcMerge(a, b) {
+  const pick = hlcCompare(a, b) >= 0 ? a : b;
+  const out = { physical: pick && Number.isFinite(pick.physical) ? pick.physical : 0,
+    logical: pick && Number.isFinite(pick.logical) ? pick.logical : 0 };
+  if (pick && typeof pick.node_id === "string") out.node_id = pick.node_id;
+  return out;
+}
+
 // ── FleetEventHub — 연결을 들고 있는 Durable Object 하나(이름 "main") ──
 // 2026-12-23: WebSocket Hibernation 경로(/ws)를 더했다. SSE(/stream)는 한 글자도 그대로다.
 //  · SSE 연결은 응답이 열려 있는 동안 DO 가 깨어 있어야 해서 24시간 duration 과금(11,000/13,000 GB-s).
@@ -6295,6 +6435,8 @@ export class FleetEventHub {
     this.outboxAlarmAtMs = null;
     this.outboxAlarmRuns = 0;        // 이번 인스턴스에서 alarm() 이 불린 횟수
     this.outboxDeadmanArmed = 0;     // 이번 인스턴스에서 deadman 선알람을 건 횟수
+    this.dlqReplayed = 0;            // 2026-12-30: DLQ 에서 안전 재전송(redrive)된 누적 수(ws_dlq_replayed · ev:outbox 에 저장)
+    this.wsBackpressureDeferred = 0; // 2026-12-30: ws.bufferedAmount 상한 초과로 outbox 로 미룬 전송 수(ws_backpressure_deferred)
     try {
       if (typeof WebSocketRequestResponsePair !== "undefined" && state && typeof state.setWebSocketAutoResponse === "function") {
         state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -6314,7 +6456,21 @@ export class FleetEventHub {
         let body = null;
         try { body = JSON.parse(raw); } catch (_) { return json({ ok: false, error: "bad_json" }, 400); }
         if (!body || typeof body !== "object") return json({ ok: false, error: "bad_body" }, 400);
-        return json(await this.publish(body));
+        const out = await this.publish(body);
+        return json(out, out && out.ok === false && Number(out.status) ? Number(out.status) : 200);
+      }
+      if (url.pathname === "/dlq/replay") {
+        // 2026-12-30: DLQ 안전 재전송(redrive) — 체크섬 fail-closed · poison-pill 가드.
+        if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
+        const raw = await request.text();
+        if (raw.length > 4096) return json({ ok: false, error: "too_large" }, 413);
+        let body = {};
+        try { body = raw ? JSON.parse(raw) : {}; } catch (_) { return json({ ok: false, error: "bad_json" }, 400); }
+        if (!body || typeof body !== "object" || Array.isArray(body)) return json({ ok: false, error: "bad_body" }, 400);
+        let out;
+        try { out = await this.replayDlq(body); }
+        catch (e) { return json({ ok: false, error: "dlq_replay_failed", detail: scrubText(String((e && e.message) || e)).slice(0, 120) }, 500); }
+        return json(out.body, out.status);
       }
       if (url.pathname === "/stats") {
         await this.ensureLoaded();
@@ -6330,7 +6486,10 @@ export class FleetEventHub {
           ws_acked_seq: Object.fromEntries(ws.filter((x) => x.label && x.ackedSeq > 0).map((x) => [x.label, x.ackedSeq])),
           ws_outbox_pending: (this.outbox || []).length, ws_outbox_retried: this.outboxRetried || 0,
           ws_outbox_alarm_armed: alarmAt !== null,
-          ws_dlq_count: this.dlqTotal || 0, ws_dlq: (this.dlq || []).slice(-5),
+          ws_dlq_count: this.dlqTotal || 0, ws_dlq: (this.dlq || []).slice(-5).map(dlqPublicView),
+          ws_dlq_poison_count: (this.dlq || []).filter((x) => x && x.poison_pill === true).length,
+          ws_dlq_replayed: this.dlqReplayed || 0,
+          ws_backpressure_deferred: this.wsBackpressureDeferred || 0,
           recent: this.recent.length,
           last_id: this.recent.length ? this.recent[this.recent.length - 1].n : null,
           labels: [...this.clients.values()].map((c) => c.label).filter(Boolean).slice(0, 64),
@@ -6372,6 +6531,7 @@ export class FleetEventHub {
         }
         if (Number(savedQ.dlqTotal) > this.dlqTotal) this.dlqTotal = Number(savedQ.dlqTotal) || 0;
         if (Number(savedQ.droppedSeq) > this.droppedSeq) this.droppedSeq = Number(savedQ.droppedSeq) || 0;
+        if (Number(savedQ.dlqReplayed) > this.dlqReplayed) this.dlqReplayed = Number(savedQ.dlqReplayed) || 0;
       }
     } catch (_) { /* 저장소를 못 읽어도 실시간 푸시는 그대로 */ }
   }
@@ -6392,23 +6552,149 @@ export class FleetEventHub {
     const st = this.state && this.state.storage;
     if (!st || typeof st.put !== "function") return;
     try {
-      await st.put("ev:outbox", { outbox: (this.outbox || []).slice(-this.outboxMax()), dlq: (this.dlq || []).slice(-this.dlqMax()),
-        dlqTotal: this.dlqTotal || 0, droppedSeq: this.droppedSeq || 0 });
+      let dlq = (this.dlq || []).slice(-this.dlqMax()).map((x) => ({ ...x }));
+      const base = { outbox: (this.outbox || []).slice(-this.outboxMax()), dlqTotal: this.dlqTotal || 0,
+        dlqReplayed: this.dlqReplayed || 0, droppedSeq: this.droppedSeq || 0 };
+      let val = { ...base, dlq };
+      // 2026-12-30: DO 저장 값 128KiB 보호 — 넘치면 가장 오래된 항목의 payload 부터 덜어 낸다(체크섬은 남아 fail-closed).
+      while (JSON.stringify(val).length > EVENTS_OUTBOX_STORE_MAX) {
+        const i = dlq.findIndex((x) => x && x.payload !== undefined);
+        if (i >= 0) { dlq = dlq.map((x, j) => { if (j !== i) return x; const { payload, ...rest } = x; return rest; }); val = { ...base, dlq }; }
+        else if (dlq.length > 1) { dlq = dlq.slice(1); val = { ...base, dlq }; }
+        else break;
+      }
+      await st.put("ev:outbox", val);
     } catch (_) { /* 저장 실패는 푸시를 막지 않는다 */ }
   }
 
   dlqPush(entry, reason) {
-    this.dlq.push({ seq: entry.seq, kind: entry.kind || "event", at: entry.at || null, attempts: entry.attempts || 0,
-      reason: reason || "max_attempts", dlqAt: nowSec() });
+    const seq = Number(entry && entry.seq) || 0;
+    const rsn = reason || "max_attempts";
+    // 2026-12-30: payload — 이벤트 본문(n 제외)을 DLQ 항목에 함께 보관한다(재전송 · SHA-256 무결성 검증용).
+    //   본문은 항상 recent 에서 찾는다(entry.payload 가 직접 들어온 시험·확장 경로도 받는다).
+    let payload = null;
+    try {
+      const src = entry && entry.payload && typeof entry.payload === "object" && !Array.isArray(entry.payload)
+        ? entry.payload : (this.recent || []).find((x) => Number(x.n) === seq);
+      if (src) {
+        const clone = {};
+        for (const [k, v] of Object.entries(src)) if (k !== "n" && v !== undefined) clone[k] = v;
+        payload = clone;
+      }
+    } catch (_) { payload = null; }
+    let checksum = null, canonLen = 0;
+    try {
+      if (payload) { const cj = canonicalJson(payload); canonLen = cj.length; if (canonLen <= EVENTS_DLQ_PAYLOAD_MAX) checksum = sha256HexSync(cj); }
+    } catch (_) { checksum = null; }
+    if (!checksum) payload = null;   // 너무 크거나 깨진 본문은 싣지 않는다 — 재전송 때 fail-closed(corrupt)
+    // poison-pill: 파싱 불가/깨진 본문 · 재시도 소진(max_attempts) · 명시적 fatal.
+    const fatalReason = rsn === "max_attempts" || rsn === "fatal" || rsn === "poison" || rsn === "corrupt";
+    const explicitPoison = !!(entry && (entry.poison_pill === true || entry.fatal === true));
+    const poison = !payload || !checksum || fatalReason || explicitPoison;
+    const rec = { seq, kind: (entry && entry.kind) || "event", at: (entry && entry.at) || null, attempts: (entry && entry.attempts) || 0,
+      reason: rsn, dlqAt: nowSec(), payload_checksum: checksum, payload_bytes: checksum ? canonLen : null, poison_pill: poison };
+    if (payload) rec.payload = payload;
+    if (payload && typeof payload.idempotency_key === "string") rec.idempotency_key = payload.idempotency_key.slice(0, EVENTS_DEDUP_KEY_MAX);
+    if (payload && payload.id !== undefined && payload.id !== null) rec.id = String(payload.id).slice(0, 64);
+    this.dlq.push(rec);
     while (this.dlq.length > this.dlqMax()) this.dlq.shift();
     this.dlqTotal = (this.dlqTotal || 0) + 1;
     // 2026-12-30: 유실 워터마크 — 이 seq 이후를 못 받은 클라이언트는 sync 응답에서 gap:true 를 받는다.
-    const seq = Number(entry.seq) || 0;
     if (seq > (this.droppedSeq || 0)) this.droppedSeq = seq;
     this.outboxDirty = true;
     // 2026-12-30: 침묵 유실 방지 — 지금 살아 있는 소켓에 명시적 gap 프레임(outbox_full · evicted · max_attempts).
-    try { this.notifyGap(seq, reason || "max_attempts"); } catch (_) { /* 알림 실패가 DLQ 기록을 막지 않는다 */ }
+    try { this.notifyGap(seq, rsn); } catch (_) { /* 알림 실패가 DLQ 기록을 막지 않는다 */ }
   }
+
+  // ── DLQ 안전 재전송(redrive) · 무결성 검증 (2026-12-30) ──────────────────────────────────────────
+  //  · fail-closed: payload 원문 + payload_checksum(SHA-256) 을 다시 계산해 다르면 재전송하지 않는다(422 corrupt_dlq_entry).
+  //  · poison_pill 항목은 allow_poison:true 를 명시해야만 재전송한다.
+  //  · 재전송은 새 seq 로 publish(replay) — 원래 idempotency_key 를 그대로 실어 보내고 dedup 고리에는 새 seq 로 남긴다.
+  //  · 받는 곳이 없거나 전송 실패면 outbox 에 alarmTries 0 으로 다시 넣고 조건부 알람을 무장한다.
+  dlqIntegrity(entry) {
+    try {
+      if (!entry || !entry.payload || typeof entry.payload !== "object" || Array.isArray(entry.payload)) return { ok: false, reason: "payload_missing" };
+      if (typeof entry.payload_checksum !== "string" || !/^[0-9a-f]{64}$/.test(entry.payload_checksum)) return { ok: false, reason: "checksum_missing" };
+      if (sha256HexSync(canonicalJson(entry.payload)) !== entry.payload_checksum) return { ok: false, reason: "checksum_mismatch" };
+      return { ok: true };
+    } catch (_) { return { ok: false, reason: "verify_error" }; }
+  }
+  async redriveEntry(entry) {
+    const out = await this.publish(entry.payload, { replay: true });
+    if (!out || out.ok === false) return { ok: false, error: (out && out.error) || "replay_failed" };
+    const newSeq = out.id !== undefined ? out.id : out.n;
+    this.dlq = (this.dlq || []).filter((x) => x !== entry);
+    // 받는 곳이 하나도 없으면 outbox 에 다시 넣는다(재연결 때 전달 · 조건부 알람 무장).
+    const hasOutboxItem = (this.outbox || []).some((x) => x.seq === newSeq);
+    if (!hasOutboxItem && this.outboxReceivers() === 0 && newSeq !== undefined) {
+      const e = this.recent.find((x) => Number(x.n) === Number(newSeq));
+      if (e) this.outboxAdd(e, "replay_pending");
+    }
+    for (const x of this.outbox || []) if (x.seq === newSeq) { x.alarmTries = 0; x.attempts = 0; this.outboxDirty = true; }
+    this.dlqReplayed = (this.dlqReplayed || 0) + 1;
+    this.outboxDirty = true;
+    try { await this.saveOutbox(); } catch (_) { /* 저장 실패는 응답을 막지 않는다 */ }
+    if (this.outbox && this.outbox.length) { try { await this.armOutboxAlarm(); } catch (_) { /* 알람 없음 */ } }
+    return { ok: true, seq: entry.seq, new_seq: newSeq, poison_pill: entry.poison_pill === true,
+      idempotency_key: entry.payload && typeof entry.payload.idempotency_key === "string" ? entry.payload.idempotency_key : null };
+  }
+  async replayDlq(args) {
+    await this.ensureLoaded();
+    const a = args && typeof args === "object" ? args : {};
+    const allowPoison = a.allow_poison === true;
+    const maxN = clampInt(a.max !== undefined ? a.max : a.limit, 1, 200,
+      clampInt(this.env && this.env.EVENTS_DLQ_REPLAY_MAX, 1, 200, EVENTS_DLQ_REPLAY_MAX));
+    if (a.all === true) {
+      const replayed = [], skipped = [];
+      let count = 0;
+      for (const entry of (this.dlq || []).slice()) {
+        if (!(this.dlq || []).includes(entry)) continue;
+        if (count >= maxN) { skipped.push({ seq: entry.seq, reason: "cap_reached" }); continue; }
+        const integ = this.dlqIntegrity(entry);
+        if (!integ.ok) { skipped.push({ seq: entry.seq, reason: "corrupt_dlq_entry", detail: integ.reason }); continue; }
+        if (entry.poison_pill === true && !allowPoison) { skipped.push({ seq: entry.seq, reason: "poison_pill" }); continue; }
+        const rp = await this.redriveEntry(entry);
+        if (rp.ok) { replayed.push(rp); count++; } else skipped.push({ seq: entry.seq, reason: rp.error || "replay_failed" });
+      }
+      return { status: 200, body: { ok: true, all: true, cap: maxN, allow_poison: allowPoison, replayed, skipped,
+        dlq_remaining: (this.dlq || []).length, ws_dlq_replayed: this.dlqReplayed || 0 } };
+    }
+    const idRaw = a.id !== undefined ? a.id : a.seq;
+    if (idRaw === undefined || idRaw === null || String(idRaw).trim() === "") {
+      return { status: 400, body: { ok: false, error: "id_required", hint: '{"id":"<seq>"} 또는 {"all":true}' } };
+    }
+    const id = String(idRaw).trim();
+    const entry = (this.dlq || []).find((x) => x && (String(x.seq) === id || (x.id !== undefined && String(x.id) === id)));
+    if (!entry) return { status: 404, body: { ok: false, error: "dlq_entry_not_found", id } };
+    const integ = this.dlqIntegrity(entry);
+    if (!integ.ok) return { status: 422, body: { ok: false, error: "corrupt_dlq_entry", id, seq: entry.seq, detail: integ.reason } };
+    if (entry.poison_pill === true && !allowPoison) {
+      return { status: 409, body: { ok: false, error: "poison_pill", seq: entry.seq,
+        hint: "poison_pill 항목은 {\"allow_poison\":true} 를 명시해야 재전송한다." } };
+    }
+    const rp = await this.redriveEntry(entry);
+    if (!rp.ok) return { status: 500, body: { ok: false, error: rp.error || "replay_failed", seq: entry.seq } };
+    return { status: 200, body: { ok: true, replayed: rp, dlq_remaining: (this.dlq || []).length, ws_dlq_replayed: this.dlqReplayed || 0 } };
+  }
+
+  // ── 선택적 ws.bufferedAmount 백프레셔 가드 (2026-12-30) ────────────────────────────────────────
+  wsBackpressureHighWater() { return clampInt(this.env && this.env.WS_BACKPRESSURE_HIGH_WATER, 1, 64 * 1024 * 1024, WS_BACKPRESSURE_HIGH_WATER); }
+  wsBufferedOver(ws) {
+    try { return !!ws && typeof ws.bufferedAmount === "number" && ws.bufferedAmount > this.wsBackpressureHighWater(); }
+    catch (_) { return false; }
+  }
+  //  bufferedAmount 가 숫자이고 상한을 넘은 피어는 지금 보내지 않고 outbox 로 미룬다(소켓은 닫지 않는다).
+  //  bufferedAmount 가 없는(undefined) 런타임·목은 예전과 100% 같다.
+  wsSend(ws, text, e) {
+    if (this.wsBufferedOver(ws)) {
+      this.wsBackpressureDeferred = (this.wsBackpressureDeferred || 0) + 1;
+      this.outboxAdd(e, "backpressure");
+      return "deferred";
+    }
+    try { ws.send(text); return "sent"; }
+    catch (_) { this.outboxAdd(e, "send_failed"); try { ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } return "failed"; }
+  }
+  hlcMaxFutureSkewMs() { return clampInt(this.env && this.env.MAX_HLC_FUTURE_SKEW_MS, 0, 3600000, MAX_HLC_FUTURE_SKEW_MS); }
 
   // 2026-12-30: 유실(DLQ 드롭)을 지금 살아 있는 소켓에 즉시 알린다 — 침묵 대신 명시적 gap 마커.
   //  · wake 소켓 → JSON 1줄 {"type":"gap","oldest_seq":<recent 최고령 seq>,"reason":"…"}
@@ -6436,7 +6722,7 @@ export class FleetEventHub {
     const seq = Number(e.n);
     if ((this.outbox || []).some((x) => x.seq === seq)) return null;   // 같은 이벤트는 한 번만 적재
     const kind = typeof e.type === "string" && e.type ? e.type : (typeof e.event === "string" && e.event ? e.event : "event");
-    const entry = { seq, kind, at: wakeAt(e), attempts: 0, firstAt: nowSec(), reason: reason || "send_failed" };
+    const entry = { seq, kind, at: wakeAt(e), attempts: 0, alarmTries: 0, firstAt: nowSec(), reason: reason || "send_failed" };
     if (this.outbox.length >= this.outboxMax()) {
       const old = this.outbox.shift();
       if (old) this.dlqPush(old, "outbox_full");   // 상한 넘침 — 가장 오래된 것부터 DLQ(조용히 버리지 않는다)
@@ -6548,11 +6834,13 @@ export class FleetEventHub {
       }
       const ws = this.wsSocketInfo().filter((x) => x.synced !== false && !(typeof x.ws.readyState === "number" && x.ws.readyState !== 1));
       const hasSse = this.clients.size > 0;
-      let ok = 0;
+      let ok = 0, deferred = 0;
       if (ws.length || hasSse) {
         const text = renderSse(e);
         const wakeText = wakeLine(e);
         for (const x of ws) {
+          // 2026-12-30: 백프레셔 상한을 넘은 피어는 시도하지 않고 미룬다(시도 횟수를 늘리지 않는다).
+          if (this.wsBufferedOver(x.ws)) { deferred++; this.wsBackpressureDeferred = (this.wsBackpressureDeferred || 0) + 1; continue; }
           try { x.ws.send(x.wake ? wakeText : text); ok++; }
           catch (_) { try { x.ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
         }
@@ -6565,6 +6853,7 @@ export class FleetEventHub {
         delivered++;
         continue;
       }
+      if (deferred > 0 && !hasSse) continue;   // 백프레셔로 미룸 — 실패로 세지 않고 outbox 에 둔다(알람이 다시 시도)
       if (ws.length || hasSse) {
         // 받을 곳은 있는데 전부 실패 — 시도 횟수를 늘리고 상한을 넘으면 DLQ.
         const cur = this.outbox.find((x) => x.seq === item.seq);
@@ -6738,18 +7027,31 @@ export class FleetEventHub {
     }
   }
 
-  async publish(ev) {
+  async publish(ev, opts) {
     await this.ensureLoaded();
+    // 2026-12-30: 선택적 HLC — hlc 가 실린 이벤트만 모양·미래 편차를 검증한다. 없으면 예전과 100% 같다.
+    let src = ev;
+    if (ev && typeof ev === "object" && ev.hlc !== undefined && ev.hlc !== null) {
+      const v = validateHlc(ev.hlc, Date.now(), this.hlcMaxFutureSkewMs());
+      if (!v.ok) {
+        const bad = { ok: false, error: v.error, status: 400 };
+        if (v.error === "hlc_future_skew") { bad.physical = v.physical; bad.now = v.now; bad.max_future_skew_ms = v.max_future_skew_ms; }
+        return bad;
+      }
+      src = { ...ev, hlc: v.hlc };
+    }
     // 2026-12-30: 선택적 멱등성 — 이미 접은 (source, idempotency_key) 면 아무것도 하지 않고 원래 n 을 돌려준다.
-    const dk = dedupKeyOf(ev);
-    if (dk && this.dedup.has(dk)) {
+    //   opts.replay(DLQ 재전송)는 이미 dedup 고리에 있는 원래 키를 그대로 다시 내보내야 하므로 이 검사만 건넌다.
+    const dk = dedupKeyOf(src);
+    const isReplay = !!(opts && opts.replay === true);
+    if (dk && this.dedup.has(dk) && !isReplay) {
       this.dedupHits = (this.dedupHits || 0) + 1;
       return { ok: true, duplicate: true, n: this.dedup.get(dk), clients: this.clients.size, ws: this.wsSocketInfo().length };
     }
     // 2026-12-29: 새 이벤트를 보내기 전에 Outbox 에 밀린 실패분을 살아 있는 소켓에 먼저 다시 보낸다(순서 유지).
-    if (this.outbox && this.outbox.length) { try { await this.retryOutbox(); } catch (_) { /* 재시도 실패는 이번 publish 를 막지 않는다 */ } }
+    if (!isReplay && this.outbox && this.outbox.length) { try { await this.retryOutbox(); } catch (_) { /* 재시도 실패는 이번 publish 를 막지 않는다 */ } }
     const n = this.nextId();
-    const e = { ...ev, n };
+    const e = { ...src, n };
     this.recent.push(e);
     while (this.recent.length > EVENTS_KEEP) this.recent.shift();
     if (dk) this.dedupSet(dk, n);
@@ -6761,12 +7063,11 @@ export class FleetEventHub {
       if (x.wake) {
         // 2026-12-29: wake 소켓은 기본으로 burst 묶음(debounce). ?debounce=0|false · a.debounce=false 만 즉시.
         if (x.debounce) { this.queueWake(x.ws, e); continue; }
-        try { x.ws.send(wakeText ??= wakeLine(e)); }
-        catch (_) { this.outboxAdd(e, "send_failed"); try { x.ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
+        // 2026-12-30: ws.bufferedAmount 백프레셔 가드 — 넘친 피어는 outbox 로 미룬다(소켓 유지).
+        this.wsSend(x.ws, wakeText ??= wakeLine(e), e);
         continue;
       }
-      try { x.ws.send(text); }
-      catch (_) { this.outboxAdd(e, "send_failed"); try { x.ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
+      this.wsSend(x.ws, text, e);
     }
     for (const c of [...this.clients.values()]) c.send(text);
     const st = this.state && this.state.storage;
@@ -6820,10 +7121,10 @@ export class FleetEventHub {
     try {
       if (typeof ws.readyState === "number" && ws.readyState !== 1) throw new Error("not_open");
       // 1건이면 예전과 같은 모양 그대로 — count>1 일 때만 count · first_seq 를 더한다.
-      if (b.count > 1) {
-        this.wsDebounced = (this.wsDebounced || 0) + (b.count - 1);
-        ws.send(wakeBurstLine(b.last, b.count, b.first.n));
-      } else ws.send(wakeLine(b.last));
+      const outText = b.count > 1 ? wakeBurstLine(b.last, b.count, b.first.n) : wakeLine(b.last);
+      if (b.count > 1) this.wsDebounced = (this.wsDebounced || 0) + (b.count - 1);
+      // 2026-12-30: 백프레셔 상한을 넘은 피어면 지금 보내지 않고 outbox 로 미룬다(소켓은 유지).
+      this.wsSend(ws, outText, b.last);
     } catch (_) { this.outboxAdd(b.last, "send_failed"); try { ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
     try { if (typeof done === "function") done(); } catch (_) { /* 없음 */ }
   }
@@ -6992,6 +7293,8 @@ function wakeLine(e) {
     out.trace_id = e.trace_id;
     if (typeof e.traceparent === "string" && e.traceparent) out.traceparent = e.traceparent;
   }
+  // 2026-12-30: 검증된 HLC 가 실린 이벤트에만 덧붙인다(opt-in — 없으면 예전 모양 그대로).
+  if (e.hlc && typeof e.hlc === "object") out.hlc = e.hlc;
   return JSON.stringify(out);
 }
 // 디바운스로 묶인 wake 1줄 — 최신 seq/kind/at + 묶은 건수 count + 처음 seq first_seq(2건 이상일 때만).
@@ -7003,6 +7306,7 @@ function wakeBurstLine(e, count, firstSeq) {
     out.trace_id = e.trace_id;
     if (typeof e.traceparent === "string" && e.traceparent) out.traceparent = e.traceparent;
   }
+  if (e.hlc && typeof e.hlc === "object") out.hlc = e.hlc;
   return JSON.stringify(out);
 }
 // ?mode=wake 첫 마디 — SSE hello 글 대신 같은 내용의 JSON 1줄(+ latest = 마지막 seq).
@@ -8404,6 +8708,7 @@ async function route(request, env, ctx, traceparent) {
     // T29 실시간 푸시 — text/event-stream. 첫 마디에 지금 rev, 쓰기마다 event: update.
     if (path === "/4ai/events" || path === "/events") return eventsResponse(request, env, ctx);
     if (path === "/4ai/events/ws" || path === "/events/ws") return eventsWsResponse(request, env);
+    if (path === "/4ai/events/dlq/replay" || path === "/events/dlq/replay") return eventsDlqReplayResponse(request, env);
     if (path === "/4ai/pair") {
       if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
       return handlePair(request, env);
