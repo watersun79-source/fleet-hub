@@ -5102,6 +5102,130 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   }
 }
 
+// 19-H) 2026-12-30 — FleetEventHub publish 멱등성(opt-in idempotency_key · AEP-0003 source:idempotency_key)
+{
+  class WsFake6 {
+    constructor() { this.att = null; this.sent = []; this.closed = false; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att; }
+    send(s) { if (this.closed) throw new Error("closed"); this.sent.push(s); }
+    close(code, reason) { this.closed = true; this.closeCode = code; this.closeReason = reason; }
+  }
+  function wsState6() {
+    const m = new Map(); const sockets = []; const waits = [];
+    return { _m: m, _sockets: sockets, _waits: waits,
+      storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); }, async list() { return new Map(m); } },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); }, getWebSockets() { return sockets.filter((w) => !w.closed); },
+      setWebSocketAutoResponse() {}, waitUntil(p) { waits.push(p); } };
+  }
+  const RealResponse6 = globalThis.Response;
+  const hadPair6 = Object.prototype.hasOwnProperty.call(globalThis, "WebSocketPair");
+  const RealPair6 = globalThis.WebSocketPair;
+  class NodeResponse101h extends RealResponse6 {
+    constructor(body, init) {
+      if (init && Number(init.status) === 101) { super(null, { headers: init.headers || {} }); this._wsStatus = 101; this.webSocket = init.webSocket || null; }
+      else super(body, init);
+    }
+    get status() { return this._wsStatus || super.status; }
+  }
+  globalThis.Response = NodeResponse101h;
+  globalThis.WebSocketPair = class { constructor() { this[0] = { side: "client" }; this[1] = new WsFake6(); this[1].side = "server"; } };
+  try {
+    const st = wsState6();
+    const denv = { EVENTS_PING_MS: "1000", EVENTS_WAKE_DEBOUNCE_MS: "50", EVENTS_WAKE_MAXWAIT_MS: "120" };
+    const hub = new FleetEventHub(st, denv);
+    const conn = async (qs) => {
+      await hub.fetch(new Request("https://events/ws?" + qs, { headers: { upgrade: "websocket" } }));
+      return st._sockets[st._sockets.length - 1];
+    };
+    const statsOf = async (h = hub) => (await h.fetch(new Request("https://events/stats"))).json();
+
+    // 1) 같은 (source, idempotency_key) 두 번째 publish → duplicate:true · 원래 n · seq 불전진 · fan-out 한 번만 · ws_dedup_hits
+    const w = await conn("slot=dd-w1&mode=wake&debounce=0");
+    const a1 = await hub.publish({ type: "note", id: "d1", source: "alpha", idempotency_key: "k-1", at: "2026-12-30T01:00:01.000Z" });
+    const nAfterFirst = hub.n;
+    const sentAfterFirst = w.sent.length;
+    const a2 = await hub.publish({ type: "note", id: "d1", source: "alpha", idempotency_key: "k-1", at: "2026-12-30T01:00:02.000Z" });
+    let sj = await statsOf();
+    check("IDEM: 중복 idempotency_key → duplicate:true · 원래 n 반환", a1.duplicate !== true && a2.ok === true && a2.duplicate === true && a2.n === a1.id,
+      JSON.stringify({ a1, a2 }));
+    check("IDEM: 중복은 seq(n) 불전진 · recent 1건만 · wake fan-out 한 번만 · wakeBuf 비움", hub.n === nAfterFirst && hub.recent.length === 1 &&
+      w.sent.length === sentAfterFirst && sentAfterFirst === 1 && hub.wakeBuf.size === 0,
+      JSON.stringify({ n: hub.n, nAfterFirst, recent: hub.recent.length, sent: w.sent.length, buf: hub.wakeBuf.size }));
+    check("IDEM: stats ws_dedup_hits=1 · ws_dedup_size=1", sj.ws_dedup_hits === 1 && sj.ws_dedup_size === 1, JSON.stringify(sj));
+    check("IDEM: recent 의 이벤트에 idempotency_key 가 그대로 실려 저장 된다", st._m.get("ev:state").recent[0].idempotency_key === "k-1" &&
+      st._m.get("ev:state").recent[0].source === "alpha", JSON.stringify(st._m.get("ev:state")));
+
+    // 2) 같은 key 라도 source 가 다르면 다른 이벤트다
+    const b1 = await hub.publish({ type: "note", source: "beta", idempotency_key: "k-1", at: "2026-12-30T01:00:03.000Z" });
+    const c1 = await hub.publish({ type: "note", idempotency_key: "k-1", at: "2026-12-30T01:00:04.000Z" });
+    sj = await statsOf();
+    check("IDEM: 다른 source 같은 key → 중복 아님(새 n · 서로 다름)", b1.duplicate !== true && c1.duplicate !== true &&
+      b1.id > a1.id && c1.id > b1.id && hub.recent.length === 3, JSON.stringify({ a1, b1, c1 }));
+    check("IDEM: source 별 키는 따로 산다 — alpha:k-1 은 여전히 중복, ws_dedup_size=3 · hits=2",
+      (await hub.publish({ type: "note", source: "alpha", idempotency_key: "k-1" })).duplicate === true &&
+      sj.ws_dedup_size === 3 && (await statsOf()).ws_dedup_hits === 2);
+
+    // 3) idempotency_key 없는 이벤트는 예전과 100% 같다(중복 접기 없음)
+    const p1 = await hub.publish({ type: "note", id: "same", at: "2026-12-30T01:00:05.000Z" });
+    const p2 = await hub.publish({ type: "note", id: "same", at: "2026-12-30T01:00:05.000Z" });
+    check("IDEM: idempotency_key 없는 같은 본문 2번 → 둘 다 새 이벤트(중복 접기 없음)", p1.duplicate !== true && p2.duplicate !== true &&
+      p2.id > p1.id, JSON.stringify({ p1, p2 }));
+
+    // 4) 빈 문자열 · 공백 · 비문자열은 안전하게 무시(멱등성 없음)
+    let badOk = true; const badDetail = [];
+    for (const bad of ["", "   ", 123, null, {}, [], true]) {
+      const q1 = await hub.publish({ type: "note", source: "bad", idempotency_key: bad });
+      const q2 = await hub.publish({ type: "note", source: "bad", idempotency_key: bad });
+      if (q1.duplicate === true || q2.duplicate === true || !(q2.id > q1.id)) { badOk = false; badDetail.push({ bad, q1, q2 }); }
+    }
+    check("IDEM: 빈 문자열·공백·비문자열 idempotency_key → 무시(중복 접기 없음)", badOk, JSON.stringify(badDetail));
+
+    // 5) 정규화 — 앞뒤 공백 trim · 128자 상한
+    const t1 = await hub.publish({ type: "note", source: "trim", idempotency_key: "  trim-key  " });
+    const t2 = await hub.publish({ type: "note", source: "trim", idempotency_key: "trim-key" });
+    check("IDEM: 앞뒤 공백은 같은 키(trim 정규화)", t1.duplicate !== true && t2.duplicate === true && t2.n === t1.id, JSON.stringify({ t1, t2 }));
+    const l1 = await hub.publish({ type: "note", source: "long", idempotency_key: "x".repeat(200) });
+    const l2 = await hub.publish({ type: "note", source: "long", idempotency_key: "x".repeat(128) });
+    check("IDEM: 128자 상한 — 200자 키와 앞 128자 키는 같은 키", l1.duplicate !== true && l2.duplicate === true && l2.n === l1.id, JSON.stringify({ l1, l2 }));
+    check("IDEM: dedup 고리 키는 모두 128자 이하", [...hub.dedup.keys()].every((k) => typeof k === "string" && k.length > 0 && k.length <= 128),
+      JSON.stringify([...hub.dedup.keys()].map((k) => k.length)));
+
+    // 6) eviction/reload — 새 인스턴스(hibernation) 가 recent 에서 dedup 고리를 되살린다
+    const hubNew = new FleetEventHub(st, denv);
+    const r1 = await hubNew.publish({ type: "note", source: "alpha", idempotency_key: "k-1" });
+    const sjNew = await statsOf(hubNew);
+    check("IDEM: 새 인스턴스(ensureLoaded) 가 recent 에서 dedup 고리를 되살린다 — 같은 키 duplicate · 원래 n",
+      r1.duplicate === true && r1.n === a1.id && sjNew.ws_dedup_size >= 1, JSON.stringify({ r1, size: sjNew.ws_dedup_size }));
+
+    // 7) 상한 넘침(FIFO eviction) — EVENTS_DEDUP_MAX=3
+    const stCap = wsState6();
+    const hubCap = new FleetEventHub(stCap, { EVENTS_PING_MS: "1000", EVENTS_DEDUP_MAX: "3" });
+    const k1 = await hubCap.publish({ type: "note", idempotency_key: "k1" });
+    await hubCap.publish({ type: "note", idempotency_key: "k2" });
+    await hubCap.publish({ type: "note", idempotency_key: "k3" });
+    await hubCap.publish({ type: "note", idempotency_key: "k4" });   // k1 밀려남
+    const sjCap1 = await statsOf(hubCap);
+    check("IDEM: 상한(3) 넘으면 가장 오래된 키부터 밀려난다(dedup.size=3 · k1 부재)", sjCap1.ws_dedup_size === 3 && !hubCap.dedup.has("k1") && hubCap.dedup.has("k4"),
+      JSON.stringify({ size: sjCap1.ws_dedup_size, keys: [...hubCap.dedup.keys()] }));
+    const k1Again = await hubCap.publish({ type: "note", idempotency_key: "k1" });   // 밀려났으니 새 이벤트 · 이번엔 k2 밀려남
+    const k1Dup = await hubCap.publish({ type: "note", idempotency_key: "k1" });
+    const k2Again = await hubCap.publish({ type: "note", idempotency_key: "k2" });   // k2 도 밀려나 새 이벤트
+    const sjCap2 = await statsOf(hubCap);
+    check("IDEM: 밀려난 키는 중복으로 안 접힌다(k1 새 n) · 다시 넣은 키는 중복으로 접힌다(k1 dup) · k2 도 상한으로 밀려났다",
+      k1Again.duplicate !== true && k1Again.id > k1.id && k1Dup.duplicate === true && k1Dup.n === k1Again.id &&
+      k2Again.duplicate !== true && sjCap2.ws_dedup_size === 3 && sjCap2.ws_dedup_hits === 1,
+      JSON.stringify({ k1, k1Again, k1Dup, k2Again, sjCap2 }));
+    // 같은 키를 다시 넣어도 크기가 상한을 넘지 않는다
+    for (let i = 0; i < 10; i++) await hubCap.publish({ type: "note", idempotency_key: "loop" + i });
+    check("IDEM: 계속 넣어도 dedup.size 는 상한 이하 유지", hubCap.dedup.size === 3, String(hubCap.dedup.size));
+  } finally {
+    globalThis.Response = RealResponse6;
+    if (hadPair6) globalThis.WebSocketPair = RealPair6; else delete globalThis.WebSocketPair;
+  }
+}
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);

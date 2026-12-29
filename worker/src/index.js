@@ -5846,6 +5846,16 @@ const EVENTS_MAX_STREAM_S = 300;     // 스트림 수명 상한 — 넘으면 �
 const EVENTS_PING_MS = 10000;        // keepalive 주석 간격
 const EVENTS_KEEP = 32;              // 재접속(Last-Event-ID) 메꾸기용 최근 이벤트
 const EVENTS_MAX_CLIENTS = 64;       // 감시 슬롯 30 + 여유
+// 2026-12-30: publish 멱등성 키 정규화 — idempotency_key 는 비어 있지 않은 문자열만, source 와 묶어 128자 상한.
+//  같은 키라도 source 가 다르면 다른 키다(source:idempotency_key). 없거나 비문자열/빈 문자열이면 null(멱등성 없음).
+function dedupKeyOf(ev) {
+  if (!ev || typeof ev !== "object" || typeof ev.idempotency_key !== "string") return null;
+  const key = ev.idempotency_key.trim();
+  if (!key) return null;
+  const src = typeof ev.source === "string" ? ev.source.trim().slice(0, 32) : "";
+  return (src ? `${src}:${key}` : key).slice(0, EVENTS_DEDUP_KEY_MAX);
+}
+
 // 2026-12-29: wake 버스트 묶음(debounce) — trailing-edge 200ms · maxWait 1000ms. 시험은 env 로 줄인다.
 const EVENTS_WAKE_DEBOUNCE_MS = 200;
 const EVENTS_WAKE_MAXWAIT_MS = 1000;
@@ -5853,6 +5863,9 @@ const EVENTS_WAKE_MAXWAIT_MS = 1000;
 const EVENTS_OUTBOX_MAX = 64;             // 보관 상한(넘치면 가장 오래된 것부터 DLQ 로 — 메모리·DO 안전)
 const EVENTS_OUTBOX_MAX_ATTEMPTS = 3;     // 받을 곳이 있는데도 전달이 계속 실패하면 이 횟수 뒤 DLQ
 const EVENTS_DLQ_MAX = 20;                // DLQ 고리 크기(capped ring buffer)
+// 2026-12-30: 선택적 publish 멱등성(dedup) — (source, idempotency_key) → seq 고리. opt-in · 하위 호환 100%.
+const EVENTS_DEDUP_MAX = 128;             // (source:idempotency_key) → n 고리 상한(FIFO eviction)
+const EVENTS_DEDUP_KEY_MAX = 128;         // 정규화한 dedupKey 최대 길이(문자)
 const SSE_HEADERS = {
   "content-type": "text/event-stream; charset=utf-8",
   "cache-control": "no-store, no-cache, must-revalidate",
@@ -6183,6 +6196,8 @@ export class FleetEventHub {
     this.outboxDirty = false;
     this.wsGapSent = 0;       // 2026-12-30: 이번 인스턴스에서 WS 소켓에 보낸 명시적 gap 마커 수(통계용)
     this.droppedSeq = 0;      // 2026-12-30: DLQ 로 버려진 이벤트 중 가장 큰 seq — sync(afterSeq) 의 gap 판정(ev:outbox 에 저장)
+    this.dedup = new Map();   // 2026-12-30: (source:idempotency_key) → seq — publish 멱등성 고리(opt-in)
+    this.dedupHits = 0;       // 2026-12-30: 이번 인스턴스에서 중복으로 접은 publish 수(ws_dedup_hits)
     try {
       if (typeof WebSocketRequestResponsePair !== "undefined" && state && typeof state.setWebSocketAutoResponse === "function") {
         state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -6213,6 +6228,7 @@ export class FleetEventHub {
           ws_debounce_pending: this.wakeBuf ? this.wakeBuf.size : 0,
           ws_debounced: this.wsDebounced || 0, ws_acked: this.wsAcked || 0, ws_gap_sent: this.wsGapSent || 0,
           ws_dropped_seq: this.droppedSeq || 0,
+          ws_dedup_hits: this.dedupHits || 0, ws_dedup_size: this.dedup ? this.dedup.size : 0,
           ws_acked_seq: Object.fromEntries(ws.filter((x) => x.label && x.ackedSeq > 0).map((x) => [x.label, x.ackedSeq])),
           ws_outbox_pending: (this.outbox || []).length, ws_outbox_retried: this.outboxRetried || 0,
           ws_dlq_count: this.dlqTotal || 0, ws_dlq: (this.dlq || []).slice(-5),
@@ -6240,6 +6256,11 @@ export class FleetEventHub {
       if (n > this.n) this.n = n;
       if (Array.isArray(saved.recent) && !this.recent.length) {
         this.recent = saved.recent.filter((e) => e && Number.isFinite(Number(e.n))).slice(-EVENTS_KEEP);
+      }
+      // 2026-12-30: dedup 고리는 extra 저장 없이 recent 에서 되살린다(idempotency_key 가 실린 이벤트만).
+      for (const e of this.recent) {
+        const dk = dedupKeyOf(e);
+        if (dk) this.dedupSet(dk, Number(e.n));
       }
       // 2026-12-29 Outbox · DLQ 도 hibernation 뒤 되살린다(ev:outbox 한 키).
       const savedQ = await st.get("ev:outbox");
@@ -6516,14 +6537,38 @@ export class FleetEventHub {
     this.timer = null;
   }
 
+  // ── publish 멱등성(dedup · 2026-12-30) ───────────────────────────────────────────────────
+  //  · AEP-0003 buffer admission 의 (source, idempotency_key) 규칙을 그대로 옵트인으로 얹는다.
+  //  · idempotency_key 가 비어 있지 않은 문자열일 때만 동작한다 — 없거나 비문자열/빈 문자열이면 예전과 100% 같다.
+  //  · 중복이면 새 n · recent 추가 · wake 큐 · WS/SSE fan-out 없이 { ok:true, duplicate:true, n:<원래 n> }.
+  //  · 저장은 recent 에 이미 실려 가는 e.idempotency_key 로 공짜 — ensureLoaded() 가 recent 에서 고리를 다시 채운다.
+  dedupMax() { return clampInt(this.env && this.env.EVENTS_DEDUP_MAX, 1, 1024, EVENTS_DEDUP_MAX); }
+  dedupSet(dk, n) {
+    if (!dk || !Number.isFinite(Number(n))) return;
+    if (this.dedup.has(dk)) this.dedup.delete(dk);   // 최신으로 올린다(FIFO 순서 갱신)
+    this.dedup.set(dk, Number(n));
+    const max = this.dedupMax();
+    while (this.dedup.size > max) {
+      const oldest = this.dedup.keys().next().value;
+      this.dedup.delete(oldest);
+    }
+  }
+
   async publish(ev) {
     await this.ensureLoaded();
+    // 2026-12-30: 선택적 멱등성 — 이미 접은 (source, idempotency_key) 면 아무것도 하지 않고 원래 n 을 돌려준다.
+    const dk = dedupKeyOf(ev);
+    if (dk && this.dedup.has(dk)) {
+      this.dedupHits = (this.dedupHits || 0) + 1;
+      return { ok: true, duplicate: true, n: this.dedup.get(dk), clients: this.clients.size, ws: this.wsSocketInfo().length };
+    }
     // 2026-12-29: 새 이벤트를 보내기 전에 Outbox 에 밀린 실패분을 살아 있는 소켓에 먼저 다시 보낸다(순서 유지).
     if (this.outbox && this.outbox.length) { try { await this.retryOutbox(); } catch (_) { /* 재시도 실패는 이번 publish 를 막지 않는다 */ } }
     const n = this.nextId();
     const e = { ...ev, n };
     this.recent.push(e);
     while (this.recent.length > EVENTS_KEEP) this.recent.shift();
+    if (dk) this.dedupSet(dk, n);
     const text = renderSse(e);
     let wakeText = null;
     const ws = this.wsSocketInfo();
