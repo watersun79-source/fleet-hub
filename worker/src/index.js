@@ -553,7 +553,7 @@ async function handlePush(request, env, ctx) {
   await seriesAdd(env, id, record);
   // T29 — 호기 상태가 실제로 바뀌면(9분 절약에 걸리지 않은 쓰기) 바로 민다.
   await publishEvent(env, ctx, { type: "node", node: id, ok: record.workers_ok ?? null, tests_ok: record.tests_ok ?? null,
-    turn: record["4ai_turn"] ?? null, round: record["4ai_round"] ?? null });
+    turn: record["4ai_turn"] ?? null, round: record["4ai_round"] ?? null }, traceparentOf(request));
 
   const ids = await nodeIds(env);
   if (!ids.includes(id)) {
@@ -1305,7 +1305,7 @@ async function handleUsageReport(request, env, ctx) {
   const out = await reportUsage(env, agent, body);
   if (by && out && out.body) out.body = { ...out.body, reported_by: by };
   if (out.status === 200 && out.body && out.body.stored !== false) {
-    await publishEvent(env, ctx, { type: "usage", agent, pct: out.body.pct ?? null, window: out.body.window || null });
+    await publishEvent(env, ctx, { type: "usage", agent, pct: out.body.pct ?? null, window: out.body.window || null }, traceparentOf(request));
   }
   if (out.status !== 200) { const dr = lockDeniedReason(out.body && out.body.error); if (dr) await lockNote(env, actor, dr, "usage"); }
   await audit(env, { agent, action: "usage:report", outcome: out.status === 200 ? "ok" : "denied",
@@ -2265,6 +2265,10 @@ async function handleLlm(request, env) {
   }
   if (chars > LLM_MAX_CHARS) return json({ error: "body_too_large" }, 413);
 
+  // 2026-12-29 lazy 서킷 브레이커 — gpt-oss 중계 연속 실패(errorThreshold 5)면 잠시 OPEN 으로 불필요한 호출을 막는다.
+  const cb = circuitBreakers.chatgpt;
+  if (!cb.allow()) return json({ error: "circuit_open", target: "chatgpt" }, 503);
+
   // 상한은 부르기 전에 센다 — 실패한 호출도 세어 고장 난 쪽이 무료 사용량을 태우지 못하게 한다.
   const q = await llmQuota(env);
   if (q.used >= q.cap) return json({ error: "daily_cap", day: q.day, used: q.used, cap: q.cap }, 429);
@@ -2289,10 +2293,12 @@ async function handleLlm(request, env) {
   try {
     res = await env.AI.run(model, input);
   } catch (e) {
+    cb.onFailure();
     return json({ error: "ai_error", detail: clip(e && e.message, 200) }, 502);
   }
   const content = llmText(res);
-  if (!content) return json({ error: "empty_response" }, 502);
+  if (!content) { cb.onFailure(); return json({ error: "empty_response" }, 502); }
+  cb.onSuccess();
   return json({
     id: `4ai-llm-${Date.now()}`,
     object: "chat.completion",
@@ -3693,13 +3699,200 @@ function relayStub(env) {
   return env.RELAY.get(env.RELAY.idFromName("main"));
 }
 
+// ── W3C traceparent (2026-12-29) — 요청 → 이벤트 → 보드까지 하나의 trace_id ──────────────
+//  엄격 형식: 00-<32hex trace_id>-<16hex span_id>-<2hex flags>
+//  (소문자 hex 만 · trace_id/span_id all-zero 금지 · 버전은 00 만 · 뒤에 덧붙은 꼬리 금지)
+//  들어온 값이 유효하면 trace_id 를 유지하고 새 span_id 를 발급(자식 span), 없거나 위조면 새로 만든다.
+const TRACEPARENT_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
+function randomHexBytes(n) {
+  const b = new Uint8Array(n);
+  crypto.getRandomValues(b);
+  let s = "";
+  for (let i = 0; i < n; i++) s += b[i].toString(16).padStart(2, "0");
+  return s;
+}
+function randomNonZeroHex(n) {
+  let s = randomHexBytes(n);
+  while (/^0+$/.test(s)) s = randomHexBytes(n);
+  return s;
+}
+export function parseTraceparent(value) {
+  if (typeof value !== "string") return null;
+  const v = value.trim();
+  const m = TRACEPARENT_RE.exec(v);
+  if (!m) return null;
+  const traceId = m[1], spanId = m[2], flags = m[3];
+  if (/^0+$/.test(traceId) || /^0+$/.test(spanId)) return null;   // W3C 금지 값
+  return { version: "00", traceId, spanId, flags, traceparent: v };
+}
+export function createTraceparent(opts = {}) {
+  const o = opts && typeof opts === "object" ? opts : {};
+  const t = typeof o.traceId === "string" && /^[0-9a-f]{32}$/.test(o.traceId) && !/^0+$/.test(o.traceId) ? o.traceId : randomNonZeroHex(16);
+  const s = typeof o.spanId === "string" && /^[0-9a-f]{16}$/.test(o.spanId) && !/^0+$/.test(o.spanId) ? o.spanId : randomNonZeroHex(8);
+  const f = typeof o.flags === "string" && /^[0-9a-f]{2}$/.test(o.flags) ? o.flags : "01";
+  return `00-${t}-${s}-${f}`;
+}
+export function deriveChildTraceparent(parent, opts = {}) {
+  const p = typeof parent === "string" ? parseTraceparent(parent)
+    : (parent && typeof parent === "object" && /^[0-9a-f]{32}$/.test(String(parent.traceId || "")) ? parent : null);
+  if (!p) return createTraceparent(opts);
+  const o = opts && typeof opts === "object" ? opts : {};
+  let spanId = typeof o.spanId === "string" && /^[0-9a-f]{16}$/.test(o.spanId) && !/^0+$/.test(o.spanId) ? o.spanId : null;
+  if (!spanId) { do { spanId = randomNonZeroHex(8); } while (spanId === p.spanId); }
+  return `00-${p.traceId}-${spanId}-${p.flags}`;
+}
+export function traceIdOf(traceparent) {
+  const p = parseTraceparent(traceparent);
+  return p ? p.traceId : null;
+}
+// 응답 헤더용 — 유효한 들어온 traceparent 면 trace_id 유지 + 새 span_id, 아니면 새 trace.
+function responseTraceparent(headerValue) {
+  const p = parseTraceparent(headerValue);
+  return p ? deriveChildTraceparent(p) : createTraceparent();
+}
+function traceparentOf(request) {
+  try { return (request && request.headers && request.headers.get("traceparent")) || null; } catch (_) { return null; }
+}
+
+// ── Lazy 서킷 브레이커 (2026-12-29) — 타이머 0개 · 호출 시점 Date.now() 로만 전이 ──────────────
+//  CLOSED ─(연속 실패 errorThreshold)→ OPEN ─(cooldownMs 지나 lazy 평가)→ HALF_OPEN
+//  HALF_OPEN: probe budget 1 → 2 → 4 점진 복구(성공을 모두 채우면 다음 단계, 4 단계를 채우면 CLOSED).
+//  HALF_OPEN 에서 한 번이라도 실패하면 즉시 OPEN(다시 1 부터). setTimeout/alarm 없음.
+const CB_DEFAULT_ERROR_THRESHOLD = 5;
+const CB_DEFAULT_COOLDOWN_MS = 30000;
+const CB_DEFAULT_MAX_PROBES = 4;
+const CB_TARGETS = ["relay", "chatgpt", "claude", "gemini"];
+export class CircuitBreaker {
+  constructor(opts = {}) {
+    this.name = String(opts.name || "default");
+    this.errorThreshold = clampInt(opts.errorThreshold, 1, 1000, CB_DEFAULT_ERROR_THRESHOLD);
+    this.cooldownMs = clampInt(opts.cooldownMs, 0, 3600000, CB_DEFAULT_COOLDOWN_MS);
+    this.maxProbes = clampInt(opts.maxProbes, 1, 64, CB_DEFAULT_MAX_PROBES);
+    this.reset();
+  }
+  reset() {
+    this.state = "closed";
+    this.failures = 0;
+    this.openedAt = 0;
+    this.halfOpenedAt = 0;
+    this.probeBudget = 1;
+    this.probesUsed = 0;
+    this.probeSuccesses = 0;
+    this.level = 0;
+    this.trips = 0;
+    this.lastFailureAt = 0;
+    this.lastSuccessAt = 0;
+    return this;
+  }
+  _now(now) { return Number.isFinite(Number(now)) ? Number(now) : Date.now(); }
+  evaluate(now) {
+    const t = this._now(now);
+    if (this.state === "open" && t - this.openedAt >= this.cooldownMs) {
+      this.state = "half_open";
+      this.halfOpenedAt = t;
+      this.probeBudget = 1;
+      this.probesUsed = 0;
+      this.probeSuccesses = 0;
+      this.level = 0;
+    } else if (this.state === "half_open" && this.probesUsed >= this.probeBudget && t - this.halfOpenedAt >= this.cooldownMs) {
+      // 예약한 probe 가 응답 없이 사라졌을 때 — 쿨다운 뒤 같은 단계에서 다시 기회
+      this.halfOpenedAt = t;
+      this.probesUsed = 0;
+      this.probeSuccesses = 0;
+    }
+    return this.state;
+  }
+  allow(now) {
+    const t = this._now(now);
+    this.evaluate(t);
+    if (this.state === "closed") return true;
+    if (this.state === "open") return false;
+    if (this.probesUsed < this.probeBudget) { this.probesUsed++; return true; }
+    return false;
+  }
+  onSuccess(now) {
+    const t = this._now(now);
+    this.evaluate(t);
+    this.lastSuccessAt = t;
+    if (this.state === "closed") { this.failures = 0; return this.state; }
+    if (this.state === "half_open") {
+      this.probeSuccesses++;
+      if (this.probeSuccesses >= this.probeBudget) {
+        if (this.probeBudget >= this.maxProbes) {
+          this.state = "closed"; this.failures = 0; this.probeBudget = 1; this.probesUsed = 0; this.probeSuccesses = 0; this.level = 0;
+        } else {
+          this.level++;
+          this.probeBudget = Math.min(this.maxProbes, this.probeBudget * 2);
+          this.probesUsed = 0;
+          this.probeSuccesses = 0;
+        }
+      }
+    }
+    return this.state;
+  }
+  onFailure(now) {
+    const t = this._now(now);
+    this.evaluate(t);
+    this.lastFailureAt = t;
+    if (this.state === "closed") {
+      this.failures++;
+      if (this.failures >= this.errorThreshold) this._trip(t);
+    } else if (this.state === "half_open") {
+      this._trip(t);
+    }
+    return this.state;
+  }
+  _trip(t) {
+    this.state = "open";
+    this.openedAt = t;
+    this.halfOpenedAt = 0;
+    this.probeBudget = 1;
+    this.probesUsed = 0;
+    this.probeSuccesses = 0;
+    this.level = 0;
+    this.trips++;
+  }
+  snapshot(now) {
+    const t = this._now(now);
+    this.evaluate(t);
+    return { name: this.name, state: this.state, failures: this.failures, probe_budget: this.probeBudget,
+      probes_used: this.probesUsed, level: this.level, trips: this.trips };
+  }
+}
+// 공용 워커 모듈 인스턴스 — relay(relayCall) · chatgpt(Workers AI gpt-oss 중계)가 실제로 쓰고,
+// claude · gemini 는 다음 라운드의 호출 지점을 위해 자리만 잡아 둔다(모두 타이머 0개 · 상태는 아이솔레이트 메모리).
+export const circuitBreakers = Object.fromEntries(CB_TARGETS.map((n) => [n, new CircuitBreaker({ name: n })]));
+export function breakerSnapshot(now) {
+  const states = {};
+  let open = 0;
+  for (const [n, cb] of Object.entries(circuitBreakers)) {
+    const s = cb.snapshot(now).state;
+    states[n] = s;
+    if (s === "open") open++;
+  }
+  return { cb_open_count: open, cb_states: states };
+}
+export function resetCircuitBreakers() { for (const cb of Object.values(circuitBreakers)) cb.reset(); }
+
 async function relayCall(env, path, body) {
   const stub = relayStub(env);
   if (!stub) return { ok: false, error: "relay_not_deployed" };
+  const cb = circuitBreakers.relay;
+  if (!cb.allow()) return { ok: false, error: "circuit_open", target: "relay" };
   const init = body === undefined ? undefined
     : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
-  const r = await stub.fetch("https://relay" + path, init);
-  try { return await r.json(); } catch (_) { return { ok: false, error: `relay_http_${r.status}` }; }
+  let r;
+  try {
+    r = await stub.fetch("https://relay" + path, init);
+  } catch (e) {
+    cb.onFailure();
+    throw e;
+  }
+  let data = null, parsed = true;
+  try { data = await r.json(); } catch (_) { parsed = false; }
+  // 사업 오류(no_task · stale_lease …)는 정상 JSON 응답이라 실패로 세지 않는다 — 전송/5xx/깨진 응답만.
+  if (r.status >= 500 || !parsed) cb.onFailure(); else cb.onSuccess();
+  return parsed ? data : { ok: false, error: `relay_http_${r.status}` };
 }
 
 export class BrowserRelay {
@@ -5240,6 +5433,60 @@ function boardStamp(tasks, notes) {
   return h >>> 0;
 }
 
+// ── 보드 경량 Delta Sync (2026-12-29) — 클라이언트가 가진 [id, rev] 와 다른 것만 돌려준다 ─────────
+//  기존 GET /4ai/board 는 한 글자도 바뀌지 않는다. 새 opt-in: POST /4ai/board {action:"sync", have} 또는 POST /4ai/board/sync.
+//  rev = (up · state · owner · lease_epoch · by · kind · title · note · detail) 의 결정적 FNV-1a 32bit 8hex.
+function taskRev(x) {
+  let h = 0x811c9dc5;
+  const mix = (s) => { for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; } };
+  mix(`${String(x && x.id || "")}|${Number(x && x.up) || 0}|${x && x.state || ""}|${x && x.owner || ""}|${leaseEpochOf(x)}|`
+    + `${x && x.by || ""}|${x && x.kind || "task"}|${String(x && x.title || "")}|${String(x && x.note || "")}|${String(x && x.detail || "")}`);
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+const BOARD_SYNC_HAVE_MAX = 500;
+function boardHaveMap(raw) {
+  if (raw === undefined || raw === null) return { map: new Map(), bad: false };
+  if (!Array.isArray(raw)) return { map: new Map(), bad: true };
+  const map = new Map();
+  for (const item of raw.slice(0, BOARD_SYNC_HAVE_MAX)) {
+    let id = null, rev = null;
+    if (Array.isArray(item) && item.length >= 2) { id = item[0]; rev = item[1]; }
+    else if (item && typeof item === "object" && item.id !== undefined) { id = item.id; rev = item.rev; }
+    if (id === null || id === undefined) continue;
+    const k = String(id).trim().toUpperCase().slice(0, 16);
+    if (!k) continue;
+    map.set(k, rev === null || rev === undefined ? "" : String(rev));
+  }
+  return { map, bad: false };
+}
+async function boardSyncResponse(env, body, traceparent) {
+  const board = await readBoard(env);
+  if (!board) return json({ ok: false, error: "board_unavailable" }, 503);
+  const tasks = Array.isArray(board.tasks) ? board.tasks.filter((x) => x && x.id) : [];
+  const b = body && typeof body === "object" ? body : {};
+  const hv = boardHaveMap(b.have !== undefined ? b.have : b.versions);
+  if (hv.bad) return json({ ok: false, error: "bad_have", hint: 'have: [["T1","1a2b3c4d"], …]' }, 400);
+  const have = hv.map;
+  const nowMs = Date.now();
+  const t = Math.floor(nowMs / 1000);
+  const serverIds = new Set();
+  const upserts = [];
+  for (const x of tasks) {
+    const id = String(x.id).toUpperCase();
+    serverIds.add(id);
+    const rev = taskRev(x);
+    if (!have.size || have.get(id) !== rev) upserts.push({ ...slimTask(x, t), rev, up: Number(x.up) || 0 });
+  }
+  const deletes = have.size ? [...have.keys()].filter((id) => !serverIds.has(id)) : [];
+  const fullBytes = JSON.stringify(tasks).length;
+  const sentBytes = JSON.stringify(upserts).length;
+  const saved = have.size ? Math.max(0, fullBytes - sentBytes) : 0;
+  const r = json({ ok: true, synced: true, upserts, deletes, total_tasks: tasks.length, saved_bytes_hint: saved });
+  r.headers.set("access-control-allow-origin", "*");
+  r.headers.set("access-control-expose-headers", "traceparent");
+  return r;
+}
+
 // ── 한눈에(/4ai/glance) — 아이폰 첫 화면용 ~2KB. 링 % · 색 · 차례 점 · 24칸 그래프를 미리 계산해 앱은 그리기만 한다 ──
 // 2026-12-10 사용자: "한번에 보기 편하게". 색: green · yellow · red. 서버 색에 CPU 는 뺀다(오라클 무료 호기는 steal 로 늘 ~100%).
 const GLANCE_RED = 95;
@@ -5664,7 +5911,7 @@ async function handleGhWebhook(request, env, ctx) {
   // 큐에 못 넣었으면 202 를 주지 않는다 — GitHub 가 실패로 남겨 다시 보낼 수 있게.
   if (!(r && r.ok)) return json({ ok: false, error: "queue_failed" }, 503);
   if (!r.duplicate) publishEvent(env, ctx, { type: "gh", event, repo: item.repo, ref: item.ref, action: item.action || null,
-    number: item.number || null });
+    number: item.number || null }, traceparentOf(request));
   return json({ ok: true, queued: !r.duplicate, duplicate: r.duplicate === true, id: r.id, sent_to: r.sent_to || null }, 202);
 }
 
@@ -5736,20 +5983,29 @@ function eventsStub(env) {
   try { return env.EVENTS.get(env.EVENTS.idFromName("main")); } catch (_) { return null; }
 }
 
+// DO 내부 호출은 HTTP `stub.fetch()` 경계를 유지한다(docs/TRACE_DELTA_CB.md §4) — 주소·traceparent 머리글만 한 곳에 묶는다.
+function eventsDoFetch(stub, path, init) {
+  return stub.fetch(new Request("https://events" + path, init));
+}
+
 // 쓰기 경로가 부르는 푸시. ctx 가 있으면 응답을 막지 않고(waitUntil), 없으면 그 자리에서 기다린다(MCP).
 // 실시간 푸시는 덤이다 — 실패해도 쓰기는 그대로 성공한다.
-function publishEvent(env, ctx, ev) {
+// 2026-12-29 W3C traceparent — 이벤트 본문에 trace_id · traceparent(자식 span)를 실어 보낸다(기존 필드 불변).
+function publishEvent(env, ctx, ev, traceparent) {
   const stub = eventsStub(env);
   if (!stub) return null;
   const p = (async () => {
     try {
       const snap = await revForEvent(env);
       const rev = snap && snap.rev || null;
+      const parent = parseTraceparent(traceparent || (ev && ev.traceparent) || null);
+      const tp = parent ? deriveChildTraceparent(parent.traceparent) : createTraceparent();
       // T70 — board 이벤트에는 지금 상태 서명(sig)도 같이 실어 뮤즈가 board 를 다시 조회하지 않게 한다.
       const body = { ...ev, rev, ...(ev && ev.type === "board" && snap && snap.sig ? { sig: snap.sig } : {}),
+        trace_id: traceIdOf(tp), traceparent: tp,
         ts: nowSec(), at: new Date().toISOString() };
-      const r = await stub.fetch(new Request("https://events/publish", { method: "POST",
-        headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
+      const r = await eventsDoFetch(stub, "/publish", { method: "POST",
+        headers: { "content-type": "application/json", traceparent: tp }, body: JSON.stringify(body) });
       return await r.json().catch(() => null);
     } catch (_) { return null; }
   })();
@@ -5768,8 +6024,11 @@ async function eventsResponse(request, env, ctx) {
   const url = new URL(request.url);
   if (url.searchParams.get("stats") === "1") {
     try {
-      const r = await stub.fetch(new Request("https://events/stats"));
-      return json({ ...(await r.json()), ok: true });
+      const r = await eventsDoFetch(stub, "/stats");
+      const js = await r.json();
+      // 2026-12-29 lazy 서킷 브레이커 요약(읽기 전용) — 기존 칸은 한 글자도 바꾸지 않는다.
+      const cb = breakerSnapshot();
+      return json({ ...js, ok: true, cb_open_count: cb.cb_open_count, cb_states: cb.cb_states });
     } catch (e) { return json({ ok: false, error: "events_unreachable", detail: scrubText(String((e && e.message) || e)).slice(0, 120) }, 503); }
   }
   let snap = null;
@@ -5781,8 +6040,8 @@ async function eventsResponse(request, env, ctx) {
   const slot = String(url.searchParams.get("slot") || "").replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 24);
   if (slot) q.set("slot", slot);
   const last = String(request.headers.get("last-event-id") || url.searchParams.get("last_id") || "").slice(0, 24);
-  const r = await stub.fetch(new Request("https://events/stream?" + q.toString(),
-    { headers: last ? { "last-event-id": last } : {} }));
+  const r = await eventsDoFetch(stub, "/stream?" + q.toString(),
+    { headers: last ? { "last-event-id": last } : {} });
   // DO 가 돌려준 응답의 머리글은 그 자리에서 못 바꿔서, PUBLIC_READ 의 CORS 설정이 조용히 실패한다.
   // 브라우저(EventSource)도 읽을 수 있게 여기서 한 겹 새 Response 로 감싸 머리글을 붙인다.
   const out = new Response(r.body, { status: r.status, headers: r.headers });
@@ -6402,13 +6661,24 @@ function wakeAt(e) {
 }
 function wakeLine(e) {
   const kind = typeof e.type === "string" && e.type ? e.type : (typeof e.event === "string" && e.event ? e.event : "event");
-  return JSON.stringify({ type: "wake", seq: e.n, kind, at: wakeAt(e) });
+  const out = { type: "wake", seq: e.n, kind, at: wakeAt(e) };
+  // W3C traceparent 가 실린 이벤트에만 덧붙인다 — 없으면 예전 모양 그대로(하위 호환 100%).
+  if (typeof e.trace_id === "string" && e.trace_id) {
+    out.trace_id = e.trace_id;
+    if (typeof e.traceparent === "string" && e.traceparent) out.traceparent = e.traceparent;
+  }
+  return JSON.stringify(out);
 }
 // 디바운스로 묶인 wake 1줄 — 최신 seq/kind/at + 묶은 건수 count + 처음 seq first_seq(2건 이상일 때만).
 //  받은 쪽은 최신 seq 로 HTTP pull 한 번이면 이 묶음 전체의 최신 상태를 읽는다.
 function wakeBurstLine(e, count, firstSeq) {
   const kind = typeof e.type === "string" && e.type ? e.type : (typeof e.event === "string" && e.event ? e.event : "event");
-  return JSON.stringify({ type: "wake", seq: e.n, kind, at: wakeAt(e), count, first_seq: firstSeq });
+  const out = { type: "wake", seq: e.n, kind, at: wakeAt(e), count, first_seq: firstSeq };
+  if (typeof e.trace_id === "string" && e.trace_id) {
+    out.trace_id = e.trace_id;
+    if (typeof e.traceparent === "string" && e.traceparent) out.traceparent = e.traceparent;
+  }
+  return JSON.stringify(out);
 }
 // ?mode=wake 첫 마디 — SSE hello 글 대신 같은 내용의 JSON 1줄(+ latest = 마지막 seq).
 function wakeHello(hello, latest) {
@@ -6533,7 +6803,7 @@ async function toolPairApp(args, request, env) {
     say: `아이폰에서 ${HUB_URL}/m 을 열고 '일 맡기기'를 누른 뒤 이 6자리를 넣는다(10분 · 한 번).` });
 }
 
-async function boardWrite(request, env, args, ctx) {
+async function boardWrite(request, env, args, ctx, traceparent) {
   let who = relayAgent(request, env, args);
   if (!who) who = await deviceAgent(request, env);
   if (!who) return { status: 401, body: { ok: false, error: "unauthorized", hint: BROWSE_HINTS.unauthorized } };
@@ -6594,7 +6864,12 @@ async function boardWrite(request, env, args, ctx) {
       detail: t && t.detail ? clip(t.detail, 400) : null,
       muse_changed: t ? [{ id: String(t.id || ""), state: t.state || null, by: t.by || null, title: t.title || "",
         detail: t.detail || "", note: t.note || "", at: Number(t.at) || 0, up: Number(t.up) || 0 }] : [],
-      duplicate: res.duplicate === true || res.stored === false });
+      duplicate: res.duplicate === true || res.stored === false }, traceparent);
+    // 보드 변경 메타데이터에도 같은 trace 를 싣는다(응답 본문에 추가 필드 — 기존 필드는 그대로).
+    if (traceparent) {
+      res.trace_id = traceIdOf(traceparent);
+      res.traceparent = traceparent;
+    }
   }
   if (injectHit && res && res.ok) {
     res.quarantine = { suspect: true, pattern: injectHit, fields: injectFields, mark: INJECT_MARK };
@@ -6658,7 +6933,7 @@ async function readEventStats(env) {
   const stub = eventsStub(env);
   if (!stub) return null;
   try {
-    const j = await (await stub.fetch(new Request("https://events/stats"))).json();
+    const j = await (await eventsDoFetch(stub, "/stats")).json();
     return j && j.ok === true ? j : null;
   } catch (_) { return null; }
 }
@@ -6762,7 +7037,7 @@ async function toolGetBoard(args, env) {
 }
 
 async function toolUpdateBoard(args, request, env, ctx) {
-  const out = await boardWrite(request, env, args, ctx);
+  const out = await boardWrite(request, env, args, ctx, responseTraceparent(traceparentOf(request)));
   return toolResult(out.body, out.status !== 200);
 }
 
@@ -7773,7 +8048,7 @@ async function handleChatroom(request, env, ctx, url) {
   return json({ error: "not_found" }, 404);
 }
 
-async function route(request, env, ctx) {
+async function route(request, env, ctx, traceparent) {
     // 선택적 요청 HMAC 봉투(opt-in) — 헤더도 없고 HMAC_REQUIRED 도 없으면 즉시 통과(하위 호환 100%).
     const hm = await hmacGuard(request, env);
     if (hm) return hm;
@@ -7812,13 +8087,24 @@ async function route(request, env, ctx) {
       const sr = await readSeries(env);
       return json(sr || { ok: false, error: "relay_not_deployed" }, sr ? 200 : 503);
     }
+    if (path === "/4ai/board/sync") {
+      // 2026-12-29 opt-in delta sync — 읽기 전용(공개 읽기와 같다) · POST {have:[[id,rev],…]}.
+      if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
+      const raw = await request.text();
+      if (raw.length > 16384) return json({ ok: false, error: "too_large" }, 413);
+      let body = {};
+      try { body = JSON.parse(raw) || {}; } catch (_) { return json({ ok: false, error: "bad_json" }, 400); }
+      return boardSyncResponse(env, typeof body === "object" ? body : {}, traceparent);
+    }
     if (path === "/4ai/board" || path === "/board") {
       if (request.method === "POST") {
         const raw = await request.text();
         if (raw.length > 4096) return json({ ok: false, error: "too_large" }, 413);
         let body = {};
         try { body = JSON.parse(raw) || {}; } catch (_) { return json({ ok: false, error: "bad_json" }, 400); }
-        const out = await boardWrite(request, env, typeof body === "object" ? body : {}, ctx);
+        // 2026-12-29 opt-in — {action:"sync", have} 는 쓰기가 아니라 읽기(delta sync)다.
+        if (body && typeof body === "object" && body.action === "sync") return boardSyncResponse(env, body, traceparent);
+        const out = await boardWrite(request, env, typeof body === "object" ? body : {}, ctx, traceparent);
         return json(out.body, out.status);
       }
       // 판 한 건만 — 폴링 · fast-path 가 18KB 전체 대신 Txx 하나를 받는다(2026-12-16 T40). id 없으면 예전 그대로.
@@ -7973,7 +8259,7 @@ async function route(request, env, ctx) {
       // T20 ⑤ — 실패 사건 세기: 거부(res.ok false — denied/forbidden 계열만) · ⚠주입의심
       if (res && !res.ok) { const dr = lockDeniedReason(res.error); if (dr) await lockNote(env, agent, dr, "/memory/note"); }
       if (hit && res && res.ok) await lockNote(env, agent, "inject_suspect:" + hit, "/memory/note");
-      if (res && res.ok) await publishEvent(env, ctx, { type: "note", agent, kind: String(body.type || "note").slice(0, 16) });
+      if (res && res.ok) await publishEvent(env, ctx, { type: "note", agent, kind: String(body.type || "note").slice(0, 16) }, traceparentOf(request));
       return json(res, res.ok ? 200 : (res.error === "relay_not_deployed" ? 503 : 400));
     }
 
@@ -8045,7 +8331,7 @@ async function route(request, env, ctx) {
           await kvPut(env, "4ai:state", JSON.stringify(state).slice(0, FOURAI_STATE_MAX));
           stored = true;
           await publishEvent(env, ctx, { type: "state", round_id: state.round_id || null,
-            progress: (state.pipeline && state.pipeline.progress) || null, agent: "oracle" });
+            progress: (state.pipeline && state.pipeline.progress) || null, agent: "oracle" }, traceparentOf(request));
         }
         const hist = await fouraiHistory(env);
         const entry = {
@@ -8148,19 +8434,26 @@ const PUBLIC_READ = new Set(["/status", "/4ai/brief", "/4ai/board", "/board", "/
 
 export default {
   async fetch(request, env, ctx) {
+    // 2026-12-29 W3C traceparent — 들어온 값이 유효하면 trace_id 유지 + 새 span_id, 없거나 위조면 새로 만든다.
+    // 모든 응답에 traceparent 머리글을 돌려준다(본문·기존 머리글은 그대로).
+    const outTp = responseTraceparent(traceparentOf(request));
     try {
-      const res = await route(request, kvCacheEnv(env), ctx);
+      const res = await route(request, kvCacheEnv(env), ctx, outTp);
       if (request.method === "GET") {
         let path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
         if (path === "/ai") path = "/4ai";
         else if (path.startsWith("/ai/")) path = "/4ai/" + path.slice(4);
-        if (PUBLIC_READ.has(path)) { try { res.headers.set("access-control-allow-origin", "*"); } catch (_) { /* 불변 헤더 */ } }
+        if (PUBLIC_READ.has(path)) { try { res.headers.set("access-control-allow-origin", "*"); res.headers.set("access-control-expose-headers", "traceparent"); } catch (_) { /* 불변 헤더 */ } }
       }
+      try { res.headers.set("traceparent", outTp); } catch (_) { /* 101 업그레이드 등 불변 머리글 */ }
       return res;
     } catch (e) {
       // 예외를 Cloudflare 1101 로 흘리지 않는다 — 원인 문구를 돌려줘 호기 로그만으로 가를 수 있게.
-      if (e instanceof KvWriteError) return kvFailResponse(e.info);
-      return json({ ok: false, error: "exception", detail: scrubText(String((e && e.message) || e)).slice(0, 200) }, 500);
+      let res;
+      if (e instanceof KvWriteError) res = kvFailResponse(e.info);
+      else res = json({ ok: false, error: "exception", detail: scrubText(String((e && e.message) || e)).slice(0, 200) }, 500);
+      try { res.headers.set("traceparent", outTp); } catch (_) { /* 불변 머리글 */ }
+      return res;
     }
   },
 
