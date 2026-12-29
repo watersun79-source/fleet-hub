@@ -1872,8 +1872,40 @@ export function createNonceCache(max = 1024) {
 }
 const hmacNonceCache = createNonceCache(2048);
 
+// 2026-12-30: 무중단 HMAC 키 교체(current + previous) · 선택적 kid.
+//  · 서명은 지금까지처럼 current(HMAC_SECRET) 로만 만든다(hmacSignEnvelope 그대로).
+//  · 검증은 요청 하나를 current → previous(HMAC_SECRET_PREVIOUS) 순서로 두 키 모두 시도한다(각각 상수시간 verify).
+//    하나라도 맞으면 통과 · 결과에 key:"current"|"previous" 와 kid(비밀값에서 파생한 8hex — 비밀 자체는 아니다).
+//  · previous 가 비어 있으면 PR #84 와 100% 같다(current 한 번만 시도).
+//  · X-Fleet-Sig 는 기존 형식(hex · sha256=<hex> · v1=<hex>) 그대로 + 조각 `kid=<8hex>` 를 선택적으로 덧붙일 수 있다
+//    (예: `v1=<hex>;kid=ab12cd34`). kid 가 우리가 아는 키의 kid 와 맞으면 그 키만 시도하고, 모르는 kid 면 401 hmac_bad_kid.
+export async function hmacKidOf(secret) {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("fleet-hmac-kid:" + String(secret ?? "")));
+  return [...new Uint8Array(d)].slice(0, 4).map((b) => b.toString(16).padStart(2, "0")).join("");   // 8hex
+}
+
+// X-Fleet-Sig 파싱 — 기존 형식 그대로 + 선택적 kid=<8hex> 조각(; · , · 공백 구분).
+export function parseHmacSig(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return { sigHex: "", kid: "" };
+  let kid = "", hexPart = "";
+  for (const tok of s.split(/[\s;,]+/).filter(Boolean)) {
+    const t = tok.toLowerCase();
+    if (t.startsWith("kid=")) {
+      const k = t.slice(4);
+      if (!/^[0-9a-z._-]{1,32}$/.test(k) || kid) return { sigHex: "", kid: "" };
+      kid = k;
+      continue;
+    }
+    if (hexPart) return { sigHex: "", kid: "" };   // 서명 조각이 둘 이상 — 형식 나쁨
+    hexPart = t.replace(/^(?:sha256=|v1=)/, "");
+  }
+  if (!/^[0-9a-f]{64}$/.test(hexPart)) return { sigHex: "", kid: "" };
+  return { sigHex: hexPart, kid };
+}
+
 // 순수 검증 헬퍼 — HTTP 밖에서도 그대로 부를 수 있다. {ok:true} 또는 {ok:false, error}.
-export async function verifyHmacEnvelope({ secret, method = "POST", path = "/", ts, nonce, sig, body = "", nowMs, windowS = 10, nonces = null } = {}) {
+export async function verifyHmacEnvelope({ secret, previousSecret = "", method = "POST", path = "/", ts, nonce, sig, body = "", nowMs, windowS = 10, nonces = null, kid = "" } = {}) {
   if (!secret || typeof secret !== "string") return { ok: false, error: "hmac_secret_missing" };
   const tsS = String(ts ?? "").trim();
   if (!/^\d{1,16}$/.test(tsS)) return { ok: false, error: "hmac_bad_ts" };
@@ -1884,25 +1916,42 @@ export async function verifyHmacEnvelope({ secret, method = "POST", path = "/", 
   if (Math.abs(now / 1000 - tsN) > win) return { ok: false, error: "hmac_skew", window_s: win };
   const nc = String(nonce ?? "");
   if (!/^[A-Za-z0-9._:-]{8,64}$/.test(nc)) return { ok: false, error: "hmac_bad_nonce" };
-  const sigHex = String(sig ?? "").trim().toLowerCase().replace(/^(?:sha256=|v1=)/, "");
-  if (!/^[0-9a-f]{64}$/.test(sigHex)) return { ok: false, error: "hmac_bad_sig" };
+  const parsed = parseHmacSig(sig);
+  const sigHex = parsed.sigHex;
+  if (!sigHex) return { ok: false, error: "hmac_bad_sig" };
+  const kidHint = String(kid || parsed.kid || "").trim().toLowerCase();
   const msg = hmacCanonical({ method, path, ts: tsN, nonce: nc, bodyHash: await hmacBodyHash(body) });
-  let valid = false;
-  try {
-    const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret),
-      { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
-    valid = await crypto.subtle.verify("HMAC", key, hexBytes(sigHex), new TextEncoder().encode(msg));   // 일정 시간 비교
-  } catch (_) { valid = false; }
-  if (!valid) return { ok: false, error: "hmac_bad_sig" };
+  // 후보 키 — current 먼저, previous 는 비어 있지 않고 current 와 다를 때만.
+  let cands = [{ key: "current", secret }];
+  if (typeof previousSecret === "string" && previousSecret && previousSecret !== secret) {
+    cands.push({ key: "previous", secret: previousSecret });
+  }
+  if (kidHint) {
+    // kid 는 힌트 — 아는 키의 kid 와 맞는 것만 시도한다. 모르는 kid 는 401 hmac_bad_kid.
+    const hit = [];
+    for (const c of cands) if ((await hmacKidOf(c.secret)) === kidHint) hit.push(c);
+    if (!hit.length) return { ok: false, error: "hmac_bad_kid" };
+    cands = hit;
+  }
+  let matched = null;
+  for (const c of cands) {
+    try {
+      const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(c.secret),
+        { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+      if (await crypto.subtle.verify("HMAC", key, hexBytes(sigHex), new TextEncoder().encode(msg))) { matched = c; break; }   // 일정 시간 비교
+    } catch (_) { /* 다음 후보 */ }
+  }
+  if (!matched) return { ok: false, error: "hmac_bad_sig" };
   if (nonces && typeof nonces.use === "function") {
     const expMs = Math.max(now + 1000, (tsN + win) * 1000 + 1000);
     if (!nonces.use(nc, expMs, now)) return { ok: false, error: "hmac_replay" };
   }
-  return { ok: true, ts: tsN, nonce: nc };
+  return { ok: true, ts: tsN, nonce: nc, key: matched.key, kid: await hmacKidOf(matched.secret) };
 }
 
 function hmacRequiredOn(env) { return ["1", "true", "on", "yes"].includes(String((env && env.HMAC_REQUIRED) || "").trim().toLowerCase()); }
 function hmacSecretOf(env) { return (env && (env.HMAC_SECRET || env.FLEET_HMAC_SECRET)) || ""; }
+function hmacPreviousSecretOf(env) { return (env && (env.HMAC_SECRET_PREVIOUS || env.FLEET_HMAC_SECRET_PREVIOUS)) || ""; }
 function hmacWindowOf(env) { return clampInt(env && env.HMAC_WINDOW_S, 1, 120, 10); }
 
 // 요청 하나를 검사 — 통과면 null, 거부면 Response(401). 헤더 없음 + 기본 off 면 아무 일도 하지 않는다.
@@ -1917,8 +1966,9 @@ async function hmacGuard(request, env) {
   if (mutating) { try { body = await request.clone().text(); } catch (_) { body = ""; } }
   let path = "/";
   try { path = new URL(request.url).pathname || "/"; } catch (_) { path = "/"; }
-  const v = await verifyHmacEnvelope({ secret: hmacSecretOf(env), method, path, ts: h.get("x-fleet-ts"),
-    nonce: h.get("x-fleet-nonce"), sig: h.get("x-fleet-sig"), body, windowS: hmacWindowOf(env), nonces: hmacNonceCache });
+  const v = await verifyHmacEnvelope({ secret: hmacSecretOf(env), previousSecret: hmacPreviousSecretOf(env), method, path,
+    ts: h.get("x-fleet-ts"), nonce: h.get("x-fleet-nonce"), sig: h.get("x-fleet-sig"), body,
+    windowS: hmacWindowOf(env), nonces: hmacNonceCache, kid: h.get("x-fleet-kid") || "" });
   if (!v.ok) return json({ ok: false, error: v.error, ...(v.window_s ? { window_s: v.window_s } : {}) }, 401);
   return null;
 }
@@ -5837,6 +5887,45 @@ function jsonEtag(obj, request, rev) {
   return res;
 }
 
+// ── GET /4ai/board ETag · If-None-Match 304 (2026-12-30) ────────────────────────────────────────
+//  · 응답 본문에서 매초 흔들리는 시각·나이 칸(최상위 at · *ago_s · *age_s)만 빼고 키를 정렬한
+//    결정적 JSON 을 SHA-256 → 앞 20hex 강한 ETag `"<20hex>"`. 판 내용·상태가 그대로면 몇 번을 불러도 같은 값.
+//  · 200 응답: ETag + Cache-Control: private, no-cache.  본문은 예전과 한 글자도 다르지 않다(새 필드 없음).
+//  · If-None-Match 가 그 ETag(또는 * · W/ 약한 형식) 와 맞으면 304 Not Modified · 빈 본문 · 같은 ETag · Cache-Control.
+//  · 헤더 없는 기존 호출자는 200 그대로(하위 호환 100%). CORS · traceparent 는 바깥 fetch 래퍼가 붙인다.
+const BOARD_ETAG_VOLATILE = new Set(["ago_s", "age_s", "render_age_s", "state_age_s"]);
+function boardEtagCanon(v, depth = 0) {
+  if (Array.isArray(v)) return v.map((x) => boardEtagCanon(x, depth + 1));
+  if (v && typeof v === "object") {
+    const out = {};
+    for (const k of Object.keys(v).sort()) {
+      if (BOARD_ETAG_VOLATILE.has(k) || (depth === 0 && k === "at")) continue;
+      out[k] = boardEtagCanon(v[k], depth + 1);
+    }
+    return out;
+  }
+  return v;
+}
+export async function boardEtagOf(board) {
+  const bytes = new TextEncoder().encode(JSON.stringify(boardEtagCanon(board)));
+  const d = await crypto.subtle.digest("SHA-256", bytes);
+  return '"' + [...new Uint8Array(d)].slice(0, 10).map((b) => b.toString(16).padStart(2, "0")).join("") + '"';
+}
+function ifNoneMatchHit(request, etag) {
+  const inm = request && request.headers ? request.headers.get("if-none-match") : null;
+  if (!inm) return false;
+  const norm = (s) => String(s || "").trim().replace(/^W\//, "");
+  const mine = norm(etag);
+  return inm.split(",").map(norm).some((s) => s === "*" || s === mine);
+}
+async function boardEtagResponse(board, request) {
+  const etag = await boardEtagOf(board);
+  const headers = { etag, "cache-control": "private, no-cache" };
+  if (ifNoneMatchHit(request, etag)) return new Response(null, { status: 304, headers });
+  return new Response(JSON.stringify(board), { status: 200,
+    headers: { "content-type": "application/json; charset=utf-8", ...headers } });
+}
+
 // ── T29 실시간 푸시(SSE) — 쓰기가 있으면 폴링을 기다리지 않고 그 자리에서 밀어 준다 ──────────────
 // GET /4ai/events → text/event-stream. 첫 마디 `event: hello` 에 지금 rev(폴링과 같은 값), 이어서
 // 쓰기마다 `event: update` {rev, type, id, owner, state, note}. 10초마다 `: ping` 주석.
@@ -5863,6 +5952,10 @@ const EVENTS_WAKE_MAXWAIT_MS = 1000;
 const EVENTS_OUTBOX_MAX = 64;             // 보관 상한(넘치면 가장 오래된 것부터 DLQ 로 — 메모리·DO 안전)
 const EVENTS_OUTBOX_MAX_ATTEMPTS = 3;     // 받을 곳이 있는데도 전달이 계속 실패하면 이 횟수 뒤 DLQ
 const EVENTS_DLQ_MAX = 20;                // DLQ 고리 크기(capped ring buffer)
+// 2026-12-30: 조건부 Outbox 알람 — outbox 에 밀린 것이 있을 때만 걸고, 다 비우면 지운다(평상시 알람 0개 → hibernation 그대로).
+const EVENTS_OUTBOX_ALARM_MS = 15000;     // 첫 재시도 알람 지연(15s) — 알람 재시도마다 2배씩(15→30→60s) · EVENTS_OUTBOX_MAX_ATTEMPTS 회까지
+const EVENTS_OUTBOX_ALARM_MAX_MS = 60000; // 백오프 상한
+const EVENTS_OUTBOX_DEADMAN_MS = 30000;   // alarm() 진입 직후 deadman 선알람(30s) — 재시도 도중 isolate 가 죽어도 다시 깨난다
 // 2026-12-30: 선택적 publish 멱등성(dedup) — (source, idempotency_key) → seq 고리. opt-in · 하위 호환 100%.
 const EVENTS_DEDUP_MAX = 128;             // (source:idempotency_key) → n 고리 상한(FIFO eviction)
 const EVENTS_DEDUP_KEY_MAX = 128;         // 정규화한 dedupKey 최대 길이(문자)
@@ -6198,6 +6291,10 @@ export class FleetEventHub {
     this.droppedSeq = 0;      // 2026-12-30: DLQ 로 버려진 이벤트 중 가장 큰 seq — sync(afterSeq) 의 gap 판정(ev:outbox 에 저장)
     this.dedup = new Map();   // 2026-12-30: (source:idempotency_key) → seq — publish 멱등성 고리(opt-in)
     this.dedupHits = 0;       // 2026-12-30: 이번 인스턴스에서 중복으로 접은 publish 수(ws_dedup_hits)
+    this.outboxAlarmArmed = false;   // 2026-12-30: 지금 Outbox 알람이 걸려 있다고 보는지(통계·시험용 · 실제 값은 storage.getAlarm)
+    this.outboxAlarmAtMs = null;
+    this.outboxAlarmRuns = 0;        // 이번 인스턴스에서 alarm() 이 불린 횟수
+    this.outboxDeadmanArmed = 0;     // 이번 인스턴스에서 deadman 선알람을 건 횟수
     try {
       if (typeof WebSocketRequestResponsePair !== "undefined" && state && typeof state.setWebSocketAutoResponse === "function") {
         state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -6222,6 +6319,7 @@ export class FleetEventHub {
       if (url.pathname === "/stats") {
         await this.ensureLoaded();
         const ws = this.wsSocketInfo();
+        const alarmAt = await this.outboxAlarmAt();
         return json({ ok: true, clients: this.clients.size, ws_clients: ws.length, total_clients: this.clients.size + ws.length,
           ws_wake: ws.filter((x) => x.wake).length, ws_unsynced: ws.filter((x) => x.synced === false).length,
           ws_debounce_on: ws.filter((x) => x.wake && x.debounce).length,
@@ -6231,6 +6329,7 @@ export class FleetEventHub {
           ws_dedup_hits: this.dedupHits || 0, ws_dedup_size: this.dedup ? this.dedup.size : 0,
           ws_acked_seq: Object.fromEntries(ws.filter((x) => x.label && x.ackedSeq > 0).map((x) => [x.label, x.ackedSeq])),
           ws_outbox_pending: (this.outbox || []).length, ws_outbox_retried: this.outboxRetried || 0,
+          ws_outbox_alarm_armed: alarmAt !== null,
           ws_dlq_count: this.dlqTotal || 0, ws_dlq: (this.dlq || []).slice(-5),
           recent: this.recent.length,
           last_id: this.recent.length ? this.recent[this.recent.length - 1].n : null,
@@ -6345,7 +6444,92 @@ export class FleetEventHub {
     this.outbox.push(entry);
     this.outboxDirty = true;
     try { this.saveOutbox(); } catch (_) { /* 없음 */ }
+    // 2026-12-30: 밀린 것이 생겼을 때만 조건부 알람 무장(이미 더 이른 알람이 있으면 다시 쓰지 않는다).
+    try { const p = this.armOutboxAlarm(); if (p && typeof p.catch === "function") p.catch(() => {}); } catch (_) { /* 알람 없음 */ }
     return entry;
+  }
+
+  // ── 조건부 Outbox 알람 (2026-12-30) ──────────────────────────────────────────────────────────
+  //  · outbox 가 비었으면 절대 알람을 걸지 않는다(평상시 hibernation 영향 0).
+  //  · outboxAdd 가 밀린 것을 적재하면 armOutboxAlarm() — 이미 더 이른 알람이 있으면 setAlarm 을 다시 쓰지 않는다.
+  //  · alarm(): outbox 가 있으면 ① 먼저 deadman 선알람(기본 30s) → ② retryOutbox() →
+  //    ③ 아직 남았으면 알람 재시도 횟수(alarmTries)가 EVENTS_OUTBOX_MAX_ATTEMPTS 미만일 때만 다음 재시도 예약(15→30→60s),
+  //    ④ 다 비었거나 횟수를 다 쓰면 deleteAlarm → DO 가 깨끗이 잔다(남은 것은 다음 publish · wsConnect 가 재시도).
+  outboxAlarmBaseMs() { return clampInt(this.env && this.env.EVENTS_OUTBOX_ALARM_MS, 10, 300000, EVENTS_OUTBOX_ALARM_MS); }
+  outboxAlarmMaxMs() { return Math.max(this.outboxAlarmBaseMs(), clampInt(this.env && this.env.EVENTS_OUTBOX_ALARM_MAX_MS, 10, 600000, EVENTS_OUTBOX_ALARM_MAX_MS)); }
+  outboxDeadmanMs() { return clampInt(this.env && this.env.EVENTS_OUTBOX_DEADMAN_MS, 10, 300000, EVENTS_OUTBOX_DEADMAN_MS); }
+  outboxAlarmDelayMs(tries = null) {
+    const base = this.outboxAlarmBaseMs();
+    const t = tries === null
+      ? (this.outbox || []).reduce((m, x) => Math.max(m, Number(x.alarmTries) || 0), 0)
+      : Math.max(0, Math.floor(Number(tries) || 0));
+    const n = t <= 1 ? 0 : Math.min(t - 1, 4);   // 1회차 → base(15s) · 2회차 → 30s · 3회차 → 60s …
+    return Math.min(base * Math.pow(2, n), this.outboxAlarmMaxMs());
+  }
+  async outboxAlarmAt() {
+    const st = this.state && this.state.storage;
+    if (!st || typeof st.getAlarm !== "function") return null;
+    try { const a = await st.getAlarm(); return Number.isFinite(Number(a)) && Number(a) > 0 ? Number(a) : null; } catch (_) { return null; }
+  }
+  async armOutboxAlarm(delayMs) {
+    const st = this.state && this.state.storage;
+    if (!st || typeof st.setAlarm !== "function") return false;
+    if (!this.outbox || !this.outbox.length) return false;   // 빈 outbox — 절대 무장하지 않는다
+    const delay = Math.max(1, Math.floor(Number.isFinite(Number(delayMs)) ? Number(delayMs) : this.outboxAlarmDelayMs()));
+    const target = Date.now() + delay;
+    const cur = await this.outboxAlarmAt();
+    if (cur !== null && cur <= target) return false;   // 이미 더 이른 알람이 있다 — setAlarm 쓰기 생략
+    try { await st.setAlarm(target); this.outboxAlarmArmed = true; this.outboxAlarmAtMs = target; return true; }
+    catch (_) { return false; }
+  }
+  async clearOutboxAlarm() {
+    const st = this.state && this.state.storage;
+    if (!st || typeof st.deleteAlarm !== "function") return false;
+    const cur = await this.outboxAlarmAt();
+    if (cur === null) { this.outboxAlarmArmed = false; this.outboxAlarmAtMs = null; return false; }   // 걸려 있지 않으면 지우지 않는다
+    try { await st.deleteAlarm(); this.outboxAlarmArmed = false; this.outboxAlarmAtMs = null; return true; }
+    catch (_) { return false; }
+  }
+  outboxReceivers() {
+    try {
+      const ws = this.wsSocketInfo().filter((x) => x.synced !== false && !(typeof x.ws.readyState === "number" && x.ws.readyState !== 1));
+      return ws.length + (this.clients ? this.clients.size : 0);
+    } catch (_) { return 0; }
+  }
+  // DO alarm() — Outbox 조건부 재시도. 돌려주는 요약은 시험용(런타임은 무시).
+  async alarm() {
+    await this.ensureLoaded();
+    this.outboxAlarmRuns = (this.outboxAlarmRuns || 0) + 1;
+    if (!this.outbox || !this.outbox.length) { await this.clearOutboxAlarm(); return { ok: true, pending: 0, action: "cleared" }; }
+    const st = this.state && this.state.storage;
+    // ① deadman 선알람 — retryOutbox 도중 isolate 가 죽어도 30초 뒤 다시 깨난다.
+    if (st && typeof st.setAlarm === "function") {
+      const target = Date.now() + this.outboxDeadmanMs();
+      try { await st.setAlarm(target); this.outboxAlarmArmed = true; this.outboxAlarmAtMs = target; this.outboxDeadmanArmed = (this.outboxDeadmanArmed || 0) + 1; }
+      catch (_) { /* 알람을 못 걸어도 재시도는 그대로 */ }
+    }
+    // 알람 재시도 횟수 증가 — 항목과 함께 ev:outbox 에 저장된다(다음 alarm() 이 이어 센다).
+    let maxTries = 0;
+    for (const x of this.outbox) { x.alarmTries = (Number(x.alarmTries) || 0) + 1; if (x.alarmTries > maxTries) maxTries = x.alarmTries; }
+    this.outboxDirty = true;
+    let threw = false;
+    try { await this.retryOutbox(); } catch (_) { threw = true; }
+    const pending = (this.outbox || []).length;
+    if (pending > 0) {
+      if (threw) { try { await this.saveOutbox(); } catch (_) { /* 저장 실패는 무시 */ } return { ok: false, pending, action: "deadman_error" }; }   // 선알람(+30s)이 그대로 남는다 — 다음에 다시 시도
+      const cap = this.outboxMaxAttempts();
+      if (maxTries < cap) {   // ② 아직 횟수가 남았다 — 다음 재시도 예약(15→30→60s … 상한 60s)
+        const delay = this.outboxAlarmDelayMs(maxTries);
+        try { await st.setAlarm(Date.now() + delay); this.outboxAlarmArmed = true; this.outboxAlarmAtMs = Date.now() + delay; } catch (_) { /* 없음 */ }
+        return { ok: true, pending, action: "rescheduled", delay_ms: delay, tries: maxTries };
+      }
+      // ③ 알람 재시도 횟수를 다 썼다 — 알람을 지우고 잔다(남은 것은 다음 publish · wsConnect 가 재시도).
+      await this.clearOutboxAlarm();
+      return { ok: true, pending, action: "exhausted", tries: maxTries };
+    }
+    // ④ 다 비웠다 — 알람을 지워 DO 가 깨끗이 잔다.
+    await this.clearOutboxAlarm();
+    return { ok: true, pending: 0, action: "drained" };
   }
 
   // 밀린 outbox 를 지금 살아 있는 받는 곳에 다시 보낸다. 돌려주는 값 = 이번에 전달한 건수.
@@ -8259,7 +8443,7 @@ async function route(request, env, ctx, traceparent) {
         return new Response(boardMd(b), { headers: { "content-type": "text/markdown; charset=utf-8", "cache-control": "no-store",
           "access-control-allow-origin": "*" } });
       }
-      return json(b);
+      return boardEtagResponse(b, request);
     }
     if (path === "/usage/report" || path === "/4ai/usage/report") {
       if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
@@ -8584,7 +8768,7 @@ export default {
         let path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
         if (path === "/ai") path = "/4ai";
         else if (path.startsWith("/ai/")) path = "/4ai/" + path.slice(4);
-        if (PUBLIC_READ.has(path)) { try { res.headers.set("access-control-allow-origin", "*"); res.headers.set("access-control-expose-headers", "traceparent"); } catch (_) { /* 불변 헤더 */ } }
+        if (PUBLIC_READ.has(path)) { try { res.headers.set("access-control-allow-origin", "*"); res.headers.set("access-control-expose-headers", "traceparent, etag"); } catch (_) { /* 불변 헤더 */ } }
       }
       try { res.headers.set("traceparent", outTp); } catch (_) { /* 101 업그레이드 등 불변 머리글 */ }
       return res;
