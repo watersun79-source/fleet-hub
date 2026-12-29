@@ -991,19 +991,22 @@ const MCP_TOOLS = [
       "action=add: 할 일을 올린다(title · detail · owner: me · chatgpt · claude · gemini · pickle · user · any). " +
       "kind=ask 면 4-AI 파이프라인이 다음 회차 질문으로 같이 풀고 결과를 note 로 단다. 사람이 할 일은 owner=user — 피클이 사용자에게 전한다. " +
       "action=update: id 의 state(todo · doing · blocked · done · dropped) · note(결과 · 막힌 이유) · owner(me 면 내가 맡음). " +
+      "action=claim: id 를 집는다(doing · owner=나 · 서버가 lease_epoch 를 하나 올려 돌려 준다). " +
+      "update · claim 에 lease_epoch 를 명시하면 지금 값과 같을 때만 반영하고 다르면 409 stale_lease 로 거부한다(생략하면 예전과 같다). " +
       "개인정보 · 비밀값은 쓰지 않는다(치환된다). 인증: 슬롯 토큰.",
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["status", "add", "update"] },
+        action: { type: "string", enum: ["status", "add", "update", "claim"] },
         doing: { type: "string", maxLength: 120, description: "status: 지금 하는 일 한 줄" },
         state: { type: "string", description: "status: working·idle·blocked·away / add·update: todo·doing·blocked·done·dropped" },
         title: { type: "string", maxLength: 120, description: "add: 할 일 한 줄" },
         detail: { type: "string", maxLength: 400, description: "add: 자세히(선택)" },
         kind: { type: "string", enum: ["task", "ask"], default: "task", description: "ask = 4-AI 가 같이 풀 질문" },
         owner: { type: "string", enum: ["me", "chatgpt", "claude", "gemini", "pickle", "muse", "grok", "oracle", "user", "4ai", "any"] },
-        id: { type: "string", description: "update: 할 일 번호(T12)" },
+        id: { type: "string", description: "update · claim: 할 일 번호(T12)" },
         note: { type: "string", maxLength: 400, description: "update: 결과 · 막힌 이유 · 넘기는 말" },
+        lease_epoch: { type: "integer", minimum: 0, description: "선택: 읽은 lease_epoch — 다르면 409 stale_lease(current_epoch)" },
         as: { type: "string", enum: ["chatgpt", "claude", "gemini", "pickle"], description: "공유 토큰을 쓸 때만" },
         token: { type: "string", description: "슬롯 토큰(헤더를 못 쓸 때만)" },
       },
@@ -1812,6 +1815,112 @@ async function hmacSign(secret, data) {
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret),
     { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return b64url(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(data)));
+}
+
+// ── 선택적 요청 봉투 HMAC-SHA256 + nonce + 시각 창 (opt-in · 2026-12-29) ──────────────────────────
+// 기본은 꺼짐(off): 헤더(X-Fleet-Sig · X-Fleet-Ts · X-Fleet-Nonce)가 없고 HMAC_REQUIRED 도 없으면
+//   기존 Bearer 토큰 클라이언트(muse-vm · oracle-muse-wake · 피클 · 클로드 …)는 100% 그대로 통과한다.
+// 헤더가 하나라도 붙어 오거나 HMAC_REQUIRED=1 이면 아래 봉투를 검증한다(HMAC_SECRET, 없으면 FLEET_HMAC_SECRET).
+// 서명 대상(canonical): "METHOD\nPATH\nTS\nNONCE\nSHA256_HEX(raw body)" — METHOD 대문자 · path 는 요청 pathname 그대로.
+//   서명 = hex(HMAC-SHA256(secret, canonical)). X-Fleet-Sig 는 hex 또는 sha256=<hex> · v1=<hex>.
+//   시각 창: |now - ts| <= HMAC_WINDOW_S(기본 10초, 1~120). ts 는 unix 초(1e12 이상이면 ms 로 보고 초로 바꾼다).
+//   nonce: 8~64자 [A-Za-z0-9._:-] · 서명이 맞은 뒤에만 bounded in-memory 캐시에 넣고 중복이면 거부(replay).
+export function hmacCanonical({ method, path, ts, nonce, bodyHash }) {
+  return `${String(method || "GET").toUpperCase()}\n${String(path || "/")}\n${String(ts)}\n${String(nonce)}\n${String(bodyHash || "")}`;
+}
+
+export async function hmacBodyHash(body) {
+  const bytes = typeof body === "string" ? new TextEncoder().encode(body)
+    : body instanceof Uint8Array ? body
+    : body instanceof ArrayBuffer ? new Uint8Array(body) : new Uint8Array(0);
+  const d = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function hmacHex(secret, message) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// 같은 입력으로 클라이언트가 서명을 만들 때 쓰는 헬퍼(시험 · 문서 · 클라이언트 공용).
+export async function hmacSignEnvelope({ secret, method = "POST", path = "/", ts, nonce, body = "" }) {
+  const msg = hmacCanonical({ method, path, ts, nonce, bodyHash: await hmacBodyHash(body) });
+  return hmacHex(secret, msg);
+}
+
+// bounded nonce 재사용 캐시 — 상한을 넘으면 가장 오래 들어온 것부터 버린다(메모리 안전).
+export function createNonceCache(max = 1024) {
+  const cap = Math.max(1, Math.floor(Number(max)) || 1024);
+  const m = new Map();
+  const prune = (nowMs) => { for (const [k, exp] of [...m]) if (exp <= nowMs) m.delete(k); };
+  return {
+    _m: m,
+    size: () => m.size,
+    prune,
+    // true = 처음 보는 nonce(등록됨) · false = 아직 살아 있는 중복(replay)
+    use(nonce, expMs, nowMs = Date.now()) {
+      const cur = m.get(nonce);
+      if (cur !== undefined && cur > nowMs) return false;
+      if (m.size >= cap) prune(nowMs);
+      while (m.size >= cap) m.delete(m.keys().next().value);
+      m.set(nonce, expMs);
+      return true;
+    },
+  };
+}
+const hmacNonceCache = createNonceCache(2048);
+
+// 순수 검증 헬퍼 — HTTP 밖에서도 그대로 부를 수 있다. {ok:true} 또는 {ok:false, error}.
+export async function verifyHmacEnvelope({ secret, method = "POST", path = "/", ts, nonce, sig, body = "", nowMs, windowS = 10, nonces = null } = {}) {
+  if (!secret || typeof secret !== "string") return { ok: false, error: "hmac_secret_missing" };
+  const tsS = String(ts ?? "").trim();
+  if (!/^\d{1,16}$/.test(tsS)) return { ok: false, error: "hmac_bad_ts" };
+  let tsN = Number(tsS);
+  if (tsN >= 1e12) tsN = Math.floor(tsN / 1000);   // 밀리초로 보낸 것은 초로
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const win = Math.max(1, Math.floor(Number(windowS) || 10));
+  if (Math.abs(now / 1000 - tsN) > win) return { ok: false, error: "hmac_skew", window_s: win };
+  const nc = String(nonce ?? "");
+  if (!/^[A-Za-z0-9._:-]{8,64}$/.test(nc)) return { ok: false, error: "hmac_bad_nonce" };
+  const sigHex = String(sig ?? "").trim().toLowerCase().replace(/^(?:sha256=|v1=)/, "");
+  if (!/^[0-9a-f]{64}$/.test(sigHex)) return { ok: false, error: "hmac_bad_sig" };
+  const msg = hmacCanonical({ method, path, ts: tsN, nonce: nc, bodyHash: await hmacBodyHash(body) });
+  let valid = false;
+  try {
+    const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret),
+      { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+    valid = await crypto.subtle.verify("HMAC", key, hexBytes(sigHex), new TextEncoder().encode(msg));   // 일정 시간 비교
+  } catch (_) { valid = false; }
+  if (!valid) return { ok: false, error: "hmac_bad_sig" };
+  if (nonces && typeof nonces.use === "function") {
+    const expMs = Math.max(now + 1000, (tsN + win) * 1000 + 1000);
+    if (!nonces.use(nc, expMs, now)) return { ok: false, error: "hmac_replay" };
+  }
+  return { ok: true, ts: tsN, nonce: nc };
+}
+
+function hmacRequiredOn(env) { return ["1", "true", "on", "yes"].includes(String((env && env.HMAC_REQUIRED) || "").trim().toLowerCase()); }
+function hmacSecretOf(env) { return (env && (env.HMAC_SECRET || env.FLEET_HMAC_SECRET)) || ""; }
+function hmacWindowOf(env) { return clampInt(env && env.HMAC_WINDOW_S, 1, 120, 10); }
+
+// 요청 하나를 검사 — 통과면 null, 거부면 Response(401). 헤더 없음 + 기본 off 면 아무 일도 하지 않는다.
+async function hmacGuard(request, env) {
+  const h = request.headers;
+  const present = ["x-fleet-sig", "x-fleet-ts", "x-fleet-nonce"].some((k) => (h.get(k) || "") !== "");
+  const method = String(request.method || "GET").toUpperCase();
+  const mutating = !["GET", "HEAD", "OPTIONS"].includes(method);
+  if (!present && !(hmacRequiredOn(env) && mutating)) return null;
+  if (!present) return json({ ok: false, error: "hmac_required", hint: "X-Fleet-Sig · X-Fleet-Ts · X-Fleet-Nonce 헤더가 필요하다" }, 401);
+  let body = "";
+  if (mutating) { try { body = await request.clone().text(); } catch (_) { body = ""; } }
+  let path = "/";
+  try { path = new URL(request.url).pathname || "/"; } catch (_) { path = "/"; }
+  const v = await verifyHmacEnvelope({ secret: hmacSecretOf(env), method, path, ts: h.get("x-fleet-ts"),
+    nonce: h.get("x-fleet-nonce"), sig: h.get("x-fleet-sig"), body, windowS: hmacWindowOf(env), nonces: hmacNonceCache });
+  if (!v.ok) return json({ ok: false, error: v.error, ...(v.window_s ? { window_s: v.window_s } : {}) }, 401);
+  return null;
 }
 
 // 인가 코드는 KV 에 쓰지 않고 서명으로 만든다(hub KV 쓰기 예산을 건드리지 않는다).
@@ -4212,29 +4321,70 @@ export class BrowserRelay {
       const addNote = boardText(body.note, BOARD_NOTE);
       const task = { id: "T" + n, kind, title, detail: boardText(body.detail, BOARD_DETAIL) || null,
         owner: owner(body.owner, kind === "ask" ? "4ai" : "any"), state, by: agent, at: t, up: t,
+        lease_epoch: 0,
         note: addNote || null, log: addNote ? [{ at: t, by: agent, note: clip(addNote, 80) }] : [] };
       tasks.push(task);
       await this.state.storage.put("bn", n);
       await this.state.storage.put("bt", boardPrune(tasks, t));
       return { ok: true, id: task.id, task };
     }
+    if (action === "claim") {
+      // 2026-12-29 펜싱 토큰 — 일을 집는다(claim): state=doing · owner=나 · lease_epoch 단조 증가(0→1 …).
+      //  본문에 lease_epoch 를 명시했으면 지금 값과 같아야 한다(서버가 기대 epoch +1 을 돌려 준다). 다르면 409 stale_lease.
+      if (agent === "user") return { ok: false, error: "user_no_claim" };
+      const id = String(body.id || "").toUpperCase().slice(0, 12);
+      const task = tasks.find((x) => x.id === id);
+      if (!task) return { ok: false, error: "no_task", id };
+      if (!BOARD_OPEN.has(task.state)) return { ok: false, error: "task_closed", id, state: task.state };
+      const want = boardGivenEpoch(body.lease_epoch);
+      if (Number.isNaN(want)) return { ok: false, error: "bad_lease_epoch" };
+      const curEpoch = leaseEpochOf(task);
+      if (want !== null && want !== curEpoch) return { ok: false, error: "stale_lease", current_epoch: curEpoch, id };
+      const note = boardText(body.note, BOARD_NOTE);
+      const own = body.owner !== undefined ? owner(body.owner, null) : null;
+      const nextOwner = own || (agent === "oracle" && !BOARD_WRITERS.includes(task.owner) ? task.owner : agent);
+      task.state = "doing";
+      task.owner = nextOwner;
+      task.lease_epoch = curEpoch + 1;
+      task.up = t;
+      if (note) task.note = note;
+      task.log = [...(task.log || []), { at: t, by: agent, state: "doing", owner: nextOwner, epoch: task.lease_epoch,
+        ...(note ? { note: clip(note, 80) } : {}) }].slice(-BOARD_LOG);
+      tasks = boardPrune(tasks, t);
+      await this.state.storage.put("bt", tasks);
+      return { ok: true, id, task, lease_epoch: task.lease_epoch, claimed: true };
+    }
     if (action === "update") {
       const id = String(body.id || "").toUpperCase().slice(0, 12);
       const task = tasks.find((x) => x.id === id);
       if (!task) return { ok: false, error: "no_task", id };
+      // 2026-12-29 펜싱 토큰 — 클라이언트가 lease_epoch 를 명시했을 때만 검사한다(생략은 예전과 100% 같다).
+      const want = boardGivenEpoch(body.lease_epoch);
+      if (Number.isNaN(want)) return { ok: false, error: "bad_lease_epoch" };
+      const curEpoch = leaseEpochOf(task);
+      if (want !== null && want !== curEpoch) return { ok: false, error: "stale_lease", current_epoch: curEpoch, id };
       const next = BOARD_STATES.includes(body.state) ? body.state : null;
       const note = boardText(body.note, BOARD_NOTE);
       const own = body.owner !== undefined ? owner(body.owner, null) : null;
+      if (!next && !note && !own && want !== null) {
+        // epoch 만 확인하는 낙관적 잠금(변경 없음) — 저장된 epoch 를 돌려 준다.
+        return { ok: true, id, task, lease_epoch: curEpoch, unchanged: true };
+      }
       if (!next && !note && !own) return { ok: false, error: "nothing_to_update" };
+      const prevState = task.state;
       if (next) task.state = next;
       if (note) task.note = note;
       if (own) task.owner = own;
+      // doing 으로 전환할 때마다 펜싱 epoch 를 하나 올린다(옛 워커의 늦은 update 는 409 stale_lease).
+      let bumped = false;
+      if (next === "doing" && prevState !== "doing") { task.lease_epoch = curEpoch + 1; bumped = true; }
+      else if (task.lease_epoch === undefined) task.lease_epoch = curEpoch;
       task.up = t;
       task.log = [...(task.log || []), { at: t, by: agent, ...(next ? { state: next } : {}), ...(own ? { owner: own } : {}),
-        ...(note ? { note: clip(note, 80) } : {}) }].slice(-BOARD_LOG);
+        ...(bumped ? { epoch: task.lease_epoch } : {}), ...(note ? { note: clip(note, 80) } : {}) }].slice(-BOARD_LOG);
       tasks = boardPrune(tasks, t);
       await this.state.storage.put("bt", tasks);
-      return { ok: true, id, task };
+      return { ok: true, id, task, lease_epoch: leaseEpochOf(task) };
     }
     return { ok: false, error: "bad_action" };
   }
@@ -4880,6 +5030,19 @@ const REASON_KO = { quota_paced: "몫 아낌", no_fire: "Fire 없음", backoff: 
 
 function boardText(v, n) { return scrubText(String(v ?? "")).replace(/\s+/g, " ").trim().slice(0, n); }
 
+// 2026-12-29 펜싱 토큰(lease_epoch) — 없던 옛 항목은 0 으로 보고, claim · doing 전환마다 1 씩 올린다.
+function leaseEpochOf(task) {
+  const n = Math.floor(Number(task && task.lease_epoch));
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+// 클라이언트가 본문에 lease_epoch 를 명시했는가 — 생략(null) · 양의 정수 · 잘못된 값(NaN).
+function boardGivenEpoch(v) {
+  if (v === undefined || v === null || v === "") return null;
+  if (typeof v === "boolean") return NaN;
+  const n = Number(v);
+  return Number.isInteger(n) && n >= 0 ? n : NaN;
+}
+
 // 열린 일은 모두 두고, 닫힌 일은 7일 · 20개까지만(새것부터).
 function boardPrune(tasks, t) {
   const closed = tasks.filter((x) => !BOARD_OPEN.has(x.state) && t - (Number(x.up) || 0) < BOARD_CLOSED_DAYS * 86400)
@@ -4991,6 +5154,7 @@ function boardAis(state, self, board, nowMs) {
 
 function slimTask(x, t) {
   return { id: x.id, kind: x.kind || "task", title: x.title, owner: x.owner, state: x.state, by: x.by,
+    lease_epoch: leaseEpochOf(x),
     ago_s: t - (Number(x.up) || 0), ...(x.detail ? { detail: x.detail } : {}), ...(x.note ? { note: x.note } : {}) };
 }
 
@@ -5054,7 +5218,7 @@ async function buildBoard(env, opts = {}) {
     notes: board && Array.isArray(board.notes) ? board.notes : [],
     board_ok: !!board,
     stamp: boardStamp(tasks, board && board.notes),
-    write: "update_board {action: status|add|update} · POST /4ai/board — 슬롯 토큰",
+    write: "update_board {action: status|add|update|claim} · lease_epoch(선택 · 다르면 409 stale_lease) · POST /4ai/board — 슬롯 토큰",
   };
 }
 
@@ -5382,6 +5546,10 @@ const EVENTS_MAX_CLIENTS = 64;       // 감시 슬롯 30 + 여유
 // 2026-12-29: wake 버스트 묶음(debounce) — trailing-edge 200ms · maxWait 1000ms. 시험은 env 로 줄인다.
 const EVENTS_WAKE_DEBOUNCE_MS = 200;
 const EVENTS_WAKE_MAXWAIT_MS = 1000;
+// 2026-12-29: 전달 실패한 wake/이벤트를 조용히 버리지 않는 경량 bounded Outbox + DLQ (DO 저장소 ev:outbox).
+const EVENTS_OUTBOX_MAX = 64;             // 보관 상한(넘치면 가장 오래된 것부터 DLQ 로 — 메모리·DO 안전)
+const EVENTS_OUTBOX_MAX_ATTEMPTS = 3;     // 받을 곳이 있는데도 전달이 계속 실패하면 이 횟수 뒤 DLQ
+const EVENTS_DLQ_MAX = 20;                // DLQ 고리 크기(capped ring buffer)
 const SSE_HEADERS = {
   "content-type": "text/event-stream; charset=utf-8",
   "cache-control": "no-store, no-cache, must-revalidate",
@@ -5693,6 +5861,11 @@ export class FleetEventHub {
     this.wakeBuf = new Map(); // wake 소켓별 보류 중인 묶음 {first,last,count,firstAt,timer,done}
     this.wsDebounced = 0;  // 이번 인스턴스에서 묶음으로 접은 wake 프레임 수(통계용 · hibernation 에서 0 으로 돌아간다)
     this.wsAcked = 0;      // 이번 인스턴스에서 ackedSeq 가 실제로 전진한 ack 수(통계용)
+    this.outbox = [];      // 전달 실패한 이벤트 재시도 큐 — {seq, kind, at, attempts, firstAt}
+    this.dlq = [];         // 재시도 초과 · 상한 넘침 DLQ 고리 — {seq, kind, at, attempts, reason, dlqAt}
+    this.dlqTotal = 0;     // DLQ 로 보낸 누적 수(ws_dlq_count)
+    this.outboxRetried = 0;   // 재시도 성공 누적 수(이번 인스턴스)
+    this.outboxDirty = false;
     try {
       if (typeof WebSocketRequestResponsePair !== "undefined" && state && typeof state.setWebSocketAutoResponse === "function") {
         state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -5723,6 +5896,8 @@ export class FleetEventHub {
           ws_debounce_pending: this.wakeBuf ? this.wakeBuf.size : 0,
           ws_debounced: this.wsDebounced || 0, ws_acked: this.wsAcked || 0,
           ws_acked_seq: Object.fromEntries(ws.filter((x) => x.label && x.ackedSeq > 0).map((x) => [x.label, x.ackedSeq])),
+          ws_outbox_pending: (this.outbox || []).length, ws_outbox_retried: this.outboxRetried || 0,
+          ws_dlq_count: this.dlqTotal || 0, ws_dlq: (this.dlq || []).slice(-5),
           recent: this.recent.length,
           last_id: this.recent.length ? this.recent[this.recent.length - 1].n : null,
           labels: [...this.clients.values()].map((c) => c.label).filter(Boolean).slice(0, 64),
@@ -5748,7 +5923,114 @@ export class FleetEventHub {
       if (Array.isArray(saved.recent) && !this.recent.length) {
         this.recent = saved.recent.filter((e) => e && Number.isFinite(Number(e.n))).slice(-EVENTS_KEEP);
       }
+      // 2026-12-29 Outbox · DLQ 도 hibernation 뒤 되살린다(ev:outbox 한 키).
+      const savedQ = await st.get("ev:outbox");
+      if (savedQ && typeof savedQ === "object") {
+        if (Array.isArray(savedQ.outbox) && !this.outbox.length) {
+          this.outbox = savedQ.outbox.filter((x) => x && Number.isFinite(Number(x.seq))).slice(-this.outboxMax());
+        }
+        if (Array.isArray(savedQ.dlq) && !this.dlq.length) {
+          this.dlq = savedQ.dlq.filter((x) => x && Number.isFinite(Number(x.seq))).slice(-this.dlqMax());
+        }
+        if (Number(savedQ.dlqTotal) > this.dlqTotal) this.dlqTotal = Number(savedQ.dlqTotal) || 0;
+      }
     } catch (_) { /* 저장소를 못 읽어도 실시간 푸시는 그대로 */ }
+  }
+
+  // ── Outbox · DLQ (2026-12-29) ──────────────────────────────────────────────────────────────
+  //  · 전달 실패한 이벤트는 seq 만 담아 outbox 에 적재(본문은 recent 에서 찾는다 — DO 저장소 작게).
+  //  · publish · 새 WS 연결 때 retryOutbox 가 살아 있는 소켓(SSE 포함)에 다시 보낸다. 하나라도 받으면 성공.
+  //  · 받을 곳은 있는데 전부 실패하면 attempts++ → EVENTS_OUTBOX_MAX_ATTEMPTS 넘으면 DLQ 고리로 격리.
+  //  · 받을 곳이 아직 없으면 시도 횟수를 늘리지 않고 기다린다(오프라인 기간을 실패로 세지 않는다 — 재연결땐 sync/replay).
+  //  · 변경이 있을 때만 ev:outbox 에 쓴다(평소 publish 추가 쓰기 0).
+  outboxMax() { return clampInt(this.env && this.env.EVENTS_OUTBOX_MAX, 1, 500, EVENTS_OUTBOX_MAX); }
+  outboxMaxAttempts() { return clampInt(this.env && this.env.EVENTS_OUTBOX_MAX_ATTEMPTS, 1, 20, EVENTS_OUTBOX_MAX_ATTEMPTS); }
+  dlqMax() { return clampInt(this.env && this.env.EVENTS_DLQ_MAX, 1, 200, EVENTS_DLQ_MAX); }
+
+  async saveOutbox() {
+    if (!this.outboxDirty) return;
+    this.outboxDirty = false;
+    const st = this.state && this.state.storage;
+    if (!st || typeof st.put !== "function") return;
+    try {
+      await st.put("ev:outbox", { outbox: (this.outbox || []).slice(-this.outboxMax()), dlq: (this.dlq || []).slice(-this.dlqMax()),
+        dlqTotal: this.dlqTotal || 0 });
+    } catch (_) { /* 저장 실패는 푸시를 막지 않는다 */ }
+  }
+
+  dlqPush(entry, reason) {
+    this.dlq.push({ seq: entry.seq, kind: entry.kind || "event", at: entry.at || null, attempts: entry.attempts || 0,
+      reason: reason || "max_attempts", dlqAt: nowSec() });
+    while (this.dlq.length > this.dlqMax()) this.dlq.shift();
+    this.dlqTotal = (this.dlqTotal || 0) + 1;
+    this.outboxDirty = true;
+  }
+
+  outboxAdd(e, reason) {
+    if (!e || !Number.isFinite(Number(e.n))) return null;
+    const seq = Number(e.n);
+    if ((this.outbox || []).some((x) => x.seq === seq)) return null;   // 같은 이벤트는 한 번만 적재
+    const kind = typeof e.type === "string" && e.type ? e.type : (typeof e.event === "string" && e.event ? e.event : "event");
+    const entry = { seq, kind, at: wakeAt(e), attempts: 0, firstAt: nowSec(), reason: reason || "send_failed" };
+    if (this.outbox.length >= this.outboxMax()) {
+      const old = this.outbox.shift();
+      if (old) this.dlqPush(old, "outbox_full");   // 상한 넘침 — 가장 오래된 것부터 DLQ(조용히 버리지 않는다)
+    }
+    this.outbox.push(entry);
+    this.outboxDirty = true;
+    try { this.saveOutbox(); } catch (_) { /* 없음 */ }
+    return entry;
+  }
+
+  // 밀린 outbox 를 지금 살아 있는 받는 곳에 다시 보낸다. 돌려주는 값 = 이번에 전달한 건수.
+  async retryOutbox() {
+    if (!this.outbox || !this.outbox.length) return 0;
+    const pending = this.outbox.slice();
+    const maxAttempts = this.outboxMaxAttempts();
+    let delivered = 0;
+    for (const item of pending) {
+      if (!this.outbox.some((x) => x.seq === item.seq)) continue;   // 그사이 빠졌으면 건너뜀
+      const e = this.recent.find((x) => Number(x.n) === item.seq);
+      if (!e) {   // recent 창에서 밀려나 보낼 본문이 없다 — 유실로 두지 않고 DLQ 에 남긴다
+        this.outbox = this.outbox.filter((x) => x.seq !== item.seq);
+        this.dlqPush(item, "evicted");
+        continue;
+      }
+      const ws = this.wsSocketInfo().filter((x) => x.synced !== false && !(typeof x.ws.readyState === "number" && x.ws.readyState !== 1));
+      const hasSse = this.clients.size > 0;
+      let ok = 0;
+      if (ws.length || hasSse) {
+        const text = renderSse(e);
+        const wakeText = wakeLine(e);
+        for (const x of ws) {
+          try { x.ws.send(x.wake ? wakeText : text); ok++; }
+          catch (_) { try { x.ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
+        }
+        if (hasSse) for (const c of [...this.clients.values()]) { c.send(text); ok++; }
+      }
+      if (ok > 0) {
+        this.outbox = this.outbox.filter((x) => x.seq !== item.seq);
+        this.outboxRetried = (this.outboxRetried || 0) + 1;
+        this.outboxDirty = true;
+        delivered++;
+        continue;
+      }
+      if (ws.length || hasSse) {
+        // 받을 곳은 있는데 전부 실패 — 시도 횟수를 늘리고 상한을 넘으면 DLQ.
+        const cur = this.outbox.find((x) => x.seq === item.seq);
+        if (cur) {
+          cur.attempts = (Number(cur.attempts) || 0) + 1;
+          cur.lastTryAt = nowSec();
+          this.outboxDirty = true;
+          if (cur.attempts >= maxAttempts) {
+            this.outbox = this.outbox.filter((x) => x.seq !== item.seq);
+            this.dlqPush(cur, "max_attempts");
+          }
+        }
+      }
+    }
+    if (this.outboxDirty) await this.saveOutbox();
+    return delivered;
   }
 
   // 살아 있는 WS 소켓과 첨부(slot · since · wake · synced) — state.getWebSockets() 는 hibernation 중에도 남는다.
@@ -5820,6 +6102,8 @@ export class FleetEventHub {
       if (hello) server.send(wake ? wakeHello(hello, this.n || null) : `event: hello\ndata: ${hello}\n\n`);
       if (lastId && !syncFirst) for (const e of this.recent) if (e.n > lastId) server.send(wake ? wakeLine(e) : renderSse(e));
     } catch (_) { /* 방금 연 소켓 */ }
+    // 2026-12-29: 재연결이 Outbox 에 밀린 전달 실패를 펀다(받는 곳이 돌아왔을 때).
+    if (this.outbox && this.outbox.length) { try { await this.retryOutbox(); } catch (_) { /* 재시도 실패는 연결을 막지 않는다 */ } }
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -5889,6 +6173,8 @@ export class FleetEventHub {
 
   async publish(ev) {
     await this.ensureLoaded();
+    // 2026-12-29: 새 이벤트를 보내기 전에 Outbox 에 밀린 실패분을 살아 있는 소켓에 먼저 다시 보낸다(순서 유지).
+    if (this.outbox && this.outbox.length) { try { await this.retryOutbox(); } catch (_) { /* 재시도 실패는 이번 publish 를 막지 않는다 */ } }
     const n = this.nextId();
     const e = { ...ev, n };
     this.recent.push(e);
@@ -5902,11 +6188,11 @@ export class FleetEventHub {
         // 2026-12-29: wake 소켓은 기본으로 burst 묶음(debounce). ?debounce=0|false · a.debounce=false 만 즉시.
         if (x.debounce) { this.queueWake(x.ws, e); continue; }
         try { x.ws.send(wakeText ??= wakeLine(e)); }
-        catch (_) { try { x.ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
+        catch (_) { this.outboxAdd(e, "send_failed"); try { x.ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
         continue;
       }
       try { x.ws.send(text); }
-      catch (_) { try { x.ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
+      catch (_) { this.outboxAdd(e, "send_failed"); try { x.ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
     }
     for (const c of [...this.clients.values()]) c.send(text);
     const st = this.state && this.state.storage;
@@ -5964,7 +6250,7 @@ export class FleetEventHub {
         this.wsDebounced = (this.wsDebounced || 0) + (b.count - 1);
         ws.send(wakeBurstLine(b.last, b.count, b.first.n));
       } else ws.send(wakeLine(b.last));
-    } catch (_) { try { ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
+    } catch (_) { this.outboxAdd(b.last, "send_failed"); try { ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
     try { if (typeof done === "function") done(); } catch (_) { /* 없음 */ }
   }
 
@@ -6198,7 +6484,7 @@ function boardMd(b, opts = {}) {
     L.push("", `${h}# 최근 메모(remember)`);
     for (const n of b.notes) L.push(`- ${kst(n.ts)} ${n.agent}·${n.type}: ${n.text}`);
   }
-  L.push("", "쓰기 update_board: status(내가 하는 일) · add(할 일 — kind:ask 면 4-AI 가 다음 회차에 같이 푼다, owner:user 는 피클이 사용자에게) · update(id · state · note)");
+  L.push("", "쓰기 update_board: status(내가 하는 일) · add(할 일 — kind:ask 면 4-AI 가 다음 회차에 같이 푼다, owner:user 는 피클이 사용자에게) · update(id · state · note) · claim(id) · lease_epoch(선택 — 다르면 409 stale_lease)");
   return L.join("\n");
 }
 
@@ -6280,7 +6566,7 @@ async function boardWrite(request, env, args, ctx) {
     return { status: 429, body: { ok: false, error: "rate_limited", max: rl.max, window_s: rl.window_s, retry_after_s: rl.retry_after_s } };
   }
   const body = { agent };
-  for (const k of ["action", "state", "doing", "title", "detail", "owner", "kind", "id", "note"]) {
+  for (const k of ["action", "state", "doing", "title", "detail", "owner", "kind", "id", "note", "lease_epoch"]) {
     if (args[k] !== undefined && args[k] !== null) body[k] = typeof args[k] === "string" ? args[k].slice(0, 2000) : args[k];
   }
   // T20 ② — 판 글에 주입 의심 문구가 있으면 ⚠주입의심 을 붙여 격리 표시(지우지 않는다).
@@ -6323,7 +6609,9 @@ async function boardWrite(request, env, args, ctx) {
   await audit(env, { agent, action: "board:" + String(args.action || "?"), outcome: res.ok ? "ok" : "denied",
     detail: (res.ok ? (args.id ? String(args.id).slice(0, 12) : null) : String(res.error || "failed").slice(0, 60)) +
       (injectHit ? ` quarantine=${injectHit}:${injectFields.join(",")}` : "") });
-  return { status: res.ok ? 200 : 400, body: res };
+  // 2026-12-29 펜싱 토큰: 옛 lease_epoch 로 덮어쓰려 하면 HTTP 409 Conflict (본문 error:"stale_lease", current_epoch).
+  const status = res.ok ? 200 : (res.error === "stale_lease" ? 409 : 400);
+  return { status, body: res };
 }
 
 // 판 한 건 조회 — 그 일 하나 + AI 짧은 요약. 서버 상태(buildStatus) · brief 는 읽지 않는다(일 하나 보는 데 필요 없다).
@@ -7486,6 +7774,9 @@ async function handleChatroom(request, env, ctx, url) {
 }
 
 async function route(request, env, ctx) {
+    // 선택적 요청 HMAC 봉투(opt-in) — 헤더도 없고 HMAC_REQUIRED 도 없으면 즉시 통과(하위 호환 100%).
+    const hm = await hmacGuard(request, env);
+    if (hm) return hm;
     const url = new URL(request.url);
     let path = url.pathname.replace(/\/+$/, "") || "/";
     // AI-hub 이름 통일 별칭(2026-12-17): /ai/* → /4ai/*. 기존 /4ai/* 는 그대로 살아 있다.
