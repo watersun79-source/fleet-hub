@@ -6382,6 +6382,148 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     wj23.ws_dlq_count === 0 && wj23.ws_outbox_pending === 0, JSON.stringify(wj23).slice(0, 500));
 }
 
+// 16-WST) 2026-12-31 (PR #94) — superseded 소켓 톰스톤 · CLOSING(readyState>=2) 가드 · ?dedupe=0 레거시 보존
+{
+  class WsFake5 {
+    constructor() { this.att = null; this.sent = []; this.closed = false; this.readyState = 1; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att ? JSON.parse(JSON.stringify(this.att)) : null; }
+    send(s) { if (this.closed || this.readyState !== 1) throw new Error("closed"); this.sent.push(s); }
+    close(code, reason) { this.closed = true; this.closeCode = code; this.closeReason = reason; this.readyState = 2; }   // CLOSING — 목록에 남는다
+  }
+  function wsState5() {
+    const m = new Map(); const sockets = [];
+    return {
+      _m: m, _sockets: sockets,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+      },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); },
+      // CF 처럼 닳힌(CLOSING) 소켓도 잠시 더 돌려준다 — 톰스톤·readyState 가드가 필요한 이유
+      getWebSockets() { return sockets.slice(); },
+      setWebSocketAutoResponse(p) { this._auto = p; },
+      waitUntil(p) { (this._waits = this._waits || []).push(p); },
+    };
+  }
+  const RealResponse = globalThis.Response;
+  const hadPair = Object.prototype.hasOwnProperty.call(globalThis, "WebSocketPair");
+  const RealPair = globalThis.WebSocketPair;
+  class NodeResponse101t extends RealResponse {
+    constructor(body, init) {
+      if (init && Number(init.status) === 101) { super(null, { headers: init.headers || {} }); this._wsStatus = 101; this.webSocket = init.webSocket || null; }
+      else super(body, init);
+    }
+    get status() { return this._wsStatus || super.status; }
+  }
+  globalThis.Response = NodeResponse101t;
+  globalThis.WebSocketPair = class { constructor() { this[0] = { side: "client" }; this[1] = new WsFake5(); this[1].side = "server"; } };
+  const conn = async (hub, st, qs) => {
+    const res = await hub.fetch(new Request("https://events/ws?" + qs, { headers: { upgrade: "websocket" } }));
+    return { res, sock: st._sockets[st._sockets.length - 1] };
+  };
+  const statsOf = async (hub) => (await hub.fetch(new Request("https://events/stats"))).json();
+  try {
+    const st = wsState5();
+    const hub = new FleetEventHub(st, { EVENTS_PING_MS: "60000" });
+
+    // WST-1) 같은 slot 재연결 → 옛 소켓 톰스톤(첨부 교체 · slot "" · wake/synced false) + 1012 replaced · 카운터 +1
+    const s1 = (await conn(hub, st, "slot=tomb-1&mode=wake")).sock;
+    check("WST: 첫 연결 slot=tomb-1 · wake · 첨부 그대로", s1.att.slot === "tomb-1" && s1.att.wake === true && s1.att.replaced === undefined && s1.closed === false, JSON.stringify(s1.att));
+    const s2 = (await conn(hub, st, "slot=tomb-1")).sock;
+    check("WST: 재연결 → 옛 소켓 첨부가 톰스톤 {slot:\"\", replaced:true, replacedAt, wake:false, synced:false}",
+      s1.att && s1.att.replaced === true && s1.att.slot === "" && s1.att.wake === false && s1.att.synced === false && typeof s1.att.replacedAt === "number" &&
+      Object.keys(s1.att).sort().join(",") === "replaced,replacedAt,slot,synced,wake", JSON.stringify(s1.att));
+    check("WST: 옛 소켓 1012 replaced · 새 소켓 생존 · 새 첨부 slot=tomb-1",
+      s1.closed === true && s1.closeCode === 1012 && s1.closeReason === "replaced" && s2.closed === false && s2.att.slot === "tomb-1", JSON.stringify({ c: s1.closeCode, r: s1.closeReason, n: s2.att }));
+    check("WST: 톰스톤 소켓이 getWebSockets() 에 CLOSING(readyState 2)으로 아직 남아 있다(CF 동작 재현)", st.getWebSockets().includes(s1) && s1.readyState === 2, String(s1.readyState));
+    let sj = await statsOf(hub);
+    check("WST: stats ws_superseded_tombstoned=1 · ws_clients=1(톰스톤 제외) · ws_wake=0 · ws_labels [tomb-1]",
+      sj.ws_superseded_tombstoned === 1 && sj.ws_clients === 1 && sj.ws_wake === 0 && (sj.ws_labels || []).join(",") === "tomb-1", JSON.stringify({ t: sj.ws_superseded_tombstoned, c: sj.ws_clients, w: sj.ws_wake, l: sj.ws_labels }));
+
+    // WST-2) 톰스톤 소켓은 방송(fan-out) · wake · wsSocketInfo 에서 빠진다
+    check("WST: wsSocketInfo() 에 톰스톤 소켓 없음", hub.wsSocketInfo().every((x) => x.ws !== s1), String(hub.wsSocketInfo().length));
+    const s1SentBefore = s1.sent.length;
+    const t1 = await hub.publish({ type: "note", text: "tomb-broadcast", agent: "pickle" });
+    check("WST: broadcast(SSE full) 가 톰스톤 소켓에 안 간다 · 산 소켓만 받는다", t1.ok === true && s1.sent.length === s1SentBefore && s2.sent.length === 1 && s2.sent[0].includes("event: update"),
+      JSON.stringify({ t1, old: s1.sent.length, nw: s2.sent.length }));
+    const w1 = (await conn(hub, st, "slot=tomb-w&mode=wake&debounce=0")).sock;
+    const w2 = (await conn(hub, st, "slot=tomb-w&mode=wake&debounce=0")).sock;
+    const w1Sent = w1.sent.length;
+    const t2 = await hub.publish({ type: "note", text: "tomb-wake", agent: "pickle" });
+    check("WST: wake fan-out 이 톰스톤 wake 소켓을 건너뛴다 · 새 wake 소켓만 받는다", w1.att.replaced === true && w1.sent.length === w1Sent && w2.sent.length === 1 && JSON.parse(w2.sent[0]).type === "wake" && JSON.parse(w2.sent[0]).seq === t2.id,
+      JSON.stringify({ old: w1.sent.length, nw: w2.sent }));
+    sj = await statsOf(hub);
+    check("WST: ws_clients=2(산 소켓 s2·w2) · ws_wake=1 · ws_superseded_tombstoned=2",
+      sj.ws_clients === 2 && sj.ws_wake === 1 && sj.ws_superseded_tombstoned === 2, JSON.stringify({ c: sj.ws_clients, w: sj.ws_wake, t: sj.ws_superseded_tombstoned }));
+
+    // WST-3) 톰스톤 소켓의 늦은 ack · sync · ping 은 전부 무시 — ev:ack:<slot> 덮어쓰기 불가 · acked 응답 0
+    const seqA = hub.recent[hub.recent.length - 1].n;
+    await hub.webSocketMessage(w2, JSON.stringify({ type: "ack", seq: seqA }));   // 산 소켓이 먼저 ack
+    const ackBefore = (await statsOf(hub)).ws_acked;
+    const w1Len = w1.sent.length;
+    const seqLate = seqA + 100000;
+    await hub.webSocketMessage(w1, JSON.stringify({ type: "ack", seq: seqLate }));   // 톰스톤 소켓의 늦은 ack
+    const ackRec = st._m.get("ev:ack:tomb-w");
+    const sjAck = await statsOf(hub);
+    check("WST: 톰스톤 소켓의 늦은 ack → ev:ack:tomb-w 안 덮어씀 · acked 응답 0 · ws_acked 불변",
+      !!ackRec && ackRec.seq === seqA && w1.sent.length === w1Len && sjAck.ws_acked === ackBefore && w1.att.ackedSeq === undefined,
+      JSON.stringify({ rec: ackRec, sent: w1.sent.length, acked: sjAck.ws_acked }));
+    await hub.webSocketMessage(w1, JSON.stringify({ type: "sync", afterSeq: 0 }));   // 늦은 sync — replay 금지
+    await hub.webSocketMessage(w1, "ping");
+    check("WST: 톰스톤 소켓의 늦은 sync · ping 도 무시(프레임 0 · pong 없음 · 첨부 synced 안 붙음)",
+      w1.sent.length === w1Len && w1.att.synced === false && w1.att.slot === "", JSON.stringify({ sent: w1.sent.length, att: w1.att }));
+
+    // WST-4) readyState 2 (CLOSING) 소켓은 톰스톤 첨부가 없어도 wsSocketInfo() 가 건너뛴다
+    const hal = new WsFake5(); hal.serializeAttachment({ slot: "closing-x", since: 1, wake: true }); hal.readyState = 2;
+    st.acceptWebSocket(hal, ["closing-x"]);
+    const info = hub.wsSocketInfo();
+    sj = await statsOf(hub);
+    check("WST: readyState 2(CLOSING) 소켓은 wsSocketInfo() 에서 제외 · ws_clients·ws_wake·ws_labels 불변",
+      !info.some((x) => x.ws === hal) && sj.ws_clients === 2 && sj.ws_wake === 1 && !(sj.ws_labels || []).includes("closing-x"),
+      JSON.stringify({ n: info.length, c: sj.ws_clients, w: sj.ws_wake, l: sj.ws_labels }));
+    const halSent = hal.sent.length;
+    await hub.publish({ type: "note", text: "closing-skip", agent: "pickle" });
+    check("WST: readyState 2 소켓에는 broadcast 도 안 간다", hal.sent.length === halSent && hal.sent.length === 0, String(hal.sent.length));
+    await hub.webSocketMessage(hal, JSON.stringify({ type: "ack", seq: seqLate }));
+    check("WST: readyState 2 소켓의 메시지도 무시(ev:ack 기록 0)", st._m.get("ev:ack:closing-x") === undefined && hal.sent.length === halSent);
+
+    // WST-5) ?dedupe=0 · ?dedupe=false 레거시 보존 — 톰스톤 0 · 같은 slot 모두 생존 · 카운터 불변
+    const cBefore = (await statsOf(hub)).ws_superseded_tombstoned;
+    const l1 = (await conn(hub, st, "slot=legacy-t&dedupe=0")).sock;
+    const l2 = (await conn(hub, st, "slot=legacy-t&dedupe=0")).sock;
+    const l3 = (await conn(hub, st, "slot=legacy-t&dedupe=false")).sock;
+    check("WST: ?dedupe=0|false 는 레거시 그대로 — 같은 slot 모두 생존 · replaced 첨부 없음",
+      l1.closed === false && l2.closed === false && l3.closed === false && l1.att.replaced === undefined && l1.att.slot === "legacy-t" && !l2.att.replaced,
+      JSON.stringify({ a: l1.att, b: l2.att }));
+    sj = await statsOf(hub);
+    check("WST: ?dedupe=0 은 톰스톤 카운터를 올리지 않는다", sj.ws_superseded_tombstoned === cBefore, JSON.stringify({ now: sj.ws_superseded_tombstoned, before: cBefore }));
+
+    // WST-6) 정원 초과 evictOldest 도 톰스톤 — 쫓겨난 소켓은 슬롯 소유권을 잃는다
+    const st6 = wsState5();
+    for (let i = 0; i < 64; i++) { const w = new WsFake5(); w.serializeAttachment({ slot: "s" + i, since: 1000 + i }); st6.acceptWebSocket(w, ["s" + i]); }
+    const hub6 = new FleetEventHub(st6, {});
+    hub6.evictOldest();
+    const ev = st6._sockets[0];
+    check("WST: evictOldest — 가장 오래된 소켓 톰스톤(slot \"\" · replaced:true) + 1012 replaced · 카운터 1 · wsSocketInfo 63",
+      ev.att.replaced === true && ev.att.slot === "" && ev.closeCode === 1012 && hub6.wsSupersededTombstoned === 1 && hub6.wsSocketInfo().length === 63 && st6._sockets[63].closed === false,
+      JSON.stringify({ att: ev.att, n: hub6.wsSocketInfo().length }));
+
+    // WST-7) 워커 경유 GET /ai/events?stats=1 에도 ws_superseded_tombstoned 가 실린다
+    const wenvT = { FLEET_KV: makeKV(), EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hub.fetch(new Request(i, init)) }) } };
+    const wresT = await worker.fetch(new Request(base + "/ai/events?stats=1"), wenvT);
+    const wjT = await wresT.json();
+    check("WST: GET /ai/events?stats=1 → ws_superseded_tombstoned=2 · ws_clients · ws_unsynced 유지",
+      wresT.status === 200 && wjT.ok === true && wjT.ws_superseded_tombstoned === 2 && typeof wjT.ws_clients === "number" && typeof wjT.ws_unsynced === "number",
+      JSON.stringify({ t: wjT.ws_superseded_tombstoned, c: wjT.ws_clients }));
+  } finally {
+    globalThis.Response = RealResponse;
+    if (hadPair) globalThis.WebSocketPair = RealPair; else delete globalThis.WebSocketPair;
+  }
+}
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);
