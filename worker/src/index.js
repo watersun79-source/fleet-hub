@@ -7187,6 +7187,13 @@ export class FleetEventHub {
         const text = renderSse(e);
         const wakeText = wakeLine(e);
         for (const x of ws) {
+          // 2026-12-31 (PR #96): retryOutbox 경로에서도 닫기 상한(> closeWater) 초과 시 4409 톰스톤 종료(느린 소비자 격리)
+          if (this.wsBufferedOverClose(x.ws)) {
+            deferred++;
+            this.wsSlowConsumerClosed = (this.wsSlowConsumerClosed || 0) + 1;
+            this.tombstoneSocket(x.ws, "slow_consumer", 4409);
+            continue;
+          }
           // 2026-12-30: 백프레셔 상한을 넘은 피어는 시도하지 않고 미룬다(시도 횟수를 늘리지 않는다).
           if (this.wsBufferedOver(x.ws)) { deferred++; this.wsBackpressureDeferred = (this.wsBackpressureDeferred || 0) + 1; continue; }
           try { x.ws.send(x.wake ? wakeText : text); ok++; }
