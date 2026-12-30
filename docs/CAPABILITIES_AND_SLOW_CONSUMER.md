@@ -33,6 +33,7 @@
 - `ws_superseded_tombstoned` 는 superseded(`1012`) 톰스톤만 센다. slow consumer 는 `ws_slow_consumer_closed` 로 따로 센다.
 - `wsSend` 반환값: 정상 `"sent"` · 실패 `"failed"` · 보류 `"deferred"` · slow consumer 종료 `false`.
 - wake 디바운스 flush(`flushWake`) 경로도 같은 `wsSend` 를 쓰므로 같은 가드가 걸린다.
+- **PR #96 (2026-12-31)**: `retryOutbox()` 경로에도 같은 닫기 상한 가드가 걸린다 — outbox 재전송 때 `bufferedAmount > closeWater` 인 피어는 시도하지 않고 `tombstoneSocket(ws, "slow_consumer", 4409)` + `ws_slow_consumer_closed` +1, 항목은 `attempts` 를 늘리지 않고 outbox 에 남는다(`ws_backpressure_deferred` 는 늘지 않는다). `highWater < bufferedAmount <= closeWater` 는 예전처럼 보류만(`ws_backpressure_deferred` +1 · 소켓 유지). 다른 건강한 피어가 받으면 outbox 항목은 지워지고 `outboxRetried` +1. `ws_superseded_tombstoned`(`1012` 전용)는 그대로다.
 
 ## 관측 — `/ai/events?stats=1`
 
@@ -44,9 +45,14 @@
 - PR #83~#94 동작 전부: gap-first replay, 톰스톤(`1012 replaced`), outbox/DLQ, 토큰 버킷, nonce, debounce, ack/sync.
 - 비-wake SSE hello · `?dedupe=0|false` · 빈 slot 연결.
 
-## 시험 (`node worker/test/local.test.mjs` → 1212 passed, 0 failed)
+## 시험 (`node worker/test/local.test.mjs` → 1216 passed, 0 failed · PR #96 후)
 
-신규 `16-WSH` 블록 16건:
+신규 `16-WSR` 블록 4건 (PR #96 · `retryOutbox()` 4409 가드):
+- 단일 WS `bufferedAmount` 9 MiB(> 8 MiB) → `retryOutbox()` 가 4409 `slow_consumer` 톰스톤 종료 · `ws_slow_consumer_closed` 1 · `ws_superseded_tombstoned` 0 · `ws_backpressure_deferred` 0 · outbox 항목 유지 · `attempts` 0 · `outbox_retried` 0.
+- 두 피어(느린 피어 9 MiB · 건강한 피어) → 느린 피어만 4409 · 건강한 피어가 같은 이벤트를 받음 · outbox 비움 · `outbox_retried` 1.
+- 경계 `bufferedAmount == closeWater`(8 MiB) → 보류만(`ws_backpressure_deferred` 1 · `ws_slow_consumer_closed` 0 · 소켓 생존 · outbox 유지).
+
+`16-WSH` 블록 16건 (PR #95):
 - `WS_BACKPRESSURE_CLOSE_WATER` 기본 8 MiB · `WS_CAPABILITIES` 목록 7개.
 - wake hello 에 `capabilities` 전체 · 클라이언트가 보낸 값 무시 · `hello={}` 최소형에도 실림 · hello 없는 연결은 첫 마디 없음 · 레거시 SSE hello 불변.
 - env `WS_BACKPRESSURE_CLOSE_WATER` 클램프(기본 8 MiB · 2048 · 0→1 · 거대값→64 MiB).

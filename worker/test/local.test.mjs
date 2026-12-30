@@ -6709,6 +6709,108 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   }
 }
 
+// 16-WSR) 2026-12-31 (PR #96) — retryOutbox() 경로의 4409 SLOW_CONSUMER 닫기 상한 가드
+{
+  class WsFake7 {
+    constructor() { this.att = null; this.sent = []; this.closed = false; this.readyState = 1; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att ? JSON.parse(JSON.stringify(this.att)) : null; }
+    send(s) { if (this.closed || this.readyState !== 1) throw new Error("closed"); this.sent.push(s); }
+    close(code, reason) { this.closed = true; this.closeCode = code; this.closeReason = reason; this.readyState = 2; }
+  }
+  function wsState7() {
+    const m = new Map(); const sockets = [];
+    return {
+      _m: m, _sockets: sockets,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+      },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); },
+      getWebSockets() { return sockets.slice(); },
+      setWebSocketAutoResponse(p) { this._auto = p; },
+      waitUntil(p) { (this._waits = this._waits || []).push(p); },
+    };
+  }
+  const RealResponse7 = globalThis.Response;
+  const hadPair7 = Object.prototype.hasOwnProperty.call(globalThis, "WebSocketPair");
+  const RealPair7 = globalThis.WebSocketPair;
+  class NodeResponse101w extends RealResponse7 {
+    constructor(body, init) {
+      if (init && Number(init.status) === 101) { super(null, { headers: init.headers || {} }); this._wsStatus = 101; this.webSocket = init.webSocket || null; }
+      else super(body, init);
+    }
+    get status() { return this._wsStatus || super.status; }
+  }
+  globalThis.Response = NodeResponse101w;
+  globalThis.WebSocketPair = class { constructor() { this[0] = { side: "client" }; this[1] = new WsFake7(); this[1].side = "server"; } };
+  const conn7 = async (hub, st, qs) => {
+    await hub.fetch(new Request("https://events/ws?" + qs, { headers: { upgrade: "websocket" } }));
+    return st._sockets[st._sockets.length - 1];
+  };
+  const stats7 = async (hub) => (await hub.fetch(new Request("https://events/stats"))).json();
+  try {
+    // WSR-1) 단일 WS · bufferedAmount > closeWater(기본 8MiB, 9MiB) → 4409 slow_consumer 톰스톤 종료 · outbox 유지 · attempts 0
+    const st1 = wsState7();
+    const hub1 = new FleetEventHub(st1, { EVENTS_PING_MS: "60000" });
+    const slow1 = await conn7(hub1, st1, "slot=wsr-slow&mode=wake&debounce=0");
+    const p1 = await hub1.publish({ type: "note", text: "wsr-1", at: "2026-12-31T03:10:01.000Z" });
+    slow1.bufferedAmount = 9 * 1024 * 1024;
+    hub1.outboxAdd({ n: p1.id, type: "note", at: "2026-12-31T03:10:01.000Z" }, "send_failed");
+    const d1 = await hub1.retryOutbox();
+    const sj1 = await stats7(hub1);
+    check("WSR: retryOutbox bufferedAmount > closeWater(9MiB) → 4409 slow_consumer 톰스톤 close · slow_consumer_closed 1 · superseded 0 · deferred 0",
+      d1 === 0 && slow1.closed === true && slow1.closeCode === 4409 && slow1.closeReason === "slow_consumer" &&
+      slow1.att && slow1.att.replaced === true && slow1.att.slot === "" && slow1.att.wake === false && slow1.att.synced === false &&
+      sj1.ws_slow_consumer_closed === 1 && sj1.ws_superseded_tombstoned === 0 && sj1.ws_backpressure_deferred === 0,
+      JSON.stringify({ d: d1, code: slow1.closeCode, reason: slow1.closeReason, att: slow1.att, s: sj1.ws_slow_consumer_closed, t: sj1.ws_superseded_tombstoned, bp: sj1.ws_backpressure_deferred }));
+    check("WSR: retryOutbox 4409 로 닫아도 항목은 outbox 에 남고 attempts 0 · outbox_retried 0",
+      hub1.outbox.length === 1 && hub1.outbox[0].seq === p1.id && Number(hub1.outbox[0].attempts) === 0 &&
+      sj1.ws_outbox_pending === 1 && sj1.ws_outbox_retried === 0 && (hub1.outboxRetried || 0) === 0,
+      JSON.stringify({ ob: hub1.outbox, pend: sj1.ws_outbox_pending, r: sj1.ws_outbox_retried }));
+
+    // WSR-2) 두 피어 — 느린 피어는 4409, 건강한 피어가 받으면 outbox 비움 · outboxRetried +1
+    const st2 = wsState7();
+    const hub2 = new FleetEventHub(st2, { EVENTS_PING_MS: "60000" });
+    const slow2 = await conn7(hub2, st2, "slot=wsr-slow2&mode=wake&debounce=0");
+    const ok2 = await conn7(hub2, st2, "slot=wsr-ok2&mode=wake&debounce=0");
+    const p2 = await hub2.publish({ type: "note", text: "wsr-2", at: "2026-12-31T03:10:02.000Z" });
+    const okBefore = ok2.sent.length;
+    slow2.bufferedAmount = 9 * 1024 * 1024;
+    hub2.outboxAdd({ n: p2.id, type: "note", at: "2026-12-31T03:10:02.000Z" }, "send_failed");
+    const d2 = await hub2.retryOutbox();
+    const sj2 = await stats7(hub2);
+    let ok2Last = null;
+    try { ok2Last = JSON.parse(ok2.sent[ok2.sent.length - 1] || "null"); } catch (_) { ok2Last = null; }
+    check("WSR: 두 피어 중 느린 피어만 4409 톰스톤 · 건강한 피어는 같은 이벤트를 받음 · outbox 비움 · outbox_retried 1",
+      slow2.closed === true && slow2.closeCode === 4409 && slow2.closeReason === "slow_consumer" && ok2.closed === false &&
+      ok2.sent.length === okBefore + 1 && !!ok2Last && ok2Last.type === "wake" && ok2Last.seq === p2.id &&
+      d2 === 1 && hub2.outbox.length === 0 && (hub2.outboxRetried || 0) === 1 && sj2.ws_outbox_retried === 1 && sj2.ws_outbox_pending === 0 &&
+      sj2.ws_slow_consumer_closed === 1 && sj2.ws_superseded_tombstoned === 0 && sj2.ws_backpressure_deferred === 0,
+      JSON.stringify({ d: d2, slowCode: slow2.closeCode, okN: ok2.sent.length - okBefore, okLast: ok2Last, ob: hub2.outbox.length, r: sj2.ws_outbox_retried, s: sj2.ws_slow_consumer_closed, t: sj2.ws_superseded_tombstoned, bp: sj2.ws_backpressure_deferred }));
+
+    // WSR-3) 경계값 bufferedAmount == closeWater(8MiB) — 보류만(deferred +1 · slow_consumer_closed 0 · 소켓 생존)
+    const st3 = wsState7();
+    const hub3 = new FleetEventHub(st3, { EVENTS_PING_MS: "60000" });
+    const bound3 = await conn7(hub3, st3, "slot=wsr-bound&mode=wake&debounce=0");
+    const p3 = await hub3.publish({ type: "note", text: "wsr-3", at: "2026-12-31T03:10:03.000Z" });
+    bound3.bufferedAmount = 8 * 1024 * 1024;
+    hub3.outboxAdd({ n: p3.id, type: "note", at: "2026-12-31T03:10:03.000Z" }, "send_failed");
+    const d3 = await hub3.retryOutbox();
+    const sj3 = await stats7(hub3);
+    check("WSR: retryOutbox bufferedAmount == closeWater(8MiB) → 보류만 · deferred 1 · slow_consumer_closed 0 · 소켓 생존 · outbox 유지 attempts 0",
+      d3 === 0 && bound3.closed === false && bound3.readyState === 1 && bound3.att.replaced === undefined &&
+      sj3.ws_backpressure_deferred === 1 && sj3.ws_slow_consumer_closed === 0 && sj3.ws_superseded_tombstoned === 0 &&
+      hub3.outbox.length === 1 && hub3.outbox[0].seq === p3.id && Number(hub3.outbox[0].attempts) === 0 && sj3.ws_outbox_retried === 0,
+      JSON.stringify({ d: d3, closed: bound3.closed, bp: sj3.ws_backpressure_deferred, s: sj3.ws_slow_consumer_closed, ob: hub3.outbox }));
+  } finally {
+    globalThis.Response = RealResponse7;
+    if (hadPair7) globalThis.WebSocketPair = RealPair7; else delete globalThis.WebSocketPair;
+  }
+}
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);
