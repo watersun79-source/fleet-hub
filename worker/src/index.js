@@ -6580,6 +6580,7 @@ export class FleetEventHub {
     this.outboxRetried = 0;   // 재시도 성공 누적 수(이번 인스턴스)
     this.outboxDirty = false;
     this.wsGapSent = 0;       // 2026-12-30: 이번 인스턴스에서 WS 소켓에 보낸 명시적 gap 마커 수(통계용)
+    this.wsGapFirstSkipped = 0; // 2026-12-31 (PR #93): gap-first 로 부분 tail replay 를 건너뛴 sync 응답 수(ws_gap_first_skipped)
     this.droppedSeq = 0;      // 2026-12-30: DLQ 로 버려진 이벤트 중 가장 큰 seq — sync(afterSeq) 의 gap 판정(ev:outbox 에 저장)
     this.dedup = new Map();   // 2026-12-30: (source:idempotency_key) → seq — publish 멱등성 고리(opt-in)
     this.dedupHits = 0;       // 2026-12-30: 이번 인스턴스에서 중복으로 접은 publish 수(ws_dedup_hits)
@@ -6670,6 +6671,7 @@ export class FleetEventHub {
           ws_debounce_on: ws.filter((x) => x.wake && x.debounce).length,
           ws_debounce_pending: this.wakeBuf ? this.wakeBuf.size : 0,
           ws_debounced: this.wsDebounced || 0, ws_acked: this.wsAcked || 0, ws_gap_sent: this.wsGapSent || 0,
+          ws_gap_first_skipped: this.wsGapFirstSkipped || 0,
           ws_dropped_seq: this.droppedSeq || 0,
           ws_dedup_hits: this.dedupHits || 0, ws_dedup_size: this.dedup ? this.dedup.size : 0,
           ws_acked_seq: Object.fromEntries(ws.filter((x) => x.label && x.ackedSeq > 0).map((x) => [x.label, x.ackedSeq])),
@@ -7562,6 +7564,8 @@ export class FleetEventHub {
       //  · afterSeq(= 마지막으로 받은 seq = SSE `id:`) 보다 큰 recent 이벤트만 순서대로 한 번 보낸다.
       //  · 이어서 {"type":"synced", synced:true, afterSeq, latest, oldest, replayed, gap} 1줄.
       //  · gap:true 면 afterSeq 가 recent 창(최근 32건 · 32KB)보다 오래되어 다 못 메꿨을 수 있다 — 클라이언트는 HTTP pull.
+      //  · 2026-12-31 (PR #93) Gap-First Replay: gap 판정을 replay 루프보다 먼저 한다. gap && afterSeq>0 이면
+      //    부분 tail 을 보내지 않고 {"type":"gap", oldest_seq, reason, requested_seq} 프레임을 먼저, 이어서 synced(gap_first_skipped:true, replayed:0).
       await this.ensureLoaded();
       const raw = m.afterSeq !== undefined ? m.afterSeq : m.after_seq;
       let a = {};
@@ -7580,25 +7584,43 @@ export class FleetEventHub {
       }
       const wake = a.wake === true;
       this.clearWake(ws);   // replay 가 latest 까지 던진다 — 보류 중인 wake 묶음은 중복이 되므로 버린다
-      let replayed = 0;
-      for (const e of this.recent) {
-        if (!(e.n > afterSeq)) continue;
-        try { ws.send(wake ? wakeLine(e) : renderSse(e)); replayed++; } catch (_) { break; }
-      }
       const oldest = this.recent.length ? this.recent[0].n : null;
       const latest = this.n || null;
       // 2026-12-30: 명시적 gap 마커 — 유실 경로 둘을 모두 본다(침묵 유실 금지).
       //  ① recent 링 버퍼가 afterSeq 직후 이벤트를 이미 덮어씀(연속 replay 불가)
       //  ② Outbox 오버플로/재시도 초과로 이벤트가 DLQ 로 드롭됨(droppedSeq 가 afterSeq 보다 뒤)
+      // 2026-12-31 (PR #93) Gap-First Replay — 이 판정을 replay 루프보다 먼저 한다.
+      //  · gap === true && afterSeq > 0: 부분 tail 을 보내지 않는다(replayed=0) — gap 프레임 먼저, 이어서 synced(gap_first_skipped:true).
+      //  · afterSeq === 0: 첫 연결(커서 없음) — 예전처럼 recent 전부를 보낸다(하위 호환 · docs/GAP_FIRST_REPLAY.md).
       const gapEvicted = (this.n || 0) > 0 && afterSeq < (oldest === null ? this.n : oldest);
       const gapDropped = (this.droppedSeq || 0) > 0 && afterSeq < (this.droppedSeq || 0);
       const gap = gapEvicted || gapDropped;
+      const gapReason = gapDropped ? "dropped" : "evicted";
+      const gapFirst = gap && afterSeq > 0;
+      let replayed = 0;
+      if (gapFirst) {
+        const gapJson = JSON.stringify({ type: "gap", oldest_seq: oldest, reason: gapReason, requested_seq: requestedSeq });
+        let gapFrameSent = false;
+        try {
+          ws.send(wake ? gapJson : `event: gap\ndata: ${gapJson}\n\n`);
+          gapFrameSent = true;
+        } catch (_) { /* 닫힘 */ }
+        if (gapFrameSent) {
+          this.wsGapSent = (this.wsGapSent || 0) + 1;
+          this.wsGapFirstSkipped = (this.wsGapFirstSkipped || 0) + 1;
+        }
+      } else {
+        for (const e of this.recent) {
+          if (!(e.n > afterSeq)) continue;
+          try { ws.send(wake ? wakeLine(e) : renderSse(e)); replayed++; } catch (_) { break; }
+        }
+      }
       a.synced = true;
       a.afterSeq = afterSeq;
       a.syncedAt = nowSec();
       try { ws.serializeAttachment(a); } catch (_) { /* 없음 */ }
       try { ws.send(JSON.stringify({ type: "synced", synced: true, afterSeq, latest, oldest, replayed, gap,
-        oldest_seq: oldest, requested_seq: requestedSeq })); } catch (_) { /* 닫힘 */ }
+        gap_first_skipped: gapFirst, oldest_seq: oldest, requested_seq: requestedSeq })); } catch (_) { /* 닫힘 */ }
     }
   }
 
