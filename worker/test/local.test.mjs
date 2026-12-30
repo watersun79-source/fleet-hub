@@ -2603,12 +2603,18 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     const last2 = JSON.parse(sy2.sent[sy2.sent.length - 1]);
     check("WSX: wake+sync synced 뒤 publish 는 wake 1줄", last2.type === "wake" && last2.seq === p10.id, JSON.stringify(last2));
 
-    // WSX-6) gap — afterSeq 가 recent 창보다 오래되면 gap:true (클라이언트는 HTTP pull 로 폴백)
+    // WSX-6) gap-first — afterSeq 가 recent 창보다 오래되면 부분 tail 을 보내지 않고 gap 프레임 먼저 (클라이언트는 HTTP pull 로 폴백)
     const before3 = sy.sent.length;
     await hub.webSocketMessage(sy, JSON.stringify({ type: "sync", afterSeq: 1 }));
+    const gapFrames3 = sy.sent.slice(before3);
+    const gapLine3 = gapFrames3.find((s) => s.startsWith("event: gap\ndata: "));
+    let gapObj3 = null;
+    try { gapObj3 = gapLine3 ? JSON.parse(gapLine3.slice(gapLine3.indexOf("data: ") + 6).trim()) : null; } catch (_) { gapObj3 = null; }
     const done3 = JSON.parse(sy.sent[sy.sent.length - 1]);
-    check("WSX: 오래된 afterSeq → gap:true · replayed=recent 전부", done3.type === "synced" && done3.gap === true && done3.replayed === hub.recent.length &&
-      done3.oldest === hub.recent[0].n && sy.sent.length > before3, JSON.stringify(done3));
+    check("WSX: 오래된 afterSeq → gap 먼저 + synced(gap:true · replayed=0 · gap_first_skipped:true)", done3.type === "synced" && done3.gap === true &&
+      done3.replayed === 0 && done3.gap_first_skipped === true && done3.oldest === hub.recent[0].n && done3.oldest_seq === hub.recent[0].n &&
+      done3.requested_seq === 1 && !!gapObj3 && gapObj3.type === "gap" && gapObj3.oldest_seq === hub.recent[0].n &&
+      gapObj3.requested_seq === 1 && gapFrames3.length === 2 && gapLine3 === gapFrames3[0], JSON.stringify(gapFrames3).slice(0, 300));
 
     // WSX-7) hibernation — 메모리가 비워진 새 인스턴스도 저장소(ev:state)의 recent 로 replay 한다
     const hubB = new FleetEventHub(st, { EVENTS_PING_MS: "1000" });
@@ -4815,18 +4821,28 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       syn.type === "synced" && syn.synced === true && syn.gap === false && syn.afterSeq === e4.id && syn.requested_seq === e4.id &&
       syn.oldest === e1.id && syn.oldest_seq === e1.id && syn.latest === e6.id && syn.replayed === 2, JSON.stringify(syn));
 
-    // 3) 링 버퍼 evicted — afterSeq 가 recent 창보다 오래되면 gap:true · oldest_seq · requested_seq
+    // 3) 링 버퍼 evicted — Gap-First(PR #93): 부분 tail 을 건너뛰고 gap 프레임 먼저 · ws_gap_sent +1
+    const before3g = sx.sent.length;
     await hub.webSocketMessage(sx, JSON.stringify({ type: "sync", afterSeq: 1 }));
+    const f3 = sx.sent.slice(before3g);
+    const g3 = f3.find((s) => s.startsWith("event: gap\ndata: "));
+    let g3o = null;
+    try { g3o = g3 ? JSON.parse(g3.slice(g3.indexOf("data: ") + 6).trim()) : null; } catch (_) { g3o = null; }
     syn = JSON.parse(sx.sent[sx.sent.length - 1]);
-    check("GAP: evicted afterSeq → gap:true · oldest_seq · requested_seq=1", syn.gap === true && syn.requested_seq === 1 &&
-      syn.oldest_seq === e1.id && syn.oldest === e1.id && syn.replayed === 6, JSON.stringify(syn));
+    check("GAP: evicted afterSeq → gap 먼저(reason:evicted) + synced(gap:true · replayed=0 · gap_first_skipped:true · requested_seq=1)",
+      syn.gap === true && syn.gap_first_skipped === true && syn.replayed === 0 && syn.requested_seq === 1 &&
+      syn.oldest_seq === e1.id && syn.oldest === e1.id && !!g3o && g3o.type === "gap" && g3o.reason === "evicted" &&
+      g3o.oldest_seq === e1.id && g3o.requested_seq === 1 && f3.length === 2 && g3 === f3[0], JSON.stringify(f3).slice(0, 300));
+    sj = await statsOf();
+    check("GAP: gap-first 1회 → ws_gap_sent=1 · ws_gap_first_skipped=1", sj.ws_gap_sent === 1 && sj.ws_gap_first_skipped === 1,
+      JSON.stringify({ g: sj.ws_gap_sent, f: sj.ws_gap_first_skipped }));
 
     // 4) afterSeq 생략(ackedSeq fallback) — requested_seq 는 실제 적용 커서 · 예전과 같은 gap
     const { sock: sxNo } = await conn("slot=g-sync2&sync=1");
     await hub.webSocketMessage(sxNo, JSON.stringify({ type: "sync" }));
     syn = JSON.parse(sxNo.sent[sxNo.sent.length - 1]);
-    check("GAP: afterSeq 생략 → requested_seq=실제 커서(0) · gap:true · replayed 6", syn.afterSeq === 0 && syn.requested_seq === 0 &&
-      syn.gap === true && syn.replayed === 6 && syn.oldest_seq === e1.id, JSON.stringify(syn));
+    check("GAP: afterSeq 생략 → requested_seq=실제 커서(0) · gap:true · replayed 6(레거시 유지 · gap_first_skipped:false)", syn.afterSeq === 0 && syn.requested_seq === 0 &&
+      syn.gap === true && syn.replayed === 6 && syn.oldest_seq === e1.id && syn.gap_first_skipped === false, JSON.stringify(syn));
     sx.closed = true; sxNo.closed = true;   // 아래 라이브 gap 알림 수를 세기 쉽게 정리
 
     // 5) 라이브 드롭 — 재시도 중 evicted → DLQ → 살아 있는 wake 소켓에 {"type":"gap",oldest_seq,reason}
@@ -4845,7 +4861,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       Object.keys(gf).sort().join(",") === "oldest_seq,reason,type" && gf.reason === "evicted" && gf.oldest_seq === e1.id,
       JSON.stringify(frames5));
     sj = await statsOf();
-    check("GAP: ws_gap_sent=1 · ws_dropped_seq=드롭 seq(e3) · dlq_count 1", sj.ws_gap_sent === 1 && sj.ws_dropped_seq === e3.id && sj.ws_dlq_count === 1,
+    check("GAP: ws_gap_sent=2(gap-first 1 + 라이브 1) · ws_dropped_seq=드롭 seq(e3) · dlq_count 1", sj.ws_gap_sent === 2 && sj.ws_dropped_seq === e3.id && sj.ws_dlq_count === 1,
       JSON.stringify({ g: sj.ws_gap_sent, d: sj.ws_dropped_seq, dlq: sj.ws_dlq_count }));
 
     // 6) Outbox 오버플로(outbox_full) 드롭 → 같은 gap 프레임 · reason=outbox_full
@@ -4858,19 +4874,26 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     check("GAP: outbox_full 드롭 → gap 프레임 reason=outbox_full · oldest_seq 최고령", !!gf2 && gf2.reason === "outbox_full" &&
       gf2.oldest_seq === e1.id && before6 <= before6b, JSON.stringify(gf2));
     sj = await statsOf();
-    check("GAP: 두 번째 gap 프레임 — ws_gap_sent=2 · ws_dropped_seq=e4", sj.ws_gap_sent === 2 && sj.ws_dropped_seq === e4.id,
+    check("GAP: 두 번째 라이브 gap 프레임 — ws_gap_sent=3 · ws_dropped_seq=e4", sj.ws_gap_sent === 3 && sj.ws_dropped_seq === e4.id,
       JSON.stringify({ g: sj.ws_gap_sent, d: sj.ws_dropped_seq }));
 
-    // 7) Outbox 드롭 워터마크 — afterSeq 가 창 안이어도 드롭 뒤 커서면 synced.gap:true
+    // 7) Outbox 드롭 워터마크 — afterSeq 가 창 안이어도 드롭 뒤 커서면 gap:true (Gap-First: reason dropped · replayed 0)
     const { sock: sx2 } = await conn("slot=g-sync3&sync=1");
+    const b7 = sx2.sent.length;
     await hub.webSocketMessage(sx2, JSON.stringify({ type: "sync", afterSeq: e2.id }));
+    const f7 = sx2.sent.slice(b7);
+    const g7 = f7.find((s) => s.startsWith("event: gap\ndata: "));
+    let g7o = null;
+    try { g7o = g7 ? JSON.parse(g7.slice(g7.indexOf("data: ") + 6).trim()) : null; } catch (_) { g7o = null; }
     syn = JSON.parse(sx2.sent[sx2.sent.length - 1]);
-    check("GAP: Outbox 드롭 뒤 커서 → 창(evicted) 아니어도 synced.gap:true · requested_seq · oldest_seq",
-      syn.gap === true && syn.oldest_seq === e1.id && syn.requested_seq === e2.id && syn.afterSeq === e2.id && syn.replayed === 3, JSON.stringify(syn));
+    check("GAP: Outbox 드롭 뒤 커서 → gap 먼저(reason:dropped) + synced(gap:true · replayed=0 · gap_first_skipped:true)",
+      syn.gap === true && syn.gap_first_skipped === true && syn.oldest_seq === e1.id && syn.requested_seq === e2.id && syn.afterSeq === e2.id &&
+      syn.replayed === 0 && !!g7o && g7o.type === "gap" && g7o.reason === "dropped" && g7o.oldest_seq === e1.id &&
+      g7o.requested_seq === e2.id && f7.length === 2 && g7 === f7[0], JSON.stringify(f7).slice(0, 300));
     await hub.webSocketMessage(sx2, JSON.stringify({ type: "sync", afterSeq: e5.id }));
     syn = JSON.parse(sx2.sent[sx2.sent.length - 1]);
-    check("GAP: 드롭보다 뒤 커서면 gap:false(정상 replay)", syn.gap === false && syn.requested_seq === e5.id && syn.replayed === 1,
-      JSON.stringify(syn));
+    check("GAP: 드롭보다 뒤 커서면 gap:false(정상 replay · gap_first_skipped:false)", syn.gap === false && syn.gap_first_skipped === false &&
+      syn.requested_seq === e5.id && syn.replayed === 1, JSON.stringify(syn));
     sx2.closed = true;
 
     // 8) hibernation — 새 인스턴스도 ev:outbox 의 droppedSeq 를 되살려 gap:true
@@ -4878,8 +4901,8 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     const { sock: syR } = await conn("slot=g-sync4&sync=1", hubR);
     await hubR.webSocketMessage(syR, JSON.stringify({ type: "sync", afterSeq: e2.id }));
     syn = JSON.parse(syR.sent[syR.sent.length - 1]);
-    check("GAP: 잠에서 깬 새 인스턴스도 droppedSeq 되살려 gap:true · requested_seq · oldest_seq", syn.gap === true &&
-      syn.requested_seq === e2.id && syn.oldest_seq === e1.id, JSON.stringify(syn));
+    check("GAP: 잠에서 깬 새 인스턴스도 droppedSeq 되살려 gap:true · gap_first_skipped · requested_seq · oldest_seq", syn.gap === true &&
+      syn.gap_first_skipped === true && syn.replayed === 0 && syn.requested_seq === e2.id && syn.oldest_seq === e1.id, JSON.stringify(syn));
     syR.closed = true;
 
     // 9) 레거시 full 소켓 — `event: gap` + 같은 JSON(id 없음) 로 받고 · gap 뒤에도 정상 SSE/wake 계속(하위 호환)
@@ -4904,11 +4927,141 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       wLive.sent.some((s) => { try { const m = JSON.parse(s); return m.type === "wake" && m.seq === pAfter.id; } catch (_) { return false; } }),
       String(wLive.sent.slice(-1)).slice(0, 120));
     sj = await statsOf();
-    check("GAP: ws_gap_sent 최종 4(정수 누적 — wake 1 + full 1 추가)", sj.ws_gap_sent === 4 && Number.isInteger(sj.ws_gap_sent),
-      JSON.stringify({ g: sj.ws_gap_sent }));
+    check("GAP: ws_gap_sent 최종 6(정수 누적 — gap-first 2 + 라이브 2 + full 1 + wake 1) · ws_gap_first_skipped=2",
+      sj.ws_gap_sent === 6 && Number.isInteger(sj.ws_gap_sent) && sj.ws_gap_first_skipped === 2,
+      JSON.stringify({ g: sj.ws_gap_sent, f: sj.ws_gap_first_skipped }));
   } finally {
     globalThis.Response = RealResponseG;
     if (hadPairG) globalThis.WebSocketPair = RealPairG; else delete globalThis.WebSocketPair;
+  }
+}
+
+// 19-H) 2026-12-31 (PR #93) Gap-First Replay — gap 판정을 replay 앞에 · stale afterSeq>0 는 부분 tail 0 · afterSeq:0 만 레거시
+{
+  class WsFakeH {
+    constructor() { this.att = null; this.sent = []; this.closed = false; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att; }
+    send(s) { if (this.closed) throw new Error("closed"); this.sent.push(s); }
+    close(code, reason) { this.closed = true; this.closeCode = code; this.closeReason = reason; }
+  }
+  function wsStateH() {
+    const m = new Map(); const sockets = [];
+    return { _m: m, _sockets: sockets,
+      storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); }, async list() { return new Map(m); } },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); }, getWebSockets() { return sockets.filter((w) => !w.closed); },
+      setWebSocketAutoResponse() {}, waitUntil() {} };
+  }
+  const RealResponseH = globalThis.Response;
+  const hadPairH = Object.prototype.hasOwnProperty.call(globalThis, "WebSocketPair");
+  const RealPairH = globalThis.WebSocketPair;
+  class NodeResponse101h extends RealResponseH {
+    constructor(body, init) {
+      if (init && Number(init.status) === 101) { super(null, { headers: init.headers || {} }); this._wsStatus = 101; this.webSocket = init.webSocket || null; }
+      else super(body, init);
+    }
+    get status() { return this._wsStatus || super.status; }
+  }
+  globalThis.Response = NodeResponse101h;
+  globalThis.WebSocketPair = class { constructor() { this[0] = { side: "client" }; this[1] = new WsFakeH(); this[1].side = "server"; } };
+  try {
+    const st = wsStateH();
+    const hub = new FleetEventHub(st, { EVENTS_PING_MS: "1000" });
+    const conn = async (qs) => {
+      await hub.fetch(new Request("https://events/ws?" + qs, { headers: { upgrade: "websocket" } }));
+      return st._sockets[st._sockets.length - 1];
+    };
+    const statsOf = async () => (await hub.fetch(new Request("https://events/stats"))).json();
+    const envH = { FLEET_KV: makeKV(), EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hub.fetch(new Request(i, init)) }) } };
+
+    const es = [];
+    for (let i = 1; i <= 6; i++) es.push(await hub.publish({ type: "note", text: "gf-" + i, agent: "pickle", at: `2026-12-31T00:00:0${i}.000Z` }));
+    const [e1, e2, e3, e4, e5, e6] = es;
+    const allRecent = hub.recent.slice();
+
+    // 0) 기본 stats
+    let sj = await statsOf();
+    check("GF: stats 기본 ws_gap_first_skipped=0(정수) · ws_gap_sent=0", sj.ws_gap_first_skipped === 0 && Number.isInteger(sj.ws_gap_first_skipped) && sj.ws_gap_sent === 0,
+      JSON.stringify({ f: sj.ws_gap_first_skipped, g: sj.ws_gap_sent }));
+
+    // 1) stale afterSeq>0 · gapEvicted(wake) — 부분 tail 0 · gap 먼저 · synced(gap:true · replayed:0 · gap_first_skipped:true) · ws_gap_sent +1
+    const w1 = await conn("slot=gf-evict&mode=wake&sync=1&debounce=0");
+    await hub.webSocketMessage(w1, JSON.stringify({ type: "sync", afterSeq: e6.id }));
+    check("GF: 기준 sync(afterSeq=latest) → gap:false · replayed 0", JSON.parse(w1.sent[w1.sent.length - 1]).gap === false, String(w1.sent.slice(-1)[0]));
+    hub.recent = allRecent.slice(-3);   // e4·e5·e6 만 남김 — e2 는 evicted
+    const b1 = w1.sent.length;
+    await hub.webSocketMessage(w1, JSON.stringify({ type: "sync", afterSeq: e2.id }));
+    const f1 = w1.sent.slice(b1).map((s) => JSON.parse(s));
+    const g1 = f1.find((m) => m.type === "gap");
+    const s1 = f1[f1.length - 1];
+    check("GF: evicted stale afterSeq → 부분 tail 0(wake replay 0) · gap 프레임이 먼저",
+      f1.length === 2 && f1[0].type === "gap" && s1.type === "synced" && !f1.some((m) => m.type === "wake"),
+      JSON.stringify(f1).slice(0, 300));
+    check("GF: gap 프레임 = {type, oldest_seq, reason:evicted, requested_seq}(키 4개)",
+      !!g1 && Object.keys(g1).sort().join(",") === "oldest_seq,reason,requested_seq,type" &&
+      g1.oldest_seq === e4.id && g1.reason === "evicted" && g1.requested_seq === e2.id, JSON.stringify(g1));
+    check("GF: synced = gap:true · replayed:0 · gap_first_skipped:true · oldest_seq · requested_seq",
+      s1.synced === true && s1.gap === true && s1.replayed === 0 && s1.gap_first_skipped === true &&
+      s1.afterSeq === e2.id && s1.requested_seq === e2.id && s1.oldest === e4.id && s1.oldest_seq === e4.id && s1.latest === e6.id,
+      JSON.stringify(s1));
+    sj = await statsOf();
+    check("GF: ws_gap_sent=1 · ws_gap_first_skipped=1", sj.ws_gap_sent === 1 && sj.ws_gap_first_skipped === 1, JSON.stringify({ g: sj.ws_gap_sent, f: sj.ws_gap_first_skipped }));
+    const pubH = await (await worker.fetch(new Request(base + "/ai/events?stats=1"), envH)).json();
+    check("GF: GET /ai/events?stats=1 에 ws_gap_first_skipped(=1) · ws_clients · ws_unsynced · ws_gap_sent 유지",
+      pubH.ok === true && pubH.ws_gap_first_skipped === 1 && pubH.ws_gap_sent === 1 && typeof pubH.ws_clients === "number" &&
+      typeof pubH.ws_unsynced === "number", JSON.stringify({ f: pubH.ws_gap_first_skipped, g: pubH.ws_gap_sent, c: pubH.ws_clients }));
+    w1.closed = true;
+
+    // 2) fresh afterSeq>0 — 창 안(no gap) → 정상 replay · gap:false · gap 프레임 없음
+    hub.recent = allRecent.slice();
+    hub.droppedSeq = 0;
+    const w2 = await conn("slot=gf-fresh&mode=wake&sync=1&debounce=0");
+    const b2 = w2.sent.length;
+    await hub.webSocketMessage(w2, JSON.stringify({ type: "sync", afterSeq: e4.id }));
+    const f2 = w2.sent.slice(b2).map((s) => JSON.parse(s));
+    const s2 = f2[f2.length - 1];
+    check("GF: fresh afterSeq → wake replay e5·e6 + synced(gap:false · replayed:2 · gap_first_skipped:false) · gap 프레임 없음",
+      f2.length === 3 && f2[0].type === "wake" && f2[0].seq === e5.id && f2[1].seq === e6.id &&
+      !f2.some((m) => m.type === "gap") && s2.type === "synced" && s2.gap === false && s2.replayed === 2 &&
+      s2.gap_first_skipped === false, JSON.stringify(f2).slice(0, 300));
+    sj = await statsOf();
+    check("GF: no-gap sync 는 카운터 그대로(ws_gap_sent=1 · ws_gap_first_skipped=1)", sj.ws_gap_sent === 1 && sj.ws_gap_first_skipped === 1,
+      JSON.stringify({ g: sj.ws_gap_sent, f: sj.ws_gap_first_skipped }));
+
+    // 3) stale afterSeq>0 · gapDropped — 창 안이어도 드롭 워터마크 뒤 커서면 gap 먼저(reason:dropped) · replayed 0
+    hub.droppedSeq = e5.id;
+    const w3 = await conn("slot=gf-drop&mode=wake&sync=1&debounce=0");
+    const b3 = w3.sent.length;
+    await hub.webSocketMessage(w3, JSON.stringify({ type: "sync", afterSeq: e3.id }));
+    const f3 = w3.sent.slice(b3).map((s) => JSON.parse(s));
+    const g3 = f3.find((m) => m.type === "gap");
+    const s3 = f3[f3.length - 1];
+    check("GF: dropped stale afterSeq → gap 먼저(reason:dropped) · wake replay 0 · synced(gap:true · replayed:0 · gap_first_skipped:true)",
+      f3.length === 2 && f3[0].type === "gap" && !!g3 && g3.reason === "dropped" && g3.requested_seq === e3.id && g3.oldest_seq === e1.id &&
+      s3.type === "synced" && s3.gap === true && s3.replayed === 0 && s3.gap_first_skipped === true && s3.oldest_seq === e1.id,
+      JSON.stringify(f3).slice(0, 300));
+    sj = await statsOf();
+    check("GF: 두 번째 gap-first — ws_gap_sent=2 · ws_gap_first_skipped=2", sj.ws_gap_sent === 2 && sj.ws_gap_first_skipped === 2,
+      JSON.stringify({ g: sj.ws_gap_sent, f: sj.ws_gap_first_skipped }));
+
+    // 4) afterSeq:0(초기 커서 없음) — 레거시 유지: recent 전부 replay · gap:true · gap_first_skipped:false · gap 프레임 없음
+    const w4 = await conn("slot=gf-zero&mode=wake&sync=1&debounce=0");
+    const b4 = w4.sent.length;
+    await hub.webSocketMessage(w4, JSON.stringify({ type: "sync", afterSeq: 0 }));
+    const f4 = w4.sent.slice(b4).map((s) => JSON.parse(s));
+    const s4 = f4[f4.length - 1];
+    check("GF: afterSeq:0 → 레거시 유지(recent 전부 wake replay 6 · gap:true · gap_first_skipped:false · gap 프레임 없음)",
+      f4.length === 7 && f4.slice(0, 6).every((m) => m.type === "wake") && !f4.some((m) => m.type === "gap") &&
+      s4.type === "synced" && s4.afterSeq === 0 && s4.gap === true && s4.replayed === 6 && s4.gap_first_skipped === false,
+      JSON.stringify(s4));
+    sj = await statsOf();
+    check("GF: afterSeq:0 은 gap-first 카운터를 올리지 않는다(ws_gap_sent=2 · ws_gap_first_skipped=2)",
+      sj.ws_gap_sent === 2 && sj.ws_gap_first_skipped === 2, JSON.stringify({ g: sj.ws_gap_sent, f: sj.ws_gap_first_skipped }));
+    w2.closed = true; w3.closed = true; w4.closed = true;
+  } finally {
+    globalThis.Response = RealResponseH;
+    if (hadPairH) globalThis.WebSocketPair = RealPairH; else delete globalThis.WebSocketPair;
   }
 }
 
