@@ -6,6 +6,7 @@ import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelo
   WS_MAX_FRAME_CHARS, WS_MAX_RELAY_FRAME_CHARS, wsFrameTooLarge, wsSendableCloseCode, safeClosePeer,
   boardEtagOf, hmacKidOf, parseHmacSig,
   validateHlc, hlcCompare, hlcMerge, canonicalJson, sha256HexSync, MAX_HLC_FUTURE_SKEW_MS, WS_BACKPRESSURE_HIGH_WATER,
+  WS_BACKPRESSURE_CLOSE_WATER, WS_CAPABILITIES,
   tokenBucketTake, EVENTS_RATE_PER_SEC, EVENTS_RATE_BURST, EVENTS_RECENT_TTL_MS,
   createDurableNonceStore, DURABLE_NONCE_MAX, DURABLE_NONCE_KEY } from "../src/index.js";
 
@@ -6521,6 +6522,190 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   } finally {
     globalThis.Response = RealResponse;
     if (hadPair) globalThis.WebSocketPair = RealPair; else delete globalThis.WebSocketPair;
+  }
+}
+
+// 16-WSH) 2026-12-31 (PR #95) — HELLO capabilities 협상 · bufferedAmount 3단계 백프레셔(4409 SLOW_CONSUMER)
+{
+  class WsFake6 {
+    constructor() { this.att = null; this.sent = []; this.closed = false; this.readyState = 1; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att ? JSON.parse(JSON.stringify(this.att)) : null; }
+    send(s) { if (this.closed || this.readyState !== 1) throw new Error("closed"); this.sent.push(s); }
+    close(code, reason) { this.closed = true; this.closeCode = code; this.closeReason = reason; this.readyState = 2; }
+  }
+  function wsState6() {
+    const m = new Map(); const sockets = [];
+    return {
+      _m: m, _sockets: sockets,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+      },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); },
+      getWebSockets() { return sockets.slice(); },
+      setWebSocketAutoResponse(p) { this._auto = p; },
+      waitUntil(p) { (this._waits = this._waits || []).push(p); },
+    };
+  }
+  const RealResponse6 = globalThis.Response;
+  const hadPair6 = Object.prototype.hasOwnProperty.call(globalThis, "WebSocketPair");
+  const RealPair6 = globalThis.WebSocketPair;
+  class NodeResponse101h extends RealResponse6 {
+    constructor(body, init) {
+      if (init && Number(init.status) === 101) { super(null, { headers: init.headers || {} }); this._wsStatus = 101; this.webSocket = init.webSocket || null; }
+      else super(body, init);
+    }
+    get status() { return this._wsStatus || super.status; }
+  }
+  globalThis.Response = NodeResponse101h;
+  globalThis.WebSocketPair = class { constructor() { this[0] = { side: "client" }; this[1] = new WsFake6(); this[1].side = "server"; } };
+  const conn6 = async (hub, st, qs) => {
+    await hub.fetch(new Request("https://events/ws?" + qs, { headers: { upgrade: "websocket" } }));
+    return st._sockets[st._sockets.length - 1];
+  };
+  const stats6 = async (hub) => (await hub.fetch(new Request("https://events/stats"))).json();
+  const nap = (ms) => new Promise((res) => setTimeout(res, ms));
+  try {
+    // WSH-1) 상수 · 기본값
+    check("WSH: WS_BACKPRESSURE_CLOSE_WATER 기본 = 8 MiB", WS_BACKPRESSURE_CLOSE_WATER === 8 * 1024 * 1024, String(WS_BACKPRESSURE_CLOSE_WATER));
+    check("WSH: WS_CAPABILITIES = [ack, sync, gap_first, tombstone, debounce, idempotency, backpressure_4409]",
+      Array.isArray(WS_CAPABILITIES) && WS_CAPABILITIES.join(",") === "ack,sync,gap_first,tombstone,debounce,idempotency,backpressure_4409",
+      JSON.stringify(WS_CAPABILITIES));
+
+    // WSH-2) wake hello 에 capabilities — 클라이언트가 보낸 capabilities 는 서버 목록으로 덮어쓴다 · 기존 필드 유지
+    const stH = wsState6();
+    const hubH = new FleetEventHub(stH, { EVENTS_PING_MS: "60000" });
+    const hHello = await conn6(hubH, stH, "slot=wsh-hi&mode=wake&hello=" + encodeURIComponent(JSON.stringify({ ok: true, rev: "r-h", capabilities: ["bogus"] })));
+    const hj1 = JSON.parse(hHello.sent[0] || "{}");
+    check("WSH: wake hello 에 capabilities 배열(서버 목록 전체 · 클라이언트 값 무시) · type/mode/rev 유지",
+      hj1.type === "hello" && hj1.mode === "wake" && hj1.ok === true && hj1.rev === "r-h" &&
+      Array.isArray(hj1.capabilities) && hj1.capabilities.join(",") === WS_CAPABILITIES.join(",") && hj1.capabilities.length === 7 &&
+      ["ack", "sync", "gap_first", "tombstone", "debounce", "idempotency", "backpressure_4409"].every((c) => hj1.capabilities.includes(c)),
+      JSON.stringify(hj1));
+    const hHello2 = await conn6(hubH, stH, "slot=wsh-hi2&mode=wake&hello=" + encodeURIComponent("{}"));   // 클라이언트 hello 최소형
+    const hj2 = JSON.parse(hHello2.sent[0] || "{}");
+    check("WSH: hello={} 최소형 wake 연결에도 capabilities 실림(type:hello · mode:wake · latest · capabilities 7)",
+      hj2.type === "hello" && hj2.mode === "wake" && hj2.latest === null && Array.isArray(hj2.capabilities) && hj2.capabilities.length === 7,
+      JSON.stringify(hj2));
+    const hNo = await conn6(hubH, stH, "slot=wsh-hi4&mode=wake");   // hello 파라미터 없음 — 예전처럼 첫 마디 없음
+    check("WSH: hello 파라미터 없는 wake 연결은 예전처럼 첫 마디 없음(0)", hNo.sent.length === 0, String(hNo.sent.length));
+    hNo.closed = true;
+    const hSse = await conn6(hubH, stH, "slot=wsh-hi3&hello=" + encodeURIComponent(JSON.stringify({ ok: true })));
+    check("WSH: 레거시(비-wake) SSE hello 는 예전 모양 그대로 — capabilities 없음",
+      hSse.sent[0].startsWith("event: hello\ndata: ") && !hSse.sent[0].includes("capabilities"), hSse.sent[0].slice(0, 80));
+    hHello.closed = true; hHello2.closed = true; hSse.closed = true;
+
+    // WSH-3) env 클램프 — 1..64 MiB · 기본 8 MiB
+    const mkHub = (e) => new FleetEventHub(wsState6(), e || {});
+    check("WSH: env WS_BACKPRESSURE_CLOSE_WATER — 기본 8 MiB · 2048 그대로 · 0→1 · 거대값→64 MiB",
+      mkHub({}).wsBackpressureCloseWater() === 8 * 1024 * 1024 && mkHub({ WS_BACKPRESSURE_CLOSE_WATER: "2048" }).wsBackpressureCloseWater() === 2048 &&
+      mkHub({ WS_BACKPRESSURE_CLOSE_WATER: "0" }).wsBackpressureCloseWater() === 1 &&
+      mkHub({ WS_BACKPRESSURE_CLOSE_WATER: "999999999999" }).wsBackpressureCloseWater() === 64 * 1024 * 1024,
+      JSON.stringify([mkHub({}).wsBackpressureCloseWater(), mkHub({ WS_BACKPRESSURE_CLOSE_WATER: "2048" }).wsBackpressureCloseWater(), mkHub({ WS_BACKPRESSURE_CLOSE_WATER: "0" }).wsBackpressureCloseWater()]));
+
+    // WSH-4) 중간 단계 — highWater(1024) < bufferedAmount <= closeWater(2048): 보류만, 닫지 않음
+    const st = wsState6();
+    const hub = new FleetEventHub(st, { EVENTS_PING_MS: "60000", WS_BACKPRESSURE_HIGH_WATER: "1024", WS_BACKPRESSURE_CLOSE_WATER: "2048",
+      EVENTS_WAKE_DEBOUNCE_MS: "20", EVENTS_WAKE_MAXWAIT_MS: "60" });
+    const sd = await conn6(hub, st, "slot=wsh-defer&mode=wake&debounce=0");
+    sd.bufferedAmount = 1500;
+    const p1 = await hub.publish({ type: "note", text: "wsh-defer-1", at: "2026-12-31T02:30:01.000Z" });
+    let sj = await stats6(hub);
+    check("WSH: highWater < bufferedAmount <= closeWater → 보류만(전송 0 · 소켓 유지) · deferred 1 · slow_consumer_closed 0",
+      sd.sent.length === 0 && sd.closed === false && sj.ws_backpressure_deferred === 1 && sj.ws_slow_consumer_closed === 0 &&
+      sj.ws_outbox_pending === 1 && hub.outbox.length === 1 && hub.outbox[0].seq === p1.id && hub.outbox[0].reason === "backpressure" && sd.att.replaced === undefined,
+      JSON.stringify({ sent: sd.sent.length, closed: sd.closed, d: sj.ws_backpressure_deferred, s: sj.ws_slow_consumer_closed, ob: hub.outbox }));
+    sd.closed = true;
+
+    // 경계값: bufferedAmount === closeWater → 아직 닫지 않는다(strictly >)
+    const stB = wsState6();
+    const hubB2 = new FleetEventHub(stB, { EVENTS_PING_MS: "60000", WS_BACKPRESSURE_HIGH_WATER: "1024", WS_BACKPRESSURE_CLOSE_WATER: "2048" });
+    const sbd = await conn6(hubB2, stB, "slot=wsh-bound&mode=wake&debounce=0");
+    sbd.bufferedAmount = 2048;
+    const p2 = await hubB2.publish({ type: "note", text: "wsh-defer-2", at: "2026-12-31T02:30:02.000Z" });
+    const sjB2 = await stats6(hubB2);
+    check("WSH: bufferedAmount == closeWater 는 닫지 않고 보류 · deferred 1 · slow_consumer_closed 0 · 소켓 생존",
+      sbd.closed === false && sbd.sent.length === 0 && sjB2.ws_backpressure_deferred === 1 && sjB2.ws_slow_consumer_closed === 0 &&
+      hubB2.outbox.length === 1 && hubB2.outbox[0].seq === p2.id && hubB2.outbox[0].reason === "backpressure",
+      JSON.stringify({ closed: sbd.closed, d: sjB2.ws_backpressure_deferred, s: sjB2.ws_slow_consumer_closed, ob: hubB2.outbox.map((x) => x.reason) }));
+    sbd.closed = true;
+
+    // WSH-5) bufferedAmount > closeWater: outbox(slow_consumer) + 톰스톤 + 4409 close · 카운터 +1
+    const stC = wsState6();
+    const hubC2 = new FleetEventHub(stC, { EVENTS_PING_MS: "60000", WS_BACKPRESSURE_HIGH_WATER: "1024", WS_BACKPRESSURE_CLOSE_WATER: "2048",
+      EVENTS_WAKE_DEBOUNCE_MS: "20", EVENTS_WAKE_MAXWAIT_MS: "60" });
+    const sc = await conn6(hubC2, stC, "slot=wsh-close&mode=wake&debounce=0");
+    sc.bufferedAmount = 4096;
+    const p3 = await hubC2.publish({ type: "note", text: "wsh-close-1", at: "2026-12-31T02:30:03.000Z" });
+    sj = await stats6(hubC2);
+    check("WSH: bufferedAmount > closeWater → 4409 slow_consumer 로 톰스톤 close · outbox reason=slow_consumer · ws_slow_consumer_closed 1",
+      sc.closed === true && sc.closeCode === 4409 && sc.closeReason === "slow_consumer" && sc.att && sc.att.replaced === true && sc.att.slot === "" && sc.att.wake === false && sc.att.synced === false &&
+      hubC2.outbox.some((x) => x.seq === p3.id && x.reason === "slow_consumer") && sj.ws_slow_consumer_closed === 1 && sj.ws_backpressure_deferred === 0,
+      JSON.stringify({ code: sc.closeCode, reason: sc.closeReason, att: sc.att, s: sj.ws_slow_consumer_closed, d: sj.ws_backpressure_deferred, ob: hubC2.outbox }));
+    check("WSH: slow consumer 는 ws_superseded_tombstoned 를 올리지 않는다(0) · ws_clients 0 · wsSocketInfo 제외",
+      sj.ws_superseded_tombstoned === 0 && sj.ws_clients === 0 && hubC2.wsSocketInfo().every((x) => x.ws !== sc), JSON.stringify({ t: sj.ws_superseded_tombstoned, c: sj.ws_clients }));
+
+    // WSH-6) 디바운스 flush 경로도 같은 가드 — 묶여 있다가 flush 때 closeWater 초과면 4409
+    const sb = await conn6(hubC2, stC, "slot=wsh-deb&mode=wake");
+    sb.bufferedAmount = 4096;
+    const p4 = await hubC2.publish({ type: "note", text: "wsh-close-deb", at: "2026-12-31T02:30:04.000Z" });
+    await nap(120);
+    sj = await stats6(hubC2);
+    check("WSH: 디바운스 flush 때도 closeWater 초과면 4409 close · p4 는 전송 안 됨 · outbox slow_consumer · slow_consumer_closed 2",
+      sb.closed === true && sb.closeCode === 4409 && sb.closeReason === "slow_consumer" && !sb.sent.some((s) => { try { return JSON.parse(s).seq === p4.id; } catch (_) { return false; } }) &&
+      hubC2.outbox.some((x) => x.seq === p4.id && x.reason === "slow_consumer") && sj.ws_slow_consumer_closed === 2,
+      JSON.stringify({ code: sb.closeCode, reason: sb.closeReason, s: sj.ws_slow_consumer_closed }));
+
+    // WSH-7) bufferedAmount 가 없는(undefined) 소켓은 예전과 100% 같다 — 즉시 전송 · close 없음
+    const stU = wsState6();
+    const hubU = new FleetEventHub(stU, { EVENTS_PING_MS: "60000", WS_BACKPRESSURE_HIGH_WATER: "1024", WS_BACKPRESSURE_CLOSE_WATER: "2048" });
+    const so = await conn6(hubU, stU, "slot=wsh-ok&mode=wake&debounce=0");
+    const p5 = await hubU.publish({ type: "note", text: "wsh-ok", at: "2026-12-31T02:30:05.000Z" });
+    const sjU = await stats6(hubU);
+    check("WSH: bufferedAmount undefined → 즉시 wake 전송 · 소켓 생존 · slow_consumer_closed 0 · ws_clients 1",
+      so.sent.length === 1 && JSON.parse(so.sent[0]).seq === p5.id && so.closed === false && sjU.ws_slow_consumer_closed === 0 && sjU.ws_clients === 1,
+      JSON.stringify({ n: so.sent.length, closed: so.closed, s: sjU.ws_slow_consumer_closed, c: sjU.ws_clients }));
+    so.closed = true;
+
+    // WSH-8) wsSend 반환값 — closeWater 초과는 false · 중간은 "deferred" · 정상은 "sent"
+    const stR = wsState6();
+    const hubR = new FleetEventHub(stR, { EVENTS_PING_MS: "60000", WS_BACKPRESSURE_HIGH_WATER: "1024", WS_BACKPRESSURE_CLOSE_WATER: "2048" });
+    const sr = await conn6(hubR, stR, "slot=wsh-ret&mode=wake&debounce=0");
+    const fakeEv = { n: hubR.nextId(), type: "note", at: "2026-12-31T02:30:06.000Z" };
+    const rSent = hubR.wsSend(sr, "{}", fakeEv);
+    sr.bufferedAmount = 1500;
+    const rDef = hubR.wsSend(sr, "{}", { ...fakeEv, n: hubR.nextId() });
+    sr.bufferedAmount = 4096;
+    const rClose = hubR.wsSend(sr, "{}", { ...fakeEv, n: hubR.nextId() });
+    check("WSH: wsSend 반환값 sent / \"deferred\" / false(4409 close)",
+      rSent === "sent" && rDef === "deferred" && rClose === false && sr.closeCode === 4409, JSON.stringify({ rSent, rDef, rClose, code: sr.closeCode }));
+
+    // WSH-9) tombstoneSocket 기본 코드는 1012 그대로 — 인자 없이 · (ws, reason) 모두 1012 · superseded 카운터 +1
+    const stT = wsState6();
+    const hubT = new FleetEventHub(stT, {});
+    const t1 = new WsFake6(); t1.serializeAttachment({ slot: "x1", since: 1, wake: true });
+    hubT.tombstoneSocket(t1, "replaced");
+    const t2 = new WsFake6(); t2.serializeAttachment({ slot: "x2", since: 2 });
+    hubT.tombstoneSocket(t2);
+    check("WSH: tombstoneSocket 기본 close 코드 1012 · reason 기본 replaced · superseded 카운터 2",
+      t1.closeCode === 1012 && t1.closeReason === "replaced" && t2.closeCode === 1012 && t2.closeReason === "replaced" &&
+      t1.att.replaced === true && t2.att.replaced === true && hubT.wsSupersededTombstoned === 2 && (hubT.wsSlowConsumerClosed || 0) === 0,
+      JSON.stringify({ a: [t1.closeCode, t1.closeReason], b: [t2.closeCode, t2.closeReason], sup: hubT.wsSupersededTombstoned }));
+
+    // WSH-10) 워커 경유 GET /ai/events?stats=1 에 ws_slow_consumer_closed 가 실린다
+    const wenvH = { FLEET_KV: makeKV(), EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hubC2.fetch(new Request(i, init)) }) } };
+    const wresH = await worker.fetch(new Request(base + "/ai/events?stats=1"), wenvH);
+    const wjH = await wresH.json();
+    check("WSH: GET /ai/events?stats=1 → ws_slow_consumer_closed=2 · ws_backpressure_deferred=0 · ws_superseded_tombstoned 숫자",
+      wresH.status === 200 && wjH.ok === true && wjH.ws_slow_consumer_closed === 2 && wjH.ws_backpressure_deferred === 0 &&
+      typeof wjH.ws_superseded_tombstoned === "number" && typeof wjH.ws_clients === "number" && typeof wjH.ws_unsynced === "number",
+      JSON.stringify({ s: wjH.ws_slow_consumer_closed, d: wjH.ws_backpressure_deferred, t: wjH.ws_superseded_tombstoned }).slice(0, 300));
+  } finally {
+    globalThis.Response = RealResponse6;
+    if (hadPair6) globalThis.WebSocketPair = RealPair6; else delete globalThis.WebSocketPair;
   }
 }
 

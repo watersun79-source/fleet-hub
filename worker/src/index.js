@@ -6050,6 +6050,11 @@ const EVENTS_OUTBOX_STORE_MAX = 110000;   // ev:outbox 저장 값 최대 글자�
 export const MAX_HLC_FUTURE_SKEW_MS = 120000;   // 기본 ±120s — 고장 난 피어 시계가 타임라인을 앞으로 밀지 못하게
 // 2026-12-30: 선택적 ws.bufferedAmount 백프레셔 가드 — 런타임이 bufferedAmount 를 안 주면 예전과 100% 같다
 export const WS_BACKPRESSURE_HIGH_WATER = 4 * 1024 * 1024;   // 4 MiB · isolate 128MB OOM(1006) 예방(env 로 조정)
+// 2026-12-31 (PR #95): 3단계 백프레셔 — 이 상한을 넘긴 느린 소비자는 이벤트를 outbox 로 미루고 4409(SLOW_CONSUMER)로 닫아 재동기화(sync)를 유도한다.
+//  환경변수 WS_BACKPRESSURE_CLOSE_WATER 로 조정(1..64 MiB 로 클램프) · bufferedAmount 가 없는 런타임은 예전과 100% 같다.
+export const WS_BACKPRESSURE_CLOSE_WATER = 8 * 1024 * 1024;   // 8 MiB
+// 2026-12-31 (PR #95): HELLO 능력 협상 — wake hello 프레임의 capabilities 목록(하위 호환: 클라이언트는 모르는 값을 무시하면 된다).
+export const WS_CAPABILITIES = ["ack", "sync", "gap_first", "tombstone", "debounce", "idempotency", "backpressure_4409"];
 // 2026-12-30: 타이머 0개 Per-Agent Token Bucket — 경과 시간만으로 충전(hibernation 100% 보존) · 관대한 기본값(정상 다중 에이전트 트래픽은 안 걸린다)
 export const EVENTS_RATE_PER_SEC = 10;          // source 당 초당 보충 토큰(env.EVENTS_RATE_PER_SEC)
 export const EVENTS_RATE_BURST = 60;            // source 당 버킷 최대 크기(env.EVENTS_RATE_BURST)
@@ -6597,6 +6602,7 @@ export class FleetEventHub {
     this.nonceReplays = 0;             // 2026-12-30: 이번 인스턴스에서 영속 저장소가 replay 로 거절한 수(ws_nonce_replays)
     this.singleflightCoalesced = 0;    // 2026-12-30: 이번 인스턴스에서 ensureLoaded() 에 합쳐진 동시 콜드 스타트 호출 수(ws_singleflight_coalesced)
     this.wsSupersededTombstoned = 0;   // 2026-12-31 (PR #94): 재연결·정원 초과로 톰스톤 처리한 superseded 소켓 수(ws_superseded_tombstoned)
+    this.wsSlowConsumerClosed = 0;     // 2026-12-31 (PR #95): bufferedAmount > 닫기 상한으로 4409 로 닫은 느린 소비자 수(ws_slow_consumer_closed)
     this.loadPromise = null;           // 2026-12-30: ensureLoaded() singleflight 공유 Promise
     try {
       if (typeof WebSocketRequestResponsePair !== "undefined" && state && typeof state.setWebSocketAutoResponse === "function") {
@@ -6669,6 +6675,7 @@ export class FleetEventHub {
         try { const ns = this.durableNonceStore(); await ns.load(); durableNonces = ns.count(Date.now()); } catch (_) { durableNonces = 0; }
         return json({ ok: true, clients: this.clients.size, ws_clients: ws.length, total_clients: this.clients.size + ws.length,
           ws_superseded_tombstoned: this.wsSupersededTombstoned || 0,
+          ws_slow_consumer_closed: this.wsSlowConsumerClosed || 0,
           ws_wake: ws.filter((x) => x.wake).length, ws_unsynced: ws.filter((x) => x.synced === false).length,
           ws_debounce_on: ws.filter((x) => x.wake && x.debounce).length,
           ws_debounce_pending: this.wakeBuf ? this.wakeBuf.size : 0,
@@ -6889,13 +6896,27 @@ export class FleetEventHub {
 
   // ── 선택적 ws.bufferedAmount 백프레셔 가드 (2026-12-30) ────────────────────────────────────────
   wsBackpressureHighWater() { return clampInt(this.env && this.env.WS_BACKPRESSURE_HIGH_WATER, 1, 64 * 1024 * 1024, WS_BACKPRESSURE_HIGH_WATER); }
+  // 2026-12-31 (PR #95): 닫기 상한(WS_BACKPRESSURE_CLOSE_WATER · 1..64 MiB 클램프 · 기본 8 MiB)
+  wsBackpressureCloseWater() { return clampInt(this.env && this.env.WS_BACKPRESSURE_CLOSE_WATER, 1, 64 * 1024 * 1024, WS_BACKPRESSURE_CLOSE_WATER); }
   wsBufferedOver(ws) {
     try { return !!ws && typeof ws.bufferedAmount === "number" && ws.bufferedAmount > this.wsBackpressureHighWater(); }
     catch (_) { return false; }
   }
-  //  bufferedAmount 가 숫자이고 상한을 넘은 피어는 지금 보내지 않고 outbox 로 미룬다(소켓은 닫지 않는다).
-  //  bufferedAmount 가 없는(undefined) 런타임·목은 예전과 100% 같다.
+  wsBufferedOverClose(ws) {
+    try { return !!ws && typeof ws.bufferedAmount === "number" && ws.bufferedAmount > this.wsBackpressureCloseWater(); }
+    catch (_) { return false; }
+  }
+  //  bufferedAmount 3단계 백프레셔(2026-12-31 · PR #95):
+  //   · bufferedAmount > 닫기 상한(기본 8 MiB): outbox 로 미루고 + 4409(SLOW_CONSUMER)로 닫아 재동기화(sync)를 유도한다.
+  //   · bufferedAmount > 상한(기본 4 MiB) 이하 닫기 상한: 예전(PR #90)과 똑같이 outbox 로 미루고 소켓은 열어 둔다.
+  //   · bufferedAmount 가 없는(undefined) 런타임·목은 예전과 100% 같다.
   wsSend(ws, text, e) {
+    if (this.wsBufferedOverClose(ws)) {
+      this.wsSlowConsumerClosed = (this.wsSlowConsumerClosed || 0) + 1;
+      this.outboxAdd(e, "slow_consumer");
+      this.tombstoneSocket(ws, "slow_consumer", 4409);
+      return false;
+    }
     if (this.wsBufferedOver(ws)) {
       this.wsBackpressureDeferred = (this.wsBackpressureDeferred || 0) + 1;
       this.outboxAdd(e, "backpressure");
@@ -7224,13 +7245,15 @@ export class FleetEventHub {
   // superseded 소켓 톰스톤(2026-12-31 · PR #94) — close(1012) 전에 첨부의 슬롯 소유권을 즉시 지운다.
   //  CF getWebSockets() 가 CLOSING 상태의 닫힌 소켓을 잠시 더 돌려줘도
   //   wsSocketInfo() · webSocketMessage() 가 att.replaced 로 알아보고 활성 취급·ack 기록을 막는다.
-  tombstoneSocket(ws, reason = "replaced") {
+  //  2026-12-31 (PR #95): code 인자(기본 1012) — slow_consumer 는 4409 로 닫는다. 기존 호출(replaced)은 그대로 1012.
+  //  ws_superseded_tombstoned 는 superseded(replaced · 기본 1012) 톰스톤만 센다 — slow_consumer 는 ws_slow_consumer_closed 로 따로 센다.
+  tombstoneSocket(ws, reason = "replaced", code = 1012) {
     if (!ws) return false;
     try { ws.serializeAttachment({ slot: "", replaced: true, replacedAt: Date.now(), wake: false, synced: false }); }
     catch (_) { /* 첨부를 못 써도 아래 clearWake · close 는 그대로 */ }
     this.clearWake(ws);
-    try { ws.close(1012, reason); } catch (_) { /* 이미 닫힘 */ }
-    this.wsSupersededTombstoned = (this.wsSupersededTombstoned || 0) + 1;
+    try { ws.close(code, reason); } catch (_) { /* 이미 닫힘 */ }
+    if (code === 1012) this.wsSupersededTombstoned = (this.wsSupersededTombstoned || 0) + 1;
     return true;
   }
 
@@ -7699,6 +7722,8 @@ function wakeHello(hello, latest) {
   try { h = hello ? JSON.parse(hello) : null; } catch (_) { h = null; }
   const out = h && typeof h === "object" && !Array.isArray(h) ? { ...h, type: "hello", mode: "wake" } : { ok: true, type: "hello", mode: "wake" };
   out.latest = latest ?? null;
+  // 2026-12-31 (PR #95): HELLO 능력 협상 — 서버가 아는 기능 목록을 항상 실어 보낸다(클라이언트가 보낸 값은 덮어쓴다 · 하위 호환).
+  out.capabilities = [...WS_CAPABILITIES];
   return JSON.stringify(out);
 }
 
