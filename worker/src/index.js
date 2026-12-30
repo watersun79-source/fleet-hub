@@ -6596,6 +6596,7 @@ export class FleetEventHub {
     this.nonceStore = null;            // 2026-12-30 (PR #92): 영속 HMAC nonce 저장소 — 첫 사용 때 만든다(ev:nonces)
     this.nonceReplays = 0;             // 2026-12-30: 이번 인스턴스에서 영속 저장소가 replay 로 거절한 수(ws_nonce_replays)
     this.singleflightCoalesced = 0;    // 2026-12-30: 이번 인스턴스에서 ensureLoaded() 에 합쳐진 동시 콜드 스타트 호출 수(ws_singleflight_coalesced)
+    this.wsSupersededTombstoned = 0;   // 2026-12-31 (PR #94): 재연결·정원 초과로 톰스톤 처리한 superseded 소켓 수(ws_superseded_tombstoned)
     this.loadPromise = null;           // 2026-12-30: ensureLoaded() singleflight 공유 Promise
     try {
       if (typeof WebSocketRequestResponsePair !== "undefined" && state && typeof state.setWebSocketAutoResponse === "function") {
@@ -6667,6 +6668,7 @@ export class FleetEventHub {
         let durableNonces = 0;
         try { const ns = this.durableNonceStore(); await ns.load(); durableNonces = ns.count(Date.now()); } catch (_) { durableNonces = 0; }
         return json({ ok: true, clients: this.clients.size, ws_clients: ws.length, total_clients: this.clients.size + ws.length,
+          ws_superseded_tombstoned: this.wsSupersededTombstoned || 0,
           ws_wake: ws.filter((x) => x.wake).length, ws_unsynced: ws.filter((x) => x.synced === false).length,
           ws_debounce_on: ws.filter((x) => x.wake && x.debounce).length,
           ws_debounce_pending: this.wakeBuf ? this.wakeBuf.size : 0,
@@ -7199,13 +7201,19 @@ export class FleetEventHub {
 
   // 살아 있는 WS 소켓과 첨부(slot · since · wake · synced) — state.getWebSockets() 는 hibernation 중에도 남는다.
   //  synced 는 명시적 false 일 때만 대기(sync-first)로 본다 — 첨부에 synced 가 없는 기존 소켓은 곧바로 live(하위 호환).
+  //  2026-12-31 (PR #94): superseded 소켓 톰스톤 — ws.close() 직후에도 Cloudflare getWebSockets() 가 CLOSING 상태로
+  //   한동안 돌려줄 수 있다. att.replaced === true(톰스톤) 이거나 readyState >= 2(CLOSING/CLOSED) 인 소켓은 살아 있는 첨부로 세지 않는다.
+  //   (ws_clients · ws_wake · ws_unsynced · broadcast · wake · ack · notifyGap · outboxReceivers 모두 이 목록을 쓴다)
   wsSocketInfo() {
     const out = [];
     let list = [];
     try { list = this.state && typeof this.state.getWebSockets === "function" ? this.state.getWebSockets() : []; } catch (_) { list = []; }
     for (const ws of list || []) {
+      if (!ws) continue;
+      if (typeof ws.readyState === "number" && ws.readyState >= 2) continue;   // CLOSING(2) · CLOSED(3) — 곧 사라질 소켓
       let a = {};
       try { a = ws.deserializeAttachment() || {}; } catch (_) { a = {}; }
+      if (a && a.replaced === true) continue;   // 톰스톤 — 슬롯 소유권을 잃은 superseded 소켓
       out.push({ ws, label: typeof a.slot === "string" ? a.slot : "", since: Number(a.since) || 0,
         wake: a.wake === true, synced: a.synced !== false, debounce: a.wake === true && a.debounce !== false,
         ackedSeq: Number(a.ackedSeq) || 0 });
@@ -7213,12 +7221,25 @@ export class FleetEventHub {
     return out;
   }
 
+  // superseded 소켓 톰스톤(2026-12-31 · PR #94) — close(1012) 전에 첨부의 슬롯 소유권을 즉시 지운다.
+  //  CF getWebSockets() 가 CLOSING 상태의 닫힌 소켓을 잠시 더 돌려줘도
+  //   wsSocketInfo() · webSocketMessage() 가 att.replaced 로 알아보고 활성 취급·ack 기록을 막는다.
+  tombstoneSocket(ws, reason = "replaced") {
+    if (!ws) return false;
+    try { ws.serializeAttachment({ slot: "", replaced: true, replacedAt: Date.now(), wake: false, synced: false }); }
+    catch (_) { /* 첨부를 못 써도 아래 clearWake · close 는 그대로 */ }
+    this.clearWake(ws);
+    try { ws.close(1012, reason); } catch (_) { /* 이미 닫힘 */ }
+    this.wsSupersededTombstoned = (this.wsSupersededTombstoned || 0) + 1;
+    return true;
+  }
+
   // 연결 상한 — SSE·WS 를 합쳐 EVENTS_MAX_CLIENTS, 넘으면 가장 오래된 연결 하나를 내보낸다.
   evictOldest(wsNow) {
     const oldestSse = [...this.clients.values()].sort((a, b) => a.since - b.since)[0];
     const oldestWs = (wsNow || this.wsSocketInfo()).filter((x) => x.since).sort((a, b) => a.since - b.since)[0];
     if (oldestSse && (!oldestWs || oldestSse.since <= oldestWs.since)) { this.drop(oldestSse.id, "replaced"); return; }
-    if (oldestWs) { this.clearWake(oldestWs.ws); try { oldestWs.ws.close(1012, "replaced"); } catch (_) { /* 이미 닫힘 */ } }
+    if (oldestWs) this.tombstoneSocket(oldestWs.ws, "replaced");
   }
 
   // WebSocket 업그레이드 — state.acceptWebSocket 으로 넘기고 101 응답을 그대로 돌려준다.
@@ -7248,7 +7269,7 @@ export class FleetEventHub {
     let activeWs = wsNow;
     if (dedupe) {
       for (const x of wsNow) {
-        if (x.label === slot) { this.clearWake(x.ws); try { x.ws.close(1012, "replaced"); } catch (_) { /* 이미 닫힘 */ } }
+        if (x.label === slot) this.tombstoneSocket(x.ws, "replaced");   // 2026-12-31 (PR #94): 슬롯 소유권 즉시 소거 후 1012
       }
       activeWs = wsNow.filter((x) => x.label !== slot);
     }
@@ -7496,6 +7517,10 @@ export class FleetEventHub {
   //   그 밖은 조용히 무시한다.
   async webSocketMessage(ws, message) {
     if (typeof message !== "string") return;
+    // 2026-12-31 (PR #94): superseded 톰스톤 소켓(또는 CLOSING/CLOSED)의 늦은 메시지는 전부 버린다 —
+    //  ack 이 ev:ack:<slot> 을 덮어쓰거나 sync 가 replay 를 다시 트리거할 수 없다.
+    try { const t = ws.deserializeAttachment(); if (t && t.replaced === true) return; } catch (_) { /* 첨부 없음 */ }
+    if (typeof ws.readyState === "number" && ws.readyState >= 2) return;
     if (wsFrameTooLarge(message)) return;   // 2026-12-30 R7 — 32 KiB 초과 클라이언트 프레임은 JSON.parse 전에 조용히 버린다
     if (message === "ping") { try { ws.send("pong"); } catch (_) { /* 닫힘 */ } return; }
     let m = null;
