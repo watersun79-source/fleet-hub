@@ -6,7 +6,8 @@ import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelo
   WS_MAX_FRAME_CHARS, WS_MAX_RELAY_FRAME_CHARS, wsFrameTooLarge, wsSendableCloseCode, safeClosePeer,
   boardEtagOf, hmacKidOf, parseHmacSig,
   validateHlc, hlcCompare, hlcMerge, canonicalJson, sha256HexSync, MAX_HLC_FUTURE_SKEW_MS, WS_BACKPRESSURE_HIGH_WATER,
-  tokenBucketTake, EVENTS_RATE_PER_SEC, EVENTS_RATE_BURST, EVENTS_RECENT_TTL_MS } from "../src/index.js";
+  tokenBucketTake, EVENTS_RATE_PER_SEC, EVENTS_RATE_BURST, EVENTS_RECENT_TTL_MS,
+  createDurableNonceStore, DURABLE_NONCE_MAX, DURABLE_NONCE_KEY } from "../src/index.js";
 
 function makeKV() {
   const m = new Map();
@@ -6044,6 +6045,188 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   check("CP-W: GET /ai/events?stats=1 → ws_compacted_total 6 · ws_dlq_count 3(누적 유지) · ws_rate_limited 0 · 기존 칸 유지", wresC.status === 200 &&
     wjC.ws_compacted_total === 6 && wjC.ws_dlq_count === 3 && wjC.ws_rate_limited === 0 && wjC.recent === 1 && typeof wjC.ws_clients === "number" &&
     typeof wjC.ws_unsynced === "number" && typeof wjC.ws_outbox_alarm_armed === "boolean" && wjC.last_id !== null, JSON.stringify(wjC).slice(0, 400));
+}
+
+// 23) 2026-12-30 PR #92 — 영속 HMAC nonce(ev:nonces) · ensureLoaded singleflight · SSE priming(`: cursor=`) · stats 관측
+{
+  function mkState23(opts = {}) {
+    const m = new Map(); const sockets = [];
+    const st = { _m: m, _sockets: sockets, _alarm: null, gets: 0, puts: 0, getCalls: [], failGetOnce: opts.failGetOnce || 0, delayMs: opts.delayMs || 0,
+      storage: { async get(k) { st.gets++; st.getCalls.push(k);
+          if (st.failGetOnce > 0) { st.failGetOnce--; throw new Error("boom"); }
+          if (st.delayMs) await new Promise((r) => setTimeout(r, st.delayMs));
+          return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { st.puts++; m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); }, async list() { return new Map(m); },
+        async getAlarm() { return st._alarm; }, async setAlarm(ts) { st._alarm = ts; }, async deleteAlarm() { st._alarm = null; } },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); }, getWebSockets() { return sockets.filter((w) => !w.closed); },
+      setWebSocketAutoResponse() {}, waitUntil() {} };
+    return st;
+  }
+  const sleep23 = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // ── A) 순수 헬퍼 createDurableNonceStore — 상한 · TTL · replay · 저장/복원 · singleflight load ──
+  check("DN: 기본 상한 256 · 키 ev:nonces", DURABLE_NONCE_MAX === 256 && DURABLE_NONCE_KEY === "ev:nonces");
+  const stA = mkState23();
+  const dsA = createDurableNonceStore(stA.storage);
+  const nowA = 1800000000000;
+  check("DN: 살아 있는 중복 nonce → false(replay) · 처음 보는 nonce → true",
+    dsA.use("n-dup-00001", nowA + 12000, nowA) === true && dsA.use("n-dup-00001", nowA + 12000, nowA) === false);
+  check("DN: TTL 만료 뒤 같은 nonce 는 다시 통과(만료분은 지운다) · count 는 살아 있는 것만",
+    dsA.use("n-dup-00001", nowA + 40000, nowA + 20000) === true && dsA.count(nowA + 20000) === 1);
+  await dsA.save();
+  check("DN: 저장 후 새 인스턴스가 복원 — 같은 nonce replay(false) · 다른 nonce 통과",
+    stA.puts >= 1 && await (async () => { const b = createDurableNonceStore(stA.storage); await b.load();
+      return b.use("n-dup-00001", nowA + 40000, nowA + 20000) === false && b.use("n-other-002", nowA + 40000, nowA + 20000) === true; })());
+  const stB = mkState23();
+  const dsB = createDurableNonceStore(stB.storage, { max: 3 });
+  for (const n of ["a-000001", "b-000002", "c-000003", "d-000004"]) dsB.use(n, nowA + 12000, nowA);
+  check("DN: 상한(3) 넘으면 가장 오래된 것부터 버린다 — size 3 · a 는 빠짐", dsB.size() === 3 && !dsB._m.has("a-000001") && dsB._m.has("d-000004"));
+  const [l1, l2, l3] = await Promise.all([dsB.load(), dsB.load(), dsB.load()]);
+  check("DN: load() singleflight — 동시 3번 불러도 저장소 get 은 1번", stB.gets === 1, String(stB.gets));
+  const stC = mkState23();
+  stC._m.set(DURABLE_NONCE_KEY, { v: 1, items: [["old-nonce-1", 1000], ["live-nonce-1", nowA + 60000], "junk", ["x"], [null, 5]] });
+  const dsC = createDurableNonceStore(stC.storage);
+  await dsC.load();
+  check("DN: 깨진 항목은 건너뛰고 정상만 복원(이상한 모양에 예외 없음)", dsC.size() === 2 && dsC.count(nowA) === 1, JSON.stringify([...dsC._m.keys()]));
+  dsC.prune(nowA);
+  check("DN: prune(만료) → 하나 지우고 dirty · 살아 있는 것은 유지", dsC.size() === 1 && dsC.dirty() === true && dsC.save && (await dsC.save()) === true);
+  check("DN: 저장 모양 {v:1, items:[[nonce, expMs]]}", JSON.stringify(stC._m.get(DURABLE_NONCE_KEY).v) === "1" &&
+    Array.isArray(stC._m.get(DURABLE_NONCE_KEY).items) && stC._m.get(DURABLE_NONCE_KEY).items.length === 1);
+
+  // ── B) FleetEventHub /nonce — 서명 뒤 원자 claim · replay 409 · 저장 복원(인스턴스 교체에도 유지) ──
+  const stN = mkState23();
+  const hubN = new FleetEventHub(stN, {});
+  const nowSec23 = Math.floor(Date.now() / 1000);
+  const postNonce = (h, body) => h.fetch(new Request("https://events/nonce", { method: "POST", body: JSON.stringify(body) }));
+  let nres = await postNonce(hubN, { nonce: "n-claim-0001", exp_ms: (nowSec23 + 12) * 1000, now_ms: Date.now() });
+  let nj = await nres.json();
+  check("DN-DO: 처음 쓰는 nonce → 200 ok · nonce_count 1 · max 256", nres.status === 200 && nj.ok === true && nj.nonce_count === 1 && nj.max === 256, JSON.stringify(nj));
+  nres = await postNonce(hubN, { nonce: "n-claim-0001", exp_ms: (nowSec23 + 12) * 1000, now_ms: Date.now() });
+  nj = await nres.json();
+  check("DN-DO: 같은 nonce 다시 → 409 hmac_replay", nres.status === 409 && nj.ok === false && nj.error === "hmac_replay", JSON.stringify(nj));
+  nres = await postNonce(hubN, { nonce: "bad", exp_ms: Date.now() + 5000 });
+  check("DN-DO: nonce 형식 나쁨 → 400 hmac_bad_nonce", nres.status === 400 && (await nres.json()).error === "hmac_bad_nonce");
+  nres = await hubN.fetch(new Request("https://events/nonce"));
+  check("DN-DO: GET → 405 use POST", nres.status === 405);
+  nres = await hubN.fetch(new Request("https://events/nonce", { method: "POST", body: JSON.stringify({ nonce: "n-c" + "x".repeat(1200) }) }));
+  check("DN-DO: 1KiB 초과 본문 → 413 too_large", nres.status === 413);
+  //  인스턴스 교체(=hibernation/eviction 복귀) — 같은 저장소를 읽는 새 DO 가 같은 nonce 를 replay 로 본다
+  const hubN2 = new FleetEventHub(stN, {});
+  nres = await postNonce(hubN2, { nonce: "n-claim-0001", exp_ms: (nowSec23 + 12) * 1000, now_ms: Date.now() });
+  check("DN-DO: 새 인스턴스(콜드 스타트)도 같은 nonce 를 replay 로 거절 — 영속 저장소 복원", nres.status === 409 && (await nres.json()).error === "hmac_replay");
+  nres = await postNonce(hubN2, { nonce: "n-claim-0002", exp_ms: (nowSec23 + 12) * 1000, now_ms: Date.now() });
+  check("DN-DO: 새 nonce 는 새 인스턴스에서도 200(복원 뒤 cap 안에서 계속 동작)", nres.status === 200 && (await nres.json()).ok === true);
+  const stNJson = await (await hubN2.fetch(new Request("https://events/stats"))).json();
+  check("DN-DO: stats — ws_durable_nonces(살아 있는 건수) · ws_nonce_replays 1 · ws_singleflight_coalesced 노출",
+    stNJson.ws_durable_nonces === 2 && stNJson.ws_nonce_replays === 1 && typeof stNJson.ws_singleflight_coalesced === "number",
+    JSON.stringify({ d: stNJson.ws_durable_nonces, r: stNJson.ws_nonce_replays, c: stNJson.ws_singleflight_coalesced }));
+
+  // ── C) alarm() 만료 청소 훅 — outbox 가 비어 있어도 만료 nonce 를 지우고 저장(새 타이머 0개) ──
+  const stP = mkState23();
+  const hubP = new FleetEventHub(stP, {});
+  await hubP.durableNonceStore().load();
+  hubP.nonceStore.use("n-expired-01", Date.now() - 5000, Date.now() - 6000);
+  await hubP.nonceStore.save();
+  const beforePrune = (stP._m.get(DURABLE_NONCE_KEY).items || []).length;
+  const alarmOut = await hubP.alarm();
+  const afterPrune = (stP._m.get(DURABLE_NONCE_KEY).items || []).length;
+  check("DN-ALARM: alarm() 이 만료 nonce 를 지운다 — 1 → 0 · deleteAlarm 으로 깨끗이 잠든다",
+    beforePrune === 1 && afterPrune === 0 && alarmOut.pending === 0 && stP._alarm === null, JSON.stringify({ beforePrune, afterPrune, alarmOut }));
+  hubP.nonceStore.use("n-live-00001", Date.now() + 60000, Date.now());
+  await hubP.nonceStore.save();
+  await hubP.alarm();
+  check("DN-ALARM: 살아 있는 nonce 는 건드리지 않는다(저장소에 덮어쓰지 않고 그대로 둔다)",
+    (stP._m.get(DURABLE_NONCE_KEY).items || []).length === 1 && hubP.nonceStore.count(Date.now()) === 1);
+
+  // ── D) ensureLoaded singleflight — 동시 콜드 스타트 1번 읽기 · 실패는 loaded 를 세우지 않아 재시도 된다 ──
+  const stS = mkState23({ delayMs: 30 });
+  stS._m.set("ev:state", { n: 777, recent: [{ n: 777, type: "note", text: "cold" }] });
+  const hubS = new FleetEventHub(stS, {});
+  await Promise.all([hubS.ensureLoaded(), hubS.ensureLoaded(), hubS.ensureLoaded(), hubS.publish({ type: "note", text: "p" }), hubS.fetch(new Request("https://events/stats"))]);
+  check("SF: 동시 5개 콜드 스타트 호출 → ev:state 읽기 1번 · recent/n 복원 · 합쳐진 호출 4",
+    stS.getCalls.filter((k) => k === "ev:state").length === 1 && hubS.recent.some((e) => e.text === "cold") && hubS.n >= 777 && hubS.singleflightCoalesced === 4,
+    JSON.stringify({ calls: stS.getCalls, c: hubS.singleflightCoalesced, n: hubS.n }));
+  const stF = mkState23({ failGetOnce: 1 });
+  stF._m.set("ev:state", { n: 4242, recent: [{ n: 4242, type: "note", text: "after-retry" }] });
+  const hubF = new FleetEventHub(stF, {});
+  await hubF.ensureLoaded();
+  const loadedAfterFail = hubF.loaded;
+  const emptyAfterFail = hubF.recent.length;
+  await hubF.ensureLoaded();
+  check("SF: 첫 로드 실패 → loaded 세우지 않고 빈 상태로 진행 → 다음 호출이 재시도해 복원",
+    loadedAfterFail === false && emptyAfterFail === 0 && hubF.loaded === true && hubF.recent.some((e) => e.text === "after-retry") && stF.gets >= 2,
+    JSON.stringify({ loadedAfterFail, emptyAfterFail, loaded: hubF.loaded, gets: stF.gets }));
+
+  // ── E) SSE priming — `retry: 3000` 다음에 `: cursor=<최신 seq>` 주석, 그 다음 hello ──
+  const stE = mkState23();
+  const hubE = new FleetEventHub(stE, { EVENTS_PING_MS: "1000" });
+  await hubE.publish({ type: "note", text: "priming-1" });
+  const latestSeq = hubE.n;
+  const sres = await hubE.fetch(new Request("https://events/stream?hello=" + encodeURIComponent('{"ok":true}')));
+  const reader = sres.body.getReader();
+  const dec23 = new TextDecoder();
+  let buf23 = "";
+  const t0_23 = Date.now();
+  while (!buf23.includes("event: hello") && Date.now() - t0_23 < 2000) { const s = await reader.read(); if (s.done) break; buf23 += dec23.decode(s.value, { stream: true }); }
+  const iRetry = buf23.indexOf("retry: 3000"), iCursor = buf23.indexOf(": cursor="), iHello = buf23.indexOf("event: hello");
+  check("PRIME: 순서 retry → cursor 주석 → hello · 커서 값 = 지금 최신 seq",
+    sres.status === 200 && iRetry === 0 && iCursor > iRetry && iHello > iCursor && buf23.includes(`: cursor=${latestSeq}\n\n`),
+    JSON.stringify({ iRetry, iCursor, iHello, latestSeq, head: buf23.slice(0, 90) }));
+  check("PRIME: priming 두 줄이 스트림 맨 앞에 그대로 — retry 다음에 cursor 주석(SSE 파서는 주석을 무시한다)",
+    buf23.startsWith("retry: 3000\n\n: cursor=") && /^retry: 3000\n\n: cursor=\d+\n\nevent: hello\n/.test(buf23), JSON.stringify(buf23.slice(0, 120)));
+  for (const id of [...hubE.clients.keys()]) hubE.drop(id, "test");
+  hubE.stopTimer();
+
+  // ── F) 워커 hmacGuard — 서명 통과 뒤 영속 claim(EVENTS DO) · 같은 nonce 재전송은 DO 가 401 hmac_replay ──
+  const stR = mkState23();
+  const relayR = new BrowserRelay(stR, {});
+  const hubR23 = new FleetEventHub(stR, {});
+  const nodeCrypto23 = await import("node:crypto");
+  const secret23 = "hmac-durable-test-secret";
+  const sign23 = (sec, method, path, ts, nonce, body) => nodeCrypto23.createHmac("sha256", sec)
+    .update(`${method}\n${path}\n${ts}\n${nonce}\n${nodeCrypto23.createHash("sha256").update(body || "", "utf8").digest("hex")}`).digest("hex");
+  const denv = { FLEET_KV: makeKV(), HUB_TOKEN: "test-token-123", FOURAI_TOKEN_CLAUDE: "agent-claude-1", HMAC_SECRET: secret23,
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => relayR.fetch(new Request(i, init)) }) },
+    EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hubR23.fetch(new Request(i, init)) }) } };
+  const postD = async (bodyObj, nonce, tsS) => {
+    const raw = JSON.stringify(bodyObj);
+    const path = "/ai/board";
+    const res = await worker.fetch(new Request(base + path, { method: "POST", body: raw,
+      headers: { "content-type": "application/json", authorization: "Bearer agent-claude-1",
+        "X-Fleet-Ts": String(tsS), "X-Fleet-Nonce": nonce, "X-Fleet-Sig": sign23(secret23, "POST", path, tsS, nonce, raw) } }), denv);
+    let jj = null; try { jj = await res.json(); } catch (_) { jj = null; }
+    return { status: res.status, j: jj };
+  };
+  const tsD = Math.floor(Date.now() / 1000);
+  const t1 = await postD({ action: "add", title: "영속 nonce 1", owner: "me" }, "n-dur-00001", tsD);
+  const t2 = await postD({ action: "add", title: "영속 nonce 2", owner: "me" }, "n-dur-00001", tsD);
+  check("DN-W: 정상 서명 200 → 같은 nonce 재전송 401 hmac_replay (영속 DO 저장소 판정)",
+    t1.status === 200 && t1.j.ok === true && t2.status === 401 && t2.j.error === "hmac_replay", JSON.stringify({ a: t1.status, b: t2.status, e: t2.j }));
+  check("DN-W: 영속 저장소에 claim 이 남았다(ev:nonces 에 nonce 1건)",
+    Array.isArray((stR._m.get(DURABLE_NONCE_KEY) || {}).items) && stR._m.get(DURABLE_NONCE_KEY).items.length === 1 &&
+    stR._m.get(DURABLE_NONCE_KEY).items[0][0] === "n-dur-00001", JSON.stringify(stR._m.get(DURABLE_NONCE_KEY) || null));
+  const t3 = await postD({ action: "add", title: "영속 nonce 3", owner: "me" }, "n-dur-00002", tsD);
+  check("DN-W: 새 nonce 는 그대로 200(영속 경로가 기존 서명 흐름을 막지 않는다)", t3.status === 200 && t3.j.ok === true);
+  const noDoEnv = { ...denv, EVENTS: undefined };
+  const postNoDo = async (bodyObj, nonce) => {
+    const raw = JSON.stringify(bodyObj);
+    const res = await worker.fetch(new Request(base + "/ai/board", { method: "POST", body: raw,
+      headers: { "content-type": "application/json", authorization: "Bearer agent-claude-1",
+        "X-Fleet-Ts": String(tsD), "X-Fleet-Nonce": nonce, "X-Fleet-Sig": sign23(secret23, "POST", "/ai/board", tsD, nonce, raw) } }), noDoEnv);
+    return { status: res.status, j: await res.json().catch(() => null) };
+  };
+  const m1 = await postNoDo({ action: "add", title: "메모리 fallback", owner: "me" }, "n-mem-00001");
+  const m2 = await postNoDo({ action: "add", title: "메모리 fallback2", owner: "me" }, "n-mem-00001");
+  check("DN-W: EVENTS DO 가 없으면 기존 메모리 nonce 캐시로 fallback(1번 200 · 재전송 401 hmac_replay)",
+    m1.status === 200 && m2.status === 401 && m2.j.error === "hmac_replay", JSON.stringify({ a: m1.status, b: m2.status }));
+
+  // ── G) /ai/events?stats=1 — 새 관측 필드가 워커 응답까지 그대로 올라온다 ──
+  const wres23 = await worker.fetch(new Request(base + "/ai/events?stats=1"), denv);
+  const wj23 = await wres23.json();
+  check("PR92-W: stats 에 ws_durable_nonces(=2) · ws_singleflight_coalesced · ws_nonce_replays · 기존 칸(ws_clients/ws_unsynced/ws_dlq_count/ws_outbox_pending) 유지",
+    wres23.status === 200 && wj23.ok === true && wj23.ws_durable_nonces === 2 && typeof wj23.ws_singleflight_coalesced === "number" &&
+    typeof wj23.ws_nonce_replays === "number" && typeof wj23.ws_clients === "number" && wj23.ws_unsynced === 0 &&
+    wj23.ws_dlq_count === 0 && wj23.ws_outbox_pending === 0, JSON.stringify(wj23).slice(0, 500));
 }
 
 // 11) 없는 경로

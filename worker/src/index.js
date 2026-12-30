@@ -400,6 +400,8 @@ function kvCacheEnv(env) {
       remember(Object.fromEntries(got.map(([k, v]) => [k, v === undefined ? null : v])));
     } catch (_) { /* 읽기 실패는 부르는 쪽이 예전처럼 처리 */ }
   };
+  // 2026-12-30 (PR #92) 감사: 이 로더는 이미 singleflight 다 — 첫 호출이 loading 을 세우고 동시 호출은 그 Promise 를 같이 기다린다.
+  //  load() 안에서 오류를 스스로 흡수해 loaded 는 항상 그 요청의 결과대로 세워지고, finally 에서 loading 을 비워 다음 요청이 다시 시도한다.
   const ensureLoaded = () => {
     if (loaded) return Promise.resolve();
     if (!loading) loading = load(KV_HOT_KEYS, true).then(() => { loaded = true; }).finally(() => { loading = null; });
@@ -1872,6 +1874,63 @@ export function createNonceCache(max = 1024) {
 }
 const hmacNonceCache = createNonceCache(2048);
 
+// 2026-12-30 (PR #92): bounded 영속 nonce 저장소 — DO 저장소 한 키(ev:nonces)에 [nonce, expMs] 목록을 담는다.
+//  · 순수 메모리 hmacNonceCache 는 DO hibernation/eviction 으로 비워지면 replay 창이 다시 열린다 — 이 저장소가 그 창을 막는다.
+//  · max 256(넘으면 가장 오래 들어온 것부터 버린다) · TTL 만료(exp <= now) 는 use() 때마다 + DO alarm() 만료 청소 훅에서 지운다(타이머 0개).
+//  · 저장소(storage)는 주입 — 같은 헬퍼를 가짜 저장소로 그대로 시험할 수 있다. load() 는 singleflight(동시 호출은 한 Promise).
+export const DURABLE_NONCE_MAX = 256;
+export const DURABLE_NONCE_KEY = "ev:nonces";
+export function createDurableNonceStore(storage, opts = {}) {
+  const cap = Math.max(1, Math.floor(Number(opts.max)) || DURABLE_NONCE_MAX);
+  const key = typeof opts.key === "string" && opts.key ? opts.key : DURABLE_NONCE_KEY;
+  const st = storage || null;
+  const m = new Map();     // nonce → expMs (삽입 순서 = 오래된 순)
+  let loaded = false, loadPromise = null, dirty = false;
+  const load = () => {
+    if (loaded) return Promise.resolve();
+    if (loadPromise) return loadPromise;
+    loadPromise = (async () => {
+      if (!st || typeof st.get !== "function") return;
+      const saved = await st.get(key);
+      const items = saved && Array.isArray(saved.items) ? saved.items : [];
+      for (const it of items) {
+        if (!Array.isArray(it) || typeof it[0] !== "string" || !it[0]) continue;
+        const exp = Number(it[1]);
+        if (!Number.isFinite(exp)) continue;
+        if (!m.has(it[0])) m.set(it[0], exp);
+      }
+      while (m.size > cap) m.delete(m.keys().next().value);
+    })().then(() => { loaded = true; }).finally(() => { loadPromise = null; });
+    return loadPromise;
+  };
+  const prune = (nowMs = Date.now()) => {
+    let removed = 0;
+    for (const [k, exp] of [...m]) if (!(exp > nowMs)) { m.delete(k); removed++; }
+    if (removed) dirty = true;
+    return removed;
+  };
+  // true = 처음 보는(살아 있는) nonce 등록 · false = 아직 살아 있는 중복(replay) — createNonceCache.use 와 같은 규약.
+  const use = (nonce, expMs, nowMs = Date.now()) => {
+    const cur = m.get(nonce);
+    if (cur !== undefined && cur > nowMs) return false;
+    if (cur !== undefined) m.delete(nonce);   // 만료된 같은 nonce — 새로 등록
+    prune(nowMs);
+    while (m.size >= cap) m.delete(m.keys().next().value);
+    m.set(nonce, expMs);
+    dirty = true;
+    return true;
+  };
+  const save = async () => {
+    if (!dirty) return false;
+    if (!st || typeof st.put !== "function") { dirty = false; return false; }
+    await st.put(key, { v: 1, items: [...m.entries()] });
+    dirty = false;
+    return true;
+  };
+  const count = (nowMs = Date.now()) => { let n = 0; for (const exp of m.values()) if (exp > nowMs) n++; return n; };
+  return { key, max: cap, load, use, prune, save, count, size: () => m.size, dirty: () => dirty, loaded: () => loaded, _m: m };
+}
+
 // 2026-12-30: 무중단 HMAC 키 교체(current + previous) · 선택적 kid.
 //  · 서명은 지금까지처럼 current(HMAC_SECRET) 로만 만든다(hmacSignEnvelope 그대로).
 //  · 검증은 요청 하나를 current → previous(HMAC_SECRET_PREVIOUS) 순서로 두 키 모두 시도한다(각각 상수시간 verify).
@@ -1954,6 +2013,23 @@ function hmacSecretOf(env) { return (env && (env.HMAC_SECRET || env.FLEET_HMAC_S
 function hmacPreviousSecretOf(env) { return (env && (env.HMAC_SECRET_PREVIOUS || env.FLEET_HMAC_SECRET_PREVIOUS)) || ""; }
 function hmacWindowOf(env) { return clampInt(env && env.HMAC_WINDOW_S, 1, 120, 10); }
 
+// 2026-12-30 (PR #92): 영속 nonce claim — EVENTS DO 가 있으면 거기(ev:nonces · 최대 256 · TTL 정리)에 기록한다.
+//  · null = DO 없음/응답 이상 — 부르는 쪽이 기존 메모리 캐시(hmacNonceCache)로 떨어진다(하위 호환 100%).
+//  · {fresh:true} 처음 보는 nonce · {fresh:false} 이미 살아 있는 nonce(replay).
+async function claimDurableNonce(env, nonce, expMs, nowMs) {
+  const stub = eventsStub(env);
+  if (!stub) return null;
+  try {
+    const r = await eventsDoFetch(stub, "/nonce", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ nonce, exp_ms: expMs, now_ms: nowMs }) });
+    const js = await r.json().catch(() => null);
+    if (!js || typeof js !== "object") return null;
+    if (js.ok === true) return { fresh: true };
+    if (js.error === "hmac_replay") return { fresh: false };
+    return null;
+  } catch (_) { return null; }
+}
+
 // 요청 하나를 검사 — 통과면 null, 거부면 Response(401). 헤더 없음 + 기본 off 면 아무 일도 하지 않는다.
 async function hmacGuard(request, env) {
   const h = request.headers;
@@ -1966,10 +2042,17 @@ async function hmacGuard(request, env) {
   if (mutating) { try { body = await request.clone().text(); } catch (_) { body = ""; } }
   let path = "/";
   try { path = new URL(request.url).pathname || "/"; } catch (_) { path = "/"; }
+  const win = hmacWindowOf(env);
+  const nowMs = Date.now();
   const v = await verifyHmacEnvelope({ secret: hmacSecretOf(env), previousSecret: hmacPreviousSecretOf(env), method, path,
     ts: h.get("x-fleet-ts"), nonce: h.get("x-fleet-nonce"), sig: h.get("x-fleet-sig"), body,
-    windowS: hmacWindowOf(env), nonces: hmacNonceCache, kid: h.get("x-fleet-kid") || "" });
+    windowS: win, nonces: null, kid: h.get("x-fleet-kid") || "" });
   if (!v.ok) return json({ ok: false, error: v.error, ...(v.window_s ? { window_s: v.window_s } : {}) }, 401);
+  // 서명이 맞은 뒤에만 nonce 를 소비한다 — 영속 저장소(EVENTS DO) 우선, 없으면 기존 메모리 캐시.
+  const expMs = Math.max(nowMs + 1000, (v.ts + win) * 1000 + 1000);
+  const dur = await claimDurableNonce(env, v.nonce, expMs, nowMs);
+  if (dur) { if (!dur.fresh) return json({ ok: false, error: "hmac_replay" }, 401); }
+  else if (!hmacNonceCache.use(v.nonce, expMs, nowMs)) return json({ ok: false, error: "hmac_replay" }, 401);
   return null;
 }
 
@@ -6509,6 +6592,10 @@ export class FleetEventHub {
     this.rateBuckets = new Map();      // 2026-12-30: source → { tokens, last } — 경과 시간 충전 · 타이머 0개(인스턴스 메모리, hibernation 뒤엔 꽉 찬 버킷으로 시작)
     this.rateLimited = 0;              // 2026-12-30: 이번 인스턴스에서 429 로 거절한 publish 수(ws_rate_limited)
     this.compactedTotal = 0;           // 2026-12-30: 압축으로 지운 항목 누적 수(ws_compacted_total · ev:outbox 에 저장)
+    this.nonceStore = null;            // 2026-12-30 (PR #92): 영속 HMAC nonce 저장소 — 첫 사용 때 만든다(ev:nonces)
+    this.nonceReplays = 0;             // 2026-12-30: 이번 인스턴스에서 영속 저장소가 replay 로 거절한 수(ws_nonce_replays)
+    this.singleflightCoalesced = 0;    // 2026-12-30: 이번 인스턴스에서 ensureLoaded() 에 합쳐진 동시 콜드 스타트 호출 수(ws_singleflight_coalesced)
+    this.loadPromise = null;           // 2026-12-30: ensureLoaded() singleflight 공유 Promise
     try {
       if (typeof WebSocketRequestResponsePair !== "undefined" && state && typeof state.setWebSocketAutoResponse === "function") {
         state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -6560,10 +6647,24 @@ export class FleetEventHub {
         catch (e) { return json({ ok: false, error: "dlq_replay_failed", detail: scrubText(String((e && e.message) || e)).slice(0, 120) }, 500); }
         return json(out.body, out.status);
       }
+      if (url.pathname === "/nonce") {
+        // 2026-12-30 (PR #92): 영속 HMAC nonce 저장소 — 워커 hmacGuard 가 서명 검증 뒤 nonce 를 여기서 원자적으로 claim 한다.
+        if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
+        const raw = await request.text();
+        if (raw.length > 1024) return json({ ok: false, error: "too_large" }, 413);
+        let body = null;
+        try { body = JSON.parse(raw); } catch (_) { return json({ ok: false, error: "bad_json" }, 400); }
+        if (!body || typeof body !== "object" || Array.isArray(body)) return json({ ok: false, error: "bad_body" }, 400);
+        const out = await this.claimDurableNonce(body);
+        return json(out, Number(out.status) || 200);
+      }
       if (url.pathname === "/stats") {
         await this.ensureLoaded();
         const ws = this.wsSocketInfo();
         const alarmAt = await this.outboxAlarmAt();
+        // 2026-12-30 (PR #92): 영속 nonce 저장소는 필요할 때 한 번 읽어 실제 살아 있는 건수를 보여 준다.
+        let durableNonces = 0;
+        try { const ns = this.durableNonceStore(); await ns.load(); durableNonces = ns.count(Date.now()); } catch (_) { durableNonces = 0; }
         return json({ ok: true, clients: this.clients.size, ws_clients: ws.length, total_clients: this.clients.size + ws.length,
           ws_wake: ws.filter((x) => x.wake).length, ws_unsynced: ws.filter((x) => x.synced === false).length,
           ws_debounce_on: ws.filter((x) => x.wake && x.debounce).length,
@@ -6580,6 +6681,9 @@ export class FleetEventHub {
           ws_backpressure_deferred: this.wsBackpressureDeferred || 0,
           ws_rate_limited: this.rateLimited || 0,
           ws_compacted_total: this.compactedTotal || 0,
+          ws_durable_nonces: durableNonces,
+          ws_nonce_replays: this.nonceReplays || 0,
+          ws_singleflight_coalesced: this.singleflightCoalesced || 0,
           recent: this.recent.length,
           last_id: this.recent.length ? this.recent[this.recent.length - 1].n : null,
           labels: [...this.clients.values()].map((c) => c.label).filter(Boolean).slice(0, 64),
@@ -6592,39 +6696,50 @@ export class FleetEventHub {
   }
 
   // hibernation 으로 메모리가 비워진 뒤 첫 요청에서 n · recent 를 저장소에서 되살린다(한 번만).
+  //  2026-12-30 (PR #92): singleflight — 콜드 스타트 직후 HTTP /publish · /stats · WS webSocketMessage 가 동시에 들어와도
+  //   저장소 읽기는 한 번뿐이고 모두 같은 Promise 를 기다린다(ws_singleflight_coalesced 로 센다).
+  //   실패하면 loaded 를 세우지 않고 loadPromise 도 비워 다음 호출이 다시 시도한다(과거: 실패해도 loaded=true 였다).
   async ensureLoaded() {
     if (this.loaded) return;
-    this.loaded = true;
+    if (this.loadPromise) { this.singleflightCoalesced = (this.singleflightCoalesced || 0) + 1; return this.loadPromise; }
+    this.loadPromise = this.loadFromStorage().then(() => { this.loaded = true; })
+      // 저장소를 못 읽으면 이번 호출은 빈 상태로 진행하고 loaded 를 세우지 않는다 — 다음 호출이 다시 시도(옛: loaded=true 로 굳었다).
+      .catch(() => { /* 일시 오류 — 다음 호출 재시도 */ })
+      .finally(() => { this.loadPromise = null; });
+    return this.loadPromise;
+  }
+
+  // 저장소에서 n · recent · outbox · dlq 를 되살리는 실제 읽기 — ensureLoaded() 가 singleflight 로 감싼다.
+  async loadFromStorage() {
     const st = this.state && this.state.storage;
     if (!st || typeof st.get !== "function") return;
-    try {
-      const saved = await st.get("ev:state");
-      if (!saved || typeof saved !== "object") return;
-      const n = Number(saved.n) || 0;
-      if (n > this.n) this.n = n;
-      if (Array.isArray(saved.recent) && !this.recent.length) {
-        this.recent = saved.recent.filter((e) => e && Number.isFinite(Number(e.n))).slice(-EVENTS_KEEP);
+    const saved = await st.get("ev:state");   // 오류는 ensureLoaded 가 받아 재시도하게 그대로 올린다
+    if (!saved || typeof saved !== "object") return;
+    const n = Number(saved.n) || 0;
+    if (n > this.n) this.n = n;
+    if (Array.isArray(saved.recent) && !this.recent.length) {
+      this.recent = saved.recent.filter((e) => e && Number.isFinite(Number(e.n))).slice(-EVENTS_KEEP);
+    }
+    // 2026-12-30: dedup 고리는 extra 저장 없이 recent 에서 되살린다(idempotency_key 가 실린 이벤트만).
+    for (const e of this.recent) {
+      const dk = dedupKeyOf(e);
+      if (dk) this.dedupSet(dk, Number(e.n));
+    }
+    // 2026-12-29 Outbox · DLQ 도 hibernation 뒤 되살린다(ev:outbox 한 키).
+    let savedQ = null;
+    try { savedQ = await st.get("ev:outbox"); } catch (_) { savedQ = null; }   // outbox 읽기 실패는 recent 복원을 되돌리지 않는다
+    if (savedQ && typeof savedQ === "object") {
+      if (Array.isArray(savedQ.outbox) && !this.outbox.length) {
+        this.outbox = savedQ.outbox.filter((x) => x && Number.isFinite(Number(x.seq))).slice(-this.outboxMax());
       }
-      // 2026-12-30: dedup 고리는 extra 저장 없이 recent 에서 되살린다(idempotency_key 가 실린 이벤트만).
-      for (const e of this.recent) {
-        const dk = dedupKeyOf(e);
-        if (dk) this.dedupSet(dk, Number(e.n));
+      if (Array.isArray(savedQ.dlq) && !this.dlq.length) {
+        this.dlq = savedQ.dlq.filter((x) => x && Number.isFinite(Number(x.seq))).slice(-this.dlqMax());
       }
-      // 2026-12-29 Outbox · DLQ 도 hibernation 뒤 되살린다(ev:outbox 한 키).
-      const savedQ = await st.get("ev:outbox");
-      if (savedQ && typeof savedQ === "object") {
-        if (Array.isArray(savedQ.outbox) && !this.outbox.length) {
-          this.outbox = savedQ.outbox.filter((x) => x && Number.isFinite(Number(x.seq))).slice(-this.outboxMax());
-        }
-        if (Array.isArray(savedQ.dlq) && !this.dlq.length) {
-          this.dlq = savedQ.dlq.filter((x) => x && Number.isFinite(Number(x.seq))).slice(-this.dlqMax());
-        }
-        if (Number(savedQ.dlqTotal) > this.dlqTotal) this.dlqTotal = Number(savedQ.dlqTotal) || 0;
-        if (Number(savedQ.droppedSeq) > this.droppedSeq) this.droppedSeq = Number(savedQ.droppedSeq) || 0;
-        if (Number(savedQ.dlqReplayed) > this.dlqReplayed) this.dlqReplayed = Number(savedQ.dlqReplayed) || 0;
-        if (Number(savedQ.compactedTotal) > this.compactedTotal) this.compactedTotal = Number(savedQ.compactedTotal) || 0;
-      }
-    } catch (_) { /* 저장소를 못 읽어도 실시간 푸시는 그대로 */ }
+      if (Number(savedQ.dlqTotal) > this.dlqTotal) this.dlqTotal = Number(savedQ.dlqTotal) || 0;
+      if (Number(savedQ.droppedSeq) > this.droppedSeq) this.droppedSeq = Number(savedQ.droppedSeq) || 0;
+      if (Number(savedQ.dlqReplayed) > this.dlqReplayed) this.dlqReplayed = Number(savedQ.dlqReplayed) || 0;
+      if (Number(savedQ.compactedTotal) > this.compactedTotal) this.compactedTotal = Number(savedQ.compactedTotal) || 0;
+    }
   }
 
   // ── Outbox · DLQ (2026-12-29) ──────────────────────────────────────────────────────────────
@@ -6946,6 +7061,42 @@ export class FleetEventHub {
     try { await st.deleteAlarm(); this.outboxAlarmArmed = false; this.outboxAlarmAtMs = null; return true; }
     catch (_) { return false; }
   }
+  // ── 영속 HMAC nonce (2026-12-30 · PR #92) ───────────────────────────────────────────────
+  //  · createDurableNonceStore 를 이 DO 의 storage 에 붙인다(ev:nonces 한 키 · 최대 256건 · TTL 만료).
+  //  · 서명 검증을 통과한 nonce 만 claim 된다(워커 hmacGuard) — 원자적 판정은 DO 단일 스레드가 보장한다(동시 replay 불가).
+  //  · 만료 청소는 use() 때마다 + 기존 조건부 outbox 알람(alarm())에 태운다 — 새 타이머 0개.
+  durableNonceStore() {
+    if (!this.nonceStore) {
+      this.nonceStore = createDurableNonceStore(this.state && this.state.storage,
+        { max: clampInt(this.env && this.env.EVENTS_DURABLE_NONCE_MAX, 1, 4096, DURABLE_NONCE_MAX) });
+    }
+    return this.nonceStore;
+  }
+  async claimDurableNonce(body) {
+    const nonce = typeof (body && body.nonce) === "string" ? body.nonce : "";
+    if (!/^[A-Za-z0-9._:-]{8,64}$/.test(nonce)) return { ok: false, error: "hmac_bad_nonce", status: 400 };
+    const nowMs = Number.isFinite(Number(body && body.now_ms)) ? Number(body.now_ms) : Date.now();
+    let expMs = Number(body && body.exp_ms);
+    if (!Number.isFinite(expMs) || expMs <= nowMs) expMs = nowMs + 12000;   // 기본 = 창 10s + 여유 1s + 여유
+    const store = this.durableNonceStore();
+    try { await store.load(); } catch (_) { /* 저장소를 못 읽어도 이번 판정은 메모리로 */ }
+    if (!store.use(nonce, expMs, nowMs)) {
+      this.nonceReplays = (this.nonceReplays || 0) + 1;
+      return { ok: false, error: "hmac_replay", status: 409 };
+    }
+    try { await store.save(); } catch (_) { /* 저장 실패는 이번 요청을 막지 않는다(다음 alarm 이 정리) */ }
+    return { ok: true, nonce_count: store.count(nowMs), max: store.max };
+  }
+  // alarm() 안에서 부르는 만료 청소 — 지운 것이 있으면 저장소에 한 번 쓴다(없으면 쓰기 0).
+  async pruneDurableNonces(nowMs = Date.now()) {
+    const store = this.nonceStore;
+    if (!store) return 0;
+    try { await store.load(); } catch (_) { return 0; }
+    const removed = store.prune(nowMs);
+    if (removed) { try { await store.save(); } catch (_) { /* 무시 */ } }
+    return removed;
+  }
+
   outboxReceivers() {
     try {
       const ws = this.wsSocketInfo().filter((x) => x.synced !== false && !(typeof x.ws.readyState === "number" && x.ws.readyState !== 1));
@@ -6956,6 +7107,8 @@ export class FleetEventHub {
   async alarm() {
     await this.ensureLoaded();
     this.outboxAlarmRuns = (this.outboxAlarmRuns || 0) + 1;
+    // 2026-12-30 (PR #92): 영속 nonce 저장소의 만료 청소도 같은 알람에 태운다(새 타이머 0개).
+    try { await this.pruneDurableNonces(); } catch (_) { /* 청소 실패는 outbox 재시도를 막지 않는다 */ }
     if (!this.outbox || !this.outbox.length) { await this.clearOutboxAlarm(); return { ok: true, pending: 0, action: "cleared" }; }
     const st = this.state && this.state.storage;
     // ① deadman 선알람 — retryOutbox 도중 isolate 가 죽어도 30초 뒤 다시 깨난다.
@@ -7123,7 +7276,10 @@ export class FleetEventHub {
   }
 
   // 한 연결 — 응답을 막지 않게 첫 마디 · 메꾸기는 큐에 넣고 바로 돌려준다.
-  stream(request, url) {
+  //  2026-12-30 (PR #92): 첫 바이트 priming — `retry: 3000` + `: cursor=<지금 최신 seq>` 주석을 바로 내려
+  //   클라이언트가 끊긴 시점의 커서를 첫 바이트부터 갖게 한다(SSE 주석은 표준상 무시되므로 기존 파서 영향 0).
+  async stream(request, url) {
+    await this.ensureLoaded();
     const hello = (url.searchParams.get("hello") || "").slice(0, 700);
     const label = (url.searchParams.get("slot") || "").slice(0, 24);
     const lastId = Number(request.headers.get("last-event-id") || url.searchParams.get("last_id") || 0) || 0;
@@ -7141,6 +7297,7 @@ export class FleetEventHub {
     };
     this.clients.set(client.id, client);
     client.send("retry: 3000\n\n");
+    client.send(`: cursor=${Number(this.n) || 0}\n\n`);   // 2026-12-30 priming — 첫 바이트부터 유효 커서(주석 줄)
     if (hello) client.send(`event: hello\ndata: ${hello}\n\n`);
     if (lastId) for (const e of this.recent) if (e.n > lastId) client.send(renderSse(e));
     this.startTimer();
