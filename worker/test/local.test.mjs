@@ -7104,6 +7104,163 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     JSON.stringify({ n: Object.keys(savedC6.codes).length, c: savedC6.codes, t: savedC6.total }));
 }
 
+// 16-WSA) 2027-01-01 (PR #99) — FleetEventHub serializeAttachment 안전 가드(ws_attachment_errors) + getWebSocketAutoResponseTimestamp 무비용 liveness 관측(ws_last_pong_age_s)
+{
+  class WsFakeA {
+    constructor(att, opts = {}) {
+      this.att = att || null; this.sent = []; this.closed = false; this.readyState = opts.readyState ?? 1;
+      this.closeCalls = []; this.tags = null; this.failSerialize = !!opts.failSerialize;
+    }
+    serializeAttachment(a) {
+      if (this.failSerialize) throw new Error("attachment exceeds 16384 bytes");
+      this.att = JSON.parse(JSON.stringify(a));
+    }
+    deserializeAttachment() { return this.att ? JSON.parse(JSON.stringify(this.att)) : null; }
+    send(s) { if (this.closed || this.readyState !== 1) throw new Error("closed"); this.sent.push(s); }
+    close(...args) { this.closed = true; this.closeCalls.push(args); this.readyState = 2; }
+  }
+  function wsStateA(withPong = false) {
+    const m = new Map(); const sockets = [];
+    const st = { _m: m, _sockets: sockets, _puts: 0, _pong: new Map(), _pongCalls: 0, _pongThrow: null,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { st._puts++; m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+        async getAlarm() { return null; },
+        async setAlarm() {},
+        async deleteAlarm() {},
+      },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); },
+      getWebSockets() { return sockets.slice(); },
+      setWebSocketAutoResponse() {},
+      waitUntil() {},
+    };
+    if (withPong) st.getWebSocketAutoResponseTimestamp = function (ws) {
+      st._pongCalls++;
+      if (st._pongThrow && st._pongThrow.has(ws)) throw new Error("pong_ts_boom");
+      return st._pong.has(ws) ? st._pong.get(ws) : null;
+    };
+    return st;
+  }
+  const statsA = async (hub) => (await hub.fetch(new Request("https://events/stats"))).json();
+
+  // WSA-0) 새 허브 기본값 — ws_attachment_errors 0 · API 미지원 상태에서는 ws_last_pong_age_s {}
+  const stA0 = wsStateA(false);
+  const hubA0 = new FleetEventHub(stA0, { EVENTS_PING_MS: "60000" });
+  const sjA0 = await statsA(hubA0);
+  check("WSA: 기본 /stats — ws_attachment_errors 0 · getWebSocketAutoResponseTimestamp 미지원이면 ws_last_pong_age_s {} · 기존 필드 유지",
+    sjA0.ws_attachment_errors === 0 && sjA0.ws_last_pong_age_s && typeof sjA0.ws_last_pong_age_s === "object" &&
+    Object.keys(sjA0.ws_last_pong_age_s).length === 0 && typeof sjA0.ws_clients === "number" && typeof sjA0.ws_close_total === "number",
+    JSON.stringify({ e: sjA0.ws_attachment_errors, p: sjA0.ws_last_pong_age_s }));
+
+  // WSA-1) serializeAttachment throw(16KiB 초과 모사) → webSocketMessage(hello·mode·ack·sync) · tombstoneSocket 예외 없이 생존 · ws_attachment_errors 증가
+  const stA1 = wsStateA(false);
+  const hubA1 = new FleetEventHub(stA1, { EVENTS_PING_MS: "60000" });
+  const wTh = new WsFakeA({ slot: "wsa-th", since: 1 });
+  wTh.failSerialize = true;
+  stA1.acceptWebSocket(wTh, ["wsa-th"]);
+  let threwA1 = false;
+  try {
+    await hubA1.webSocketMessage(wTh, JSON.stringify({ type: "hello", slot: "wsa-th2" }));
+    await hubA1.webSocketMessage(wTh, JSON.stringify({ type: "mode", mode: "wake" }));
+    await hubA1.webSocketMessage(wTh, JSON.stringify({ type: "ack", seq: 42 }));
+    await hubA1.webSocketMessage(wTh, JSON.stringify({ type: "sync", afterSeq: 0 }));
+  } catch (_) { threwA1 = true; }
+  check("WSA: serializeAttachment 4회 throw → webSocketMessage(hello·mode·ack·sync) 예외 없이 생존 · ws_attachment_errors 4 · 응답 프레임(mode·acked·synced)은 그대로 전송 · 첨부는 실패 시 변경 없음",
+    threwA1 === false && hubA1.wsAttachmentErrors === 4 && hubA1.wsAcked === 1 &&
+    wTh.sent.some((s) => s.includes('"type":"mode"')) && wTh.sent.some((s) => s.includes('"type":"acked"') && s.includes('"seq":42')) &&
+    wTh.sent.some((s) => s.includes('"type":"synced"')) && wTh.closed === false && wTh.att && wTh.att.slot === "wsa-th" && wTh.att.hello === undefined,
+    JSON.stringify({ err: hubA1.wsAttachmentErrors, acked: hubA1.wsAcked, att: wTh.att, sent: wTh.sent.length }));
+  let tombA1 = false;
+  try { tombA1 = hubA1.tombstoneSocket(wTh, "replaced"); } catch (_) { tombA1 = "threw"; }
+  check("WSA: tombstoneSocket 도 serializeAttachment throw 에 예외 없이 생존 — close(1012, replaced) · ws_attachment_errors 5 · ws_superseded_tombstoned 1",
+    tombA1 === true && wTh.closed === true && wTh.closeCalls.length === 1 && wTh.closeCalls[0][0] === 1012 && wTh.closeCalls[0][1] === "replaced" &&
+    hubA1.wsAttachmentErrors === 5 && hubA1.wsSupersededTombstoned === 1,
+    JSON.stringify({ tomb: tombA1, err: hubA1.wsAttachmentErrors, calls: wTh.closeCalls }));
+  const sjA1 = await statsA(hubA1);
+  check("WSA: /stats → ws_attachment_errors 5 노출 · ws_last_pong_age_s {} · 기존 관측 필드(ws_superseded_tombstoned·ws_clients 등) 그대로",
+    sjA1.ws_attachment_errors === 5 && sjA1.ws_last_pong_age_s && Object.keys(sjA1.ws_last_pong_age_s).length === 0 &&
+    sjA1.ws_superseded_tombstoned === 1 && sjA1.ws_slow_consumer_closed === 0 && sjA1.ws_clients === 0 && typeof sjA1.ws_close_total === "number",
+    JSON.stringify({ err: sjA1.ws_attachment_errors, p: sjA1.ws_last_pong_age_s, t: sjA1.ws_superseded_tombstoned }));
+
+  // WSA-2) wsConnect 경로도 안전 — 새 소켓 serializeAttachment 실패에 예외 없이 101 반환 · 카운터 증가
+  const RealResponseA = globalThis.Response;
+  const hadPairA = Object.prototype.hasOwnProperty.call(globalThis, "WebSocketPair");
+  const RealPairA = globalThis.WebSocketPair;
+  class NodeResponseA extends RealResponseA {
+    constructor(body, init) {
+      if (init && Number(init.status) === 101) {
+        super(null, { headers: init.headers || {} });
+        this._wsStatus = 101; this.webSocket = init.webSocket || null;
+      } else super(body, init);
+    }
+    get status() { return this._wsStatus || super.status; }
+  }
+  let serverA = null;
+  globalThis.Response = NodeResponseA;
+  globalThis.WebSocketPair = class { constructor() { this[0] = { side: "client" }; this[1] = new WsFakeA(null); this[1].failSerialize = true; serverA = this[1]; } };
+  let connResA = null, connThrewA = false;
+  try {
+    connResA = await hubA1.fetch(new Request("https://events/ws?slot=wsa-conn", { headers: { upgrade: "websocket" } }));
+  } catch (_) { connThrewA = true; }
+  finally {
+    globalThis.Response = RealResponseA;
+    if (hadPairA) globalThis.WebSocketPair = RealPairA; else delete globalThis.WebSocketPair;
+  }
+  check("WSA: wsConnect serializeAttachment 실패에도 예외 없이 101 · acceptWebSocket 태그 wsa-conn · ws_attachment_errors 6",
+    connThrewA === false && connResA && connResA.status === 101 && hubA1.wsAttachmentErrors === 6 &&
+    serverA && serverA.tags && serverA.tags[0] === "wsa-conn",
+    JSON.stringify({ threw: connThrewA, st: connResA && connResA.status, err: hubA1.wsAttachmentErrors, tags: serverA && serverA.tags }));
+
+  // WSA-3) getWebSocketAutoResponseTimestamp → ws_last_pong_age_s { slot: age_s } — Date/숫자 노출 · null·슬롯없음·비wake·톰스톤·CLOSING·예외 제외 · storage.put 0
+  const stA3 = wsStateA(true);
+  const hubA3 = new FleetEventHub(stA3, { EVENTS_PING_MS: "60000" });
+  const nowA3 = Date.now();
+  const wA = new WsFakeA({ slot: "wsa-wake-a", since: 1, wake: true });
+  const wB = new WsFakeA({ slot: "wsa-wake-b", since: 2, wake: true });
+  const wNull = new WsFakeA({ slot: "wsa-wake-null", since: 3, wake: true });
+  const wNoSlot = new WsFakeA({ slot: "", since: 4, wake: true });
+  const wFull = new WsFakeA({ slot: "wsa-full", since: 5, wake: false });
+  const wTomb = new WsFakeA({ slot: "wsa-dead", since: 6, wake: true, replaced: true });
+  const wClosing = new WsFakeA({ slot: "wsa-closing", since: 7, wake: true }, { readyState: 2 });
+  const wThrow = new WsFakeA({ slot: "wsa-throw", since: 8, wake: true });
+  for (const w of [wA, wB, wNull, wNoSlot, wFull, wTomb, wClosing, wThrow]) stA3.acceptWebSocket(w, [w.att.slot]);
+  stA3._pong.set(wA, new Date(nowA3 - 12000));
+  stA3._pong.set(wB, nowA3 - 5500);
+  stA3._pong.set(wNull, null);
+  stA3._pong.set(wNoSlot, new Date(nowA3 - 1000));
+  stA3._pong.set(wFull, new Date(nowA3 - 1000));
+  stA3._pong.set(wTomb, new Date(nowA3 - 1000));
+  stA3._pong.set(wClosing, new Date(nowA3 - 1000));
+  stA3._pongThrow = new Set([wThrow]);
+  const putsBeforeA3 = stA3._puts;
+  const sjA3 = await statsA(hubA3);
+  const agesA3 = sjA3.ws_last_pong_age_s || {};
+  const keysA3 = Object.keys(agesA3).sort();
+  check("WSA: ws_last_pong_age_s — wake·슬롯 있는 살아있는 소켓 2개만(Date 12s → ≈12.0 · 숫자 ms 5.5s → ≈5.5 · 소수 1자리) · null·슬롯없음·비wake·톰스톤·CLOSING·예외 제외",
+    JSON.stringify(keysA3) === JSON.stringify(["wsa-wake-a", "wsa-wake-b"]) &&
+    agesA3["wsa-wake-a"] >= 11 && agesA3["wsa-wake-a"] <= 13 && agesA3["wsa-wake-b"] >= 4.5 && agesA3["wsa-wake-b"] <= 6.5 &&
+    agesA3["wsa-wake-a"] === Math.round(agesA3["wsa-wake-a"] * 10) / 10 && agesA3["wsa-wake-b"] === Math.round(agesA3["wsa-wake-b"] * 10) / 10 &&
+    agesA3["wsa-wake-null"] === undefined && agesA3["wsa-full"] === undefined && agesA3["wsa-dead"] === undefined &&
+    agesA3["wsa-closing"] === undefined && agesA3["wsa-throw"] === undefined && !Object.prototype.hasOwnProperty.call(agesA3, ""),
+    JSON.stringify({ keys: keysA3, ages: agesA3 }));
+  check("WSA: 관측 비용 0 — timestamp 조회는 wake·슬롯 소켓 4개(정상 2·null 1·예외 1)에만 · storage.put 0회 · ws_attachment_errors 0 · ws_clients 6 · ws_wake 5",
+    stA3._pongCalls === 4 && stA3._puts === putsBeforeA3 && sjA3.ws_attachment_errors === 0 &&
+    sjA3.ws_clients === 6 && sjA3.ws_wake === 5 && sjA3.ws_unsynced === 0,
+    JSON.stringify({ calls: stA3._pongCalls, puts: stA3._puts - putsBeforeA3, c: sjA3.ws_clients, wk: sjA3.ws_wake }));
+
+  // WSA-4) 워커 경유 GET /ai/events?stats=1 에 ws_attachment_errors · ws_last_pong_age_s 가 실린다
+  const wenvA = { FLEET_KV: makeKV(), EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hubA3.fetch(new Request(i, init)) }) } };
+  const wresA = await worker.fetch(new Request(base + "/ai/events?stats=1"), wenvA);
+  const wjA = await wresA.json();
+  check("WSA: GET /ai/events?stats=1 → ws_attachment_errors 0 · ws_last_pong_age_s {wsa-wake-a, wsa-wake-b} · ws_close_total/ws_close_persisted 등 기존 계약 유지",
+    wresA.status === 200 && wjA.ok === true && wjA.ws_attachment_errors === 0 &&
+    wjA.ws_last_pong_age_s && typeof wjA.ws_last_pong_age_s["wsa-wake-a"] === "number" && typeof wjA.ws_last_pong_age_s["wsa-wake-b"] === "number" &&
+    typeof wjA.ws_close_total === "number" && typeof wjA.ws_close_persisted === "boolean" && typeof wjA.ws_clients === "number",
+    JSON.stringify({ st: wresA.status, e: wjA.ws_attachment_errors, p: wjA.ws_last_pong_age_s, t: wjA.ws_close_total }).slice(0, 400));
+}
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);
