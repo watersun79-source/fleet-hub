@@ -6611,6 +6611,7 @@ export class FleetEventHub {
     this.wsCloseLoadPromise = null;    // 2027-01-01 (PR #98): loadWsCloseStats() singleflight 공유 Promise
     this.wsCloseFlushCount = 0;        // 2027-01-01 (PR #98): 이번 인스턴스에서 ws_close_stats 를 쓴 횟수(ws_close_flushes)
     this.wsCloseAlarmPending = false;  // 2027-01-01 (PR #98): close 알람 무장 중복 방지(동시 close 가 setAlarm 을 두 번 쓰지 않게)
+    this.wsAttachmentErrors = 0;       // 2027-01-01 (PR #99): serializeAttachment 실패(16KiB 초과·런타임 오류) 횟수(ws_attachment_errors)
     this.loadPromise = null;           // 2026-12-30: ensureLoaded() singleflight 공유 Promise
     try {
       if (typeof WebSocketRequestResponsePair !== "undefined" && state && typeof state.setWebSocketAutoResponse === "function") {
@@ -6692,6 +6693,8 @@ export class FleetEventHub {
           ws_close_dirty: !!this.wsCloseDirty,
           ws_close_persisted: this.wsCloseLoaded === true && !this.wsCloseDirty,
           ws_close_flushes: this.wsCloseFlushCount || 0,
+          ws_attachment_errors: this.wsAttachmentErrors || 0,
+          ws_last_pong_age_s: this.wsLastPongAges(ws),
           ws_wake: ws.filter((x) => x.wake).length, ws_unsynced: ws.filter((x) => x.synced === false).length,
           ws_debounce_on: ws.filter((x) => x.wake && x.debounce).length,
           ws_debounce_pending: this.wakeBuf ? this.wakeBuf.size : 0,
@@ -7279,6 +7282,41 @@ export class FleetEventHub {
     return out;
   }
 
+  // 2027-01-01 (PR #99): serializeAttachment 안전 가드 — Cloudflare DO 첨부는 직렬화 16,384바이트 초과·런타임 오류 시
+  //  throw 하며, webSocketMessage() 밖으로 새면 fatal-channel error 가 된다(anolilab/lunora shard-do 패턴).
+  //  모든 첨부 쓰기를 이 헬퍼로 감싸 실패해도 채널 처리(webSocketMessage · tombstoneSocket 등)는 계속 살고,
+  //  실패 횟수만 wsAttachmentErrors(ws_attachment_errors) 로 센다.
+  safeSerializeAttachment(ws, att) {
+    if (!ws || typeof ws.serializeAttachment !== "function") return false;
+    try { ws.serializeAttachment(att); return true; }
+    catch (_) { this.wsAttachmentErrors = (this.wsAttachmentErrors || 0) + 1; return false; }
+  }
+
+  // 2027-01-01 (PR #99): 무비용 liveness 관측 — Cloudflare DO ctx.getWebSocketAutoResponseTimestamp(ws) 가
+  //  edge 가 ping 에 자동 pong 한 마지막 시각을 돌려준다(DO 깨움·storage.put 없음).
+  //  살아 있는 wake 소켓(slot 있음 · 톰스톤/CLOSING 제외 — wsSocketInfo 가 이미 거른 목록)마다 경과 초(소수 1자리)를 노출.
+  //  API 미지원·null·오류는 조용히 건너뛴다(전부 없으면 {}).
+  wsLastPongAges(wsList) {
+    const out = {};
+    const ctx = this.ctx || this.state;
+    if (!ctx || typeof ctx.getWebSocketAutoResponseTimestamp !== "function") return out;
+    const now = Date.now();
+    for (const x of (wsList || [])) {
+      if (!x || !x.ws || x.wake !== true) continue;
+      const slot = typeof x.label === "string" ? x.label : "";
+      if (!slot) continue;
+      try {
+        const ts = ctx.getWebSocketAutoResponseTimestamp(x.ws);
+        let ms = NaN;
+        if (ts instanceof Date) ms = ts.getTime();
+        else if (typeof ts === "number" && Number.isFinite(ts)) ms = ts < 1e12 ? ts * 1000 : ts;   // epoch 초/밀리초 모두 허용
+        if (!Number.isFinite(ms)) continue;
+        out[slot] = Math.max(0, Math.round((now - ms) / 100) / 10);
+      } catch (_) { /* 이 소켓은 건너뜀 */ }
+    }
+    return out;
+  }
+
   // superseded 소켓 톰스톤(2026-12-31 · PR #94) — close(1012) 전에 첨부의 슬롯 소유권을 즉시 지운다.
   //  CF getWebSockets() 가 CLOSING 상태의 닫힌 소켓을 잠시 더 돌려줘도
   //   wsSocketInfo() · webSocketMessage() 가 att.replaced 로 알아보고 활성 취급·ack 기록을 막는다.
@@ -7286,8 +7324,7 @@ export class FleetEventHub {
   //  ws_superseded_tombstoned 는 superseded(replaced · 기본 1012) 톰스톤만 센다 — slow_consumer 는 ws_slow_consumer_closed 로 따로 센다.
   tombstoneSocket(ws, reason = "replaced", code = 1012) {
     if (!ws) return false;
-    try { ws.serializeAttachment({ slot: "", replaced: true, replacedAt: Date.now(), wake: false, synced: false }); }
-    catch (_) { /* 첨부를 못 써도 아래 clearWake · close 는 그대로 */ }
+    this.safeSerializeAttachment(ws, { slot: "", replaced: true, replacedAt: Date.now(), wake: false, synced: false });
     this.clearWake(ws);
     try { ws.close(code, reason); } catch (_) { /* 이미 닫힘 */ }
     if (code === 1012) this.wsSupersededTombstoned = (this.wsSupersededTombstoned || 0) + 1;
@@ -7342,7 +7379,7 @@ export class FleetEventHub {
     if (syncFirst) att.synced = false;     // sync 메시지가 올 때까지 live 를 받지 않는다(Replay XOR Live)
     if (!debounce) att.debounce = false;   // wake 묶음 끄기 — 안 적으면 기본(묶음)
     if (prevAck > 0) att.ackedSeq = prevAck;
-    try { server.serializeAttachment(att); } catch (_) { /* 없음 */ }
+    this.safeSerializeAttachment(server, att);
     try {
       if (hello) server.send(wake ? wakeHello(hello, this.n || null) : `event: hello\ndata: ${hello}\n\n`);
       if (lastId && !syncFirst) for (const e of this.recent) if (e.n > lastId) server.send(wake ? wakeLine(e) : renderSse(e));
@@ -7592,7 +7629,7 @@ export class FleetEventHub {
       try { a = ws.deserializeAttachment() || {}; } catch (_) { a = {}; }
       if (slot) a.slot = slot;
       a.hello = nowSec();
-      try { ws.serializeAttachment(a); } catch (_) { /* 없음 */ }
+      this.safeSerializeAttachment(ws, a);
       return;
     }
     if (m.type === "mode" || m.type === "wake") {
@@ -7604,7 +7641,7 @@ export class FleetEventHub {
       else if (["full", "default", "sse"].includes(mode)) a.wake = false;
       else return;
       if (!a.wake) this.clearWake(ws);   // full 로 돌아갈 때 보류 중인 wake 묶음은 버린다
-      try { ws.serializeAttachment(a); } catch (_) { /* 없음 */ }
+      this.safeSerializeAttachment(ws, a);
       try { ws.send(JSON.stringify({ type: "mode", ok: true, mode: a.wake ? "wake" : "full" })); } catch (_) { /* 닫힘 */ }
       return;
     }
@@ -7622,7 +7659,7 @@ export class FleetEventHub {
       if (seq > prev) {
         a.ackedSeq = seq;
         a.ackedAt = nowSec();
-        try { ws.serializeAttachment(a); } catch (_) { /* 없음 */ }
+        this.safeSerializeAttachment(ws, a);
         this.wsAcked = (this.wsAcked || 0) + 1;
         if (slot) {
           const st = this.state && this.state.storage;
@@ -7703,7 +7740,7 @@ export class FleetEventHub {
       a.synced = true;
       a.afterSeq = afterSeq;
       a.syncedAt = nowSec();
-      try { ws.serializeAttachment(a); } catch (_) { /* 없음 */ }
+      this.safeSerializeAttachment(ws, a);
       try { ws.send(JSON.stringify({ type: "synced", synced: true, afterSeq, latest, oldest, replayed, gap,
         gap_first_skipped: gapFirst, oldest_seq: oldest, requested_seq: requestedSeq })); } catch (_) { /* 닫힘 */ }
     }
