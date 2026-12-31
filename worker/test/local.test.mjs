@@ -6811,6 +6811,118 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   }
 }
 
+// 16-WSC) 2027-01-01 (PR #97) — FleetEventHub webSocketClose close-code 관측(ws_close_codes · ws_close_total · ws_last_close)
+{
+  class WsFake8 {
+    constructor(att) { this.att = att || null; this.sent = []; this.closed = false; this.readyState = 1; this.closeCalls = []; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att ? JSON.parse(JSON.stringify(this.att)) : null; }
+    send(s) { if (this.closed || this.readyState !== 1) throw new Error("closed"); this.sent.push(s); }
+    close(...args) { this.closed = true; this.closeCalls.push(args); this.closeCode = args[0]; this.closeReason = args[1]; this.readyState = 2; }
+  }
+  function wsState8() {
+    const m = new Map(); const sockets = [];
+    return {
+      _m: m, _sockets: sockets,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+      },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); },
+      getWebSockets() { return sockets.slice(); },
+      setWebSocketAutoResponse(p) { this._auto = p; },
+      waitUntil(p) { (this._waits = this._waits || []).push(p); },
+    };
+  }
+  const stats8 = async (hub) => (await hub.fetch(new Request("https://events/stats"))).json();
+
+  // WSC-1) 주요 close code 집계 — 1001 sigterm_drain · 1006 · 1012 · 4300 · 4401 · 4409 · 기존 close 동작 불변
+  const st8 = wsState8();
+  const hub8 = new FleetEventHub(st8, { EVENTS_PING_MS: "60000" });
+  const w1 = new WsFake8({ slot: "wsc-slot" });
+  await hub8.webSocketClose(w1, 1001, "sigterm_drain", true);
+  let sj8 = await stats8(hub8);
+  check("WSC: 1001 sigterm_drain → ws_close_total 1 · ws_close_codes {1001:1} · ws_last_close {code:1001, reason:sigterm_drain, wasClean:true, slot:wsc-slot, at:number} · close(1001, sigterm_drain) 그대로",
+    sj8.ws_close_total === 1 && sj8.ws_close_codes && sj8.ws_close_codes["1001"] === 1 && Object.keys(sj8.ws_close_codes).length === 1 &&
+    sj8.ws_last_close && sj8.ws_last_close.code === 1001 && sj8.ws_last_close.reason === "sigterm_drain" && sj8.ws_last_close.wasClean === true &&
+    sj8.ws_last_close.slot === "wsc-slot" && typeof sj8.ws_last_close.at === "number" && sj8.ws_last_close.at > 0 &&
+    w1.closed === true && w1.closeCalls.length === 1 && w1.closeCalls[0][0] === 1001 && w1.closeCalls[0][1] === "sigterm_drain" &&
+    sj8.ws_superseded_tombstoned === 0 && sj8.ws_slow_consumer_closed === 0,
+    JSON.stringify({ t: sj8.ws_close_total, c: sj8.ws_close_codes, l: sj8.ws_last_close, cc: w1.closeCalls }));
+  const w2 = new WsFake8();
+  await hub8.webSocketClose(w2, 1006, "abnormal", false);
+  check("WSC: 1006 → 기존과 같이 코드 없이 close() (전송 불가 코드 그대로 close, closeCalls [[]])",
+    w2.closed === true && w2.closeCalls.length === 1 && w2.closeCalls[0].length === 0, JSON.stringify(w2.closeCalls));
+  const w3 = new WsFake8();
+  await hub8.webSocketClose(w3, 1012, "replaced", true);
+  const w4 = new WsFake8();
+  await hub8.webSocketClose(w4, 4300, "custom", true);
+  const w5 = new WsFake8();
+  await hub8.webSocketClose(w5, 4401, "auth", true);
+  const w6 = new WsFake8();
+  await hub8.webSocketClose(w6, 4409, "slow_consumer", false);
+  sj8 = await stats8(hub8);
+  check("WSC: 6개 코드 집계 — ws_close_total 6 · ws_close_codes {1001,1006,1012,4300,4401,4409 각 1} · ws_last_close 4409 slow_consumer wasClean:false",
+    sj8.ws_close_total === 6 && JSON.stringify(sj8.ws_close_codes) === JSON.stringify({ "1001": 1, "1006": 1, "1012": 1, "4300": 1, "4401": 1, "4409": 1 }) &&
+    sj8.ws_last_close && sj8.ws_last_close.code === 4409 && sj8.ws_last_close.reason === "slow_consumer" && sj8.ws_last_close.wasClean === false && sj8.ws_last_close.slot === null,
+    JSON.stringify({ t: sj8.ws_close_total, c: sj8.ws_close_codes, l: sj8.ws_last_close }));
+  check("WSC: 기존 관측 필드 무변경 — ws_superseded_tombstoned · ws_slow_consumer_closed · ws_clients · ws_unsynced 숫자 그대로",
+    sj8.ws_superseded_tombstoned === 0 && sj8.ws_slow_consumer_closed === 0 && typeof sj8.ws_clients === "number" && typeof sj8.ws_unsynced === "number",
+    JSON.stringify({ s: sj8.ws_superseded_tombstoned, sc: sj8.ws_slow_consumer_closed, c: sj8.ws_clients, u: sj8.ws_unsynced }));
+
+  // WSC-2) reason 64자 절단 · wasClean/slot 기록 · 코드 없음은 "unknown"
+  const st9 = wsState8();
+  const hub9 = new FleetEventHub(st9, { EVENTS_PING_MS: "60000" });
+  const wt = new WsFake8({ slot: "wsc-trunc" });
+  await hub9.webSocketClose(wt, 4000, "r".repeat(100), false);
+  let sj9 = await stats8(hub9);
+  check("WSC: reason 100자 → 64자 절단 · wasClean:false · slot:wsc-trunc · code:4000",
+    sj9.ws_last_close && sj9.ws_last_close.reason === "r".repeat(64) && sj9.ws_last_close.reason.length === 64 &&
+    sj9.ws_last_close.wasClean === false && sj9.ws_last_close.slot === "wsc-trunc" && sj9.ws_last_close.code === 4000 &&
+    sj9.ws_close_codes["4000"] === 1 && sj9.ws_close_total === 1,
+    JSON.stringify(sj9.ws_last_close));
+  const wu = new WsFake8();
+  await hub9.webSocketClose(wu);
+  sj9 = await stats8(hub9);
+  check("WSC: 코드 없는 close(undefined) → \"unknown\" 1 · ws_last_close {code:null, reason:\"\", wasClean:false, slot:null} · ws_close_total 2",
+    sj9.ws_close_codes["unknown"] === 1 && sj9.ws_close_total === 2 && sj9.ws_last_close &&
+    sj9.ws_last_close.code === null && sj9.ws_last_close.reason === "" && sj9.ws_last_close.wasClean === false && sj9.ws_last_close.slot === null,
+    JSON.stringify({ c: sj9.ws_close_codes, l: sj9.ws_last_close }));
+
+  // WSC-3) 16키 cap — 새 코드가 넘치면 "other" 로 합산 · 기존 키는 그대로 개별 카운트 · 키 수 16 불변
+  const st10 = wsState8();
+  const hub10 = new FleetEventHub(st10, { EVENTS_PING_MS: "60000" });
+  for (let i = 0; i < 16; i++) await hub10.webSocketClose(new WsFake8(), 3000 + i, "c", true);
+  for (const c of [3016, 3017, 3018]) await hub10.webSocketClose(new WsFake8(), c, "c", true);
+  await hub10.webSocketClose(new WsFake8(), 3000, "c", true);   // 이미 있는 키 → 개별 카운트
+  await hub10.webSocketClose(new WsFake8(), 3019, "c", true);   // 새 키 → other
+  const sj10 = await stats8(hub10);
+  const keys10 = Object.keys(sj10.ws_close_codes || {});
+  const sum10 = Object.values(sj10.ws_close_codes || {}).reduce((s, v) => s + Number(v), 0);
+  check("WSC: 20개 서로 다른 코드 → ws_close_codes 키 16개 상한(other 포함) · 넘친 새 코드는 other(5) · 기존 3000은 개별 2 · 3015는 other 로 합산 · 합계 21 = ws_close_total",
+    keys10.length === 16 && sj10.ws_close_codes["other"] === 5 && sj10.ws_close_codes["3000"] === 2 && sj10.ws_close_codes["3014"] === 1 &&
+    sj10.ws_close_codes["3015"] === undefined && sj10.ws_close_codes["3016"] === undefined && sj10.ws_close_codes["3019"] === undefined &&
+    sum10 === 21 && sj10.ws_close_total === 21,
+    JSON.stringify({ n: keys10.length, codes: sj10.ws_close_codes, sum: sum10, total: sj10.ws_close_total }));
+
+  // WSC-4) 워커 경유 GET /ai/events?stats=1 에 ws_close_total · ws_close_codes · ws_last_close 가 실린다
+  const st11 = wsState8();
+  const hub11 = new FleetEventHub(st11, { EVENTS_PING_MS: "60000" });
+  await hub11.webSocketClose(new WsFake8({ slot: "wsc-w" }), 1001, "sigterm_drain", true);
+  await hub11.webSocketClose(new WsFake8(), 1006, "gone", false);
+  const wenv8 = { FLEET_KV: makeKV(), EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hub11.fetch(new Request(i, init)) }) } };
+  const wres8 = await worker.fetch(new Request(base + "/ai/events?stats=1"), wenv8);
+  const wj8 = await wres8.json();
+  check("WSC: GET /ai/events?stats=1 → ws_close_total 2 · ws_close_codes {1001:1,1006:1} · ws_last_close 1006 gone · ws_clients/ws_unsynced 존재",
+    wres8.status === 200 && wj8.ok === true && wj8.ws_close_total === 2 &&
+    JSON.stringify(wj8.ws_close_codes) === JSON.stringify({ "1001": 1, "1006": 1 }) &&
+    wj8.ws_last_close && wj8.ws_last_close.code === 1006 && wj8.ws_last_close.reason === "gone" && wj8.ws_last_close.wasClean === false &&
+    typeof wj8.ws_clients === "number" && typeof wj8.ws_unsynced === "number" && typeof wj8.ws_superseded_tombstoned === "number" && typeof wj8.ws_slow_consumer_closed === "number",
+    JSON.stringify({ t: wj8.ws_close_total, c: wj8.ws_close_codes, l: wj8.ws_last_close, cl: wj8.ws_clients, un: wj8.ws_unsynced }).slice(0, 400));
+}
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);
