@@ -6603,6 +6603,9 @@ export class FleetEventHub {
     this.singleflightCoalesced = 0;    // 2026-12-30: 이번 인스턴스에서 ensureLoaded() 에 합쳐진 동시 콜드 스타트 호출 수(ws_singleflight_coalesced)
     this.wsSupersededTombstoned = 0;   // 2026-12-31 (PR #94): 재연결·정원 초과로 톰스톤 처리한 superseded 소켓 수(ws_superseded_tombstoned)
     this.wsSlowConsumerClosed = 0;     // 2026-12-31 (PR #95): bufferedAmount > 닫기 상한으로 4409 로 닫은 느린 소비자 수(ws_slow_consumer_closed)
+    this.wsCloseCodes = {};            // 2027-01-01 (PR #97): 피어 close code 문자열 → 횟수 (최대 16키 · 초과는 "other" 로 합산 · ws_close_codes)
+    this.wsCloseTotal = 0;             // 2027-01-01 (PR #97): 이번 인스턴스에서 webSocketClose 가 관측한 누적 close 수(ws_close_total)
+    this.wsLastClose = null;           // 2027-01-01 (PR #97): 마지막 close 관측 { code, reason, wasClean, at, slot } (ws_last_close)
     this.loadPromise = null;           // 2026-12-30: ensureLoaded() singleflight 공유 Promise
     try {
       if (typeof WebSocketRequestResponsePair !== "undefined" && state && typeof state.setWebSocketAutoResponse === "function") {
@@ -6676,6 +6679,9 @@ export class FleetEventHub {
         return json({ ok: true, clients: this.clients.size, ws_clients: ws.length, total_clients: this.clients.size + ws.length,
           ws_superseded_tombstoned: this.wsSupersededTombstoned || 0,
           ws_slow_consumer_closed: this.wsSlowConsumerClosed || 0,
+          ws_close_total: this.wsCloseTotal || 0,
+          ws_close_codes: { ...(this.wsCloseCodes || {}) },
+          ws_last_close: this.wsLastClose || null,
           ws_wake: ws.filter((x) => x.wake).length, ws_unsynced: ws.filter((x) => x.synced === false).length,
           ws_debounce_on: ws.filter((x) => x.wake && x.debounce).length,
           ws_debounce_pending: this.wakeBuf ? this.wakeBuf.size : 0,
@@ -7679,7 +7685,31 @@ export class FleetEventHub {
     }
   }
 
-  async webSocketClose(ws, code, reason) { this.clearWake(ws); safeClosePeer(ws, code, reason); }
+  // 2027-01-01 (PR #97): close code 관측 — 피어가 보낸 close code 분포를 센다(최대 16키 · 새 키가 넘치면 "other" 로 합산).
+  //  · reason 은 64자까지만 남긴다 — 토큰·비밀값은 기록하지 않는다(open close code/reason/wasClean/slot 만).
+  //  · slot 은 첨부에서 안전하게 읽는다(없으면 null).
+  recordWsClose(ws, code, reason, wasClean) {
+    const cn = (typeof code === "number" && Number.isFinite(code)) ? code
+      : (typeof code === "string" && code.trim() !== "" && Number.isFinite(Number(code))) ? Number(code) : null;
+    const numeric = cn === null ? null : Math.trunc(cn);
+    let key = numeric === null ? "unknown" : String(numeric);
+    if (!this.wsCloseCodes || typeof this.wsCloseCodes !== "object") this.wsCloseCodes = {};
+    const codes = this.wsCloseCodes;
+    // 16키 상한("other" 포함) — 개별 코드 키는 15개까지, 마지막 1자리는 "other" 몫으로 남긴다.
+    if (!Object.prototype.hasOwnProperty.call(codes, key)) {
+      const nKeys = Object.keys(codes).length;
+      if (nKeys >= 16) key = "other";
+      else if (nKeys >= 15 && key !== "other" && !Object.prototype.hasOwnProperty.call(codes, "other")) key = "other";
+    }
+    codes[key] = (Number(codes[key]) || 0) + 1;
+    this.wsCloseTotal = (this.wsCloseTotal || 0) + 1;
+    let att = null;
+    try { att = ws && typeof ws.deserializeAttachment === "function" ? ws.deserializeAttachment() : null; } catch (_) { att = null; }
+    const slot = att && att.slot ? att.slot : null;
+    this.wsLastClose = { code: numeric, reason: String(reason || "").slice(0, 64), wasClean: Boolean(wasClean), at: Date.now(), slot };
+  }
+
+  async webSocketClose(ws, code, reason, wasClean) { this.clearWake(ws); this.recordWsClose(ws, code, reason, wasClean); safeClosePeer(ws, code, reason); }
   async webSocketError(ws) { this.clearWake(ws); try { ws.close(1011, "error"); } catch (_) { /* 이미 닫힘 */ } }
 }
 
