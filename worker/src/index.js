@@ -6606,6 +6606,11 @@ export class FleetEventHub {
     this.wsCloseCodes = {};            // 2027-01-01 (PR #97): 피어 close code 문자열 → 횟수 (최대 16키 · 초과는 "other" 로 합산 · ws_close_codes)
     this.wsCloseTotal = 0;             // 2027-01-01 (PR #97): 이번 인스턴스에서 webSocketClose 가 관측한 누적 close 수(ws_close_total)
     this.wsLastClose = null;           // 2027-01-01 (PR #97): 마지막 close 관측 { code, reason, wasClean, at, slot } (ws_last_close)
+    this.wsCloseDirty = false;         // 2027-01-01 (PR #98): 배치 영속화 대기 — close 가 들어와 아직 ws_close_stats 로 저장되지 않음
+    this.wsCloseLoaded = false;        // 2027-01-01 (PR #98): ws_close_stats 를 저장소에서 한 번 읽었는지(복원 완료)
+    this.wsCloseLoadPromise = null;    // 2027-01-01 (PR #98): loadWsCloseStats() singleflight 공유 Promise
+    this.wsCloseFlushCount = 0;        // 2027-01-01 (PR #98): 이번 인스턴스에서 ws_close_stats 를 쓴 횟수(ws_close_flushes)
+    this.wsCloseAlarmPending = false;  // 2027-01-01 (PR #98): close 알람 무장 중복 방지(동시 close 가 setAlarm 을 두 번 쓰지 않게)
     this.loadPromise = null;           // 2026-12-30: ensureLoaded() singleflight 공유 Promise
     try {
       if (typeof WebSocketRequestResponsePair !== "undefined" && state && typeof state.setWebSocketAutoResponse === "function") {
@@ -6671,6 +6676,8 @@ export class FleetEventHub {
       }
       if (url.pathname === "/stats") {
         await this.ensureLoaded();
+        // 2027-01-01 (PR #98): close 통계도 저장소에서 복원(재시작 뒤에도 누적값 유지 · 실패해도 기존 응답은 그대로)
+        try { await this.loadWsCloseStats(); } catch (_) { /* 복원 실패 — 다음 호출 재시도 */ }
         const ws = this.wsSocketInfo();
         const alarmAt = await this.outboxAlarmAt();
         // 2026-12-30 (PR #92): 영속 nonce 저장소는 필요할 때 한 번 읽어 실제 살아 있는 건수를 보여 준다.
@@ -6682,6 +6689,9 @@ export class FleetEventHub {
           ws_close_total: this.wsCloseTotal || 0,
           ws_close_codes: { ...(this.wsCloseCodes || {}) },
           ws_last_close: this.wsLastClose || null,
+          ws_close_dirty: !!this.wsCloseDirty,
+          ws_close_persisted: this.wsCloseLoaded === true && !this.wsCloseDirty,
+          ws_close_flushes: this.wsCloseFlushCount || 0,
           ws_wake: ws.filter((x) => x.wake).length, ws_unsynced: ws.filter((x) => x.synced === false).length,
           ws_debounce_on: ws.filter((x) => x.wake && x.debounce).length,
           ws_debounce_pending: this.wakeBuf ? this.wakeBuf.size : 0,
@@ -7138,9 +7148,20 @@ export class FleetEventHub {
   async alarm() {
     await this.ensureLoaded();
     this.outboxAlarmRuns = (this.outboxAlarmRuns || 0) + 1;
+    // 2027-01-01 (PR #98): close 통계 배치 영속화 — dirty 면 같은 알람에 태워 ws_close_stats 1회만 쓴다(새 타이머 0개).
+    let closeFlushed = false;
+    if (this.wsCloseDirty) {
+      try { await this.loadWsCloseStats(); } catch (_) { /* 복원 실패 — 아래 flush 가 다시 시도 */ }
+      try { closeFlushed = await this.flushWsCloseStats(); } catch (_) { closeFlushed = false; }
+    }
     // 2026-12-30 (PR #92): 영속 nonce 저장소의 만료 청소도 같은 알람에 태운다(새 타이머 0개).
     try { await this.pruneDurableNonces(); } catch (_) { /* 청소 실패는 outbox 재시도를 막지 않는다 */ }
-    if (!this.outbox || !this.outbox.length) { await this.clearOutboxAlarm(); return { ok: true, pending: 0, action: "cleared" }; }
+    if (!this.outbox || !this.outbox.length) {
+      await this.clearOutboxAlarm();
+      // 저장 실패·저장 중 새 close 로 아직 dirty 면 다시 무장한다(알람이 지워진 뒤라면 새로 건다).
+      if (this.wsCloseDirty) { try { await this.armCloseStatsAlarm(); } catch (_) { /* 무시 */ } }
+      return { ok: true, pending: 0, action: "cleared", ws_close_flushed: closeFlushed };
+    }
     const st = this.state && this.state.storage;
     // ① deadman 선알람 — retryOutbox 도중 isolate 가 죽어도 30초 뒤 다시 깨난다.
     if (st && typeof st.setAlarm === "function") {
@@ -7156,19 +7177,22 @@ export class FleetEventHub {
     try { await this.retryOutbox(); } catch (_) { threw = true; }
     const pending = (this.outbox || []).length;
     if (pending > 0) {
-      if (threw) { try { await this.saveOutbox(); } catch (_) { /* 저장 실패는 무시 */ } return { ok: false, pending, action: "deadman_error" }; }   // 선알람(+30s)이 그대로 남는다 — 다음에 다시 시도
+      if (threw) { try { await this.saveOutbox(); } catch (_) { /* 저장 실패는 무시 */ } if (this.wsCloseDirty) { try { await this.armCloseStatsAlarm(); } catch (_) { /* 무시 */ } } return { ok: false, pending, action: "deadman_error" }; }   // 선알람(+30s)이 그대로 남는다 — 다음에 다시 시도
       const cap = this.outboxMaxAttempts();
       if (maxTries < cap) {   // ② 아직 횟수가 남았다 — 다음 재시도 예약(15→30→60s … 상한 60s)
         const delay = this.outboxAlarmDelayMs(maxTries);
         try { await st.setAlarm(Date.now() + delay); this.outboxAlarmArmed = true; this.outboxAlarmAtMs = Date.now() + delay; } catch (_) { /* 없음 */ }
+        if (this.wsCloseDirty) { try { await this.armCloseStatsAlarm(); } catch (_) { /* 무시 */ } }
         return { ok: true, pending, action: "rescheduled", delay_ms: delay, tries: maxTries };
       }
       // ③ 알람 재시도 횟수를 다 썼다 — 알람을 지우고 잔다(남은 것은 다음 publish · wsConnect 가 재시도).
       await this.clearOutboxAlarm();
+      if (this.wsCloseDirty) { try { await this.armCloseStatsAlarm(); } catch (_) { /* 무시 */ } }
       return { ok: true, pending, action: "exhausted", tries: maxTries };
     }
     // ④ 다 비웠다 — 알람을 지워 DO 가 깨끗이 잔다.
     await this.clearOutboxAlarm();
+    if (this.wsCloseDirty) { try { await this.armCloseStatsAlarm(); } catch (_) { /* 무시 */ } }
     return { ok: true, pending: 0, action: "drained" };
   }
 
@@ -7707,6 +7731,89 @@ export class FleetEventHub {
     try { att = ws && typeof ws.deserializeAttachment === "function" ? ws.deserializeAttachment() : null; } catch (_) { att = null; }
     const slot = att && att.slot ? att.slot : null;
     this.wsLastClose = { code: numeric, reason: String(reason || "").slice(0, 64), wasClean: Boolean(wasClean), at: Date.now(), slot };
+    // 2027-01-01 (PR #98): close 마다 storage.put 하지 않는다 — dirty 만 세우고 alarm 묶음에서 1회 저장.
+    this.wsCloseDirty = true;
+    try { const p = this.scheduleCloseStatsFlush(); if (p && typeof p.catch === "function") p.catch(() => {}); } catch (_) { /* 알람 없음 */ }
+  }
+
+  // ── close 통계 배치 영속화 (2027-01-01 · PR #98) ─────────────────────────────────────────────
+  //  · 스토리지 키 1개: ws_close_stats = { total, codes, last, at }.
+  //  · recordWsClose 는 wsCloseDirty 만 세우고, 5~10초(기본 8s) 묶음 alarm 에서 1회만 storage.put 한다.
+  //  · 기존 outbox 알람이 이미 걸려 있으면 그 알람에 엶어 공유한다(setAlarm 다시 쓰지 않음 — outbox 스줌지지 불변).
+  //  · 시작/첫 사용 시 storage.get("ws_close_stats") 로 복원하며, 복원 전에 들어온 close 는 합산해 덮어쓰지 않는다.
+  wsCloseFlushMs() { return clampInt(this.env && this.env.EVENTS_WS_CLOSE_FLUSH_MS, 10, 60000, 8000); }
+  async loadWsCloseStats() {
+    if (this.wsCloseLoaded) return;
+    if (this.wsCloseLoadPromise) return this.wsCloseLoadPromise;
+    this.wsCloseLoadPromise = (async () => {
+      const st = this.state && this.state.storage;
+      if (st && typeof st.get === "function") {
+        const saved = await st.get("ws_close_stats");   // 오류는 아래 catch 로 — loaded 를 세우지 않아 다음 호출이 재시도
+        if (saved && typeof saved === "object") this.mergeWsCloseStats(saved);
+      }
+      this.wsCloseLoaded = true;
+    })().catch(() => { /* 일시 오류 — 다음 호출 재시도 */ })
+      .finally(() => { this.wsCloseLoadPromise = null; });
+    return this.wsCloseLoadPromise;
+  }
+  // 저장된 누적에 이번 인스턴스의 close 를 합산한다(같은 16키 cap · "other" — 덮어쓰기 금지).
+  mergeWsCloseStats(saved) {
+    if (!saved || typeof saved !== "object") return;
+    const merged = {};
+    const sCodes = saved.codes && typeof saved.codes === "object" && !Array.isArray(saved.codes) ? saved.codes : {};
+    for (const [k, v] of Object.entries(sCodes)) {
+      const n = Number(v) || 0;
+      if (n > 0 && Object.keys(merged).length < 16) merged[String(k)] = n;
+    }
+    const cur = this.wsCloseCodes && typeof this.wsCloseCodes === "object" ? this.wsCloseCodes : {};
+    for (const [k, v] of Object.entries(cur)) {
+      const n = Number(v) || 0;
+      if (n <= 0) continue;
+      let key = String(k);
+      if (!Object.prototype.hasOwnProperty.call(merged, key)) {
+        const nKeys = Object.keys(merged).length;
+        if (nKeys >= 16) key = "other";
+        else if (nKeys >= 15 && key !== "other" && !Object.prototype.hasOwnProperty.call(merged, "other")) key = "other";
+      }
+      merged[key] = (Number(merged[key]) || 0) + n;
+    }
+    this.wsCloseCodes = merged;
+    this.wsCloseTotal = (Number(saved.total) || 0) + (this.wsCloseTotal || 0);
+    if (!this.wsLastClose && saved.last && typeof saved.last === "object") this.wsLastClose = saved.last;
+  }
+  // dirty 일 때만 알람을 건다 — 이미 걸린 알람(outbox 등)이 있으면 그 알람이 울릴 때 flush 되므로 손대지 않는다.
+  async armCloseStatsAlarm(delayMs) {
+    const st = this.state && this.state.storage;
+    if (!st || typeof st.setAlarm !== "function") return false;
+    if (this.wsCloseAlarmPending) return false;   // 다른 close 가 이미 무장 중 — 중복 setAlarm 쓰기 생략
+    this.wsCloseAlarmPending = true;
+    try {
+      const cur = await this.outboxAlarmAt();
+      if (cur !== null) return false;
+      const delay = Math.max(1, Math.floor(Number.isFinite(Number(delayMs)) ? Number(delayMs) : this.wsCloseFlushMs()));
+      try { await st.setAlarm(Date.now() + delay); return true; } catch (_) { return false; }
+    } finally { this.wsCloseAlarmPending = false; }
+  }
+  scheduleCloseStatsFlush() {
+    if (!this.wsCloseDirty) return Promise.resolve(false);
+    return this.armCloseStatsAlarm();
+  }
+  // ws_close_stats 1회 저장 — 복원 전(저장소에 기존 누적)에는 덮어쓰지 않는다.
+  async flushWsCloseStats() {
+    if (!this.wsCloseDirty) return false;
+    if (!this.wsCloseLoaded) {
+      try { await this.loadWsCloseStats(); } catch (_) { return false; }
+    }
+    if (!this.wsCloseLoaded) return false;   // 복원 실패 중에는 덮어쓰지 않는다
+    const st = this.state && this.state.storage;
+    if (!st || typeof st.put !== "function") return false;
+    const val = { total: this.wsCloseTotal || 0, codes: { ...(this.wsCloseCodes || {}) }, last: this.wsLastClose || null, at: Date.now() };
+    this.wsCloseDirty = false;
+    try {
+      await st.put("ws_close_stats", val);
+      this.wsCloseFlushCount = (this.wsCloseFlushCount || 0) + 1;
+      return true;
+    } catch (_) { this.wsCloseDirty = true; return false; }
   }
 
   async webSocketClose(ws, code, reason, wasClean) { this.clearWake(ws); this.recordWsClose(ws, code, reason, wasClean); safeClosePeer(ws, code, reason); }

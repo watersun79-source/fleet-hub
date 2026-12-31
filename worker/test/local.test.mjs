@@ -6923,6 +6923,187 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     JSON.stringify({ t: wj8.ws_close_total, c: wj8.ws_close_codes, l: wj8.ws_last_close, cl: wj8.ws_clients, un: wj8.ws_unsynced }).slice(0, 400));
 }
 
+// 16-WCP) 2027-01-01 (PR #98) — close 통계 배치 영속화(ws_close_stats · dirty/alarm flush · 재시작 복원 · 로드 중 병합 · outbox 알람 공존)
+{
+  class WsFakeC {
+    constructor(att) { this.att = att || null; this.sent = []; this.closed = false; this.readyState = 1; this.closeCalls = []; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att ? JSON.parse(JSON.stringify(this.att)) : null; }
+    send(s) { if (this.closed || this.readyState !== 1) throw new Error("closed"); this.sent.push(s); }
+    close(...args) { this.closed = true; this.closeCalls.push(args); this.readyState = 2; }
+  }
+  function wsStateC() {
+    const m = new Map(); const sockets = [];
+    const st = { _m: m, _sockets: sockets, _alarm: null, _setCalls: 0, _delCalls: 0, _puts: [], _getGate: null, _failPut: false,
+      storage: {
+        async get(k) {
+          if (k === "ws_close_stats" && st._getGate) await st._getGate;
+          return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined;
+        },
+        async put(k, v) {
+          if (st._failPut) throw new Error("put_fail");
+          st._puts.push({ k, v: JSON.parse(JSON.stringify(v)) });
+          m.set(k, JSON.parse(JSON.stringify(v)));
+        },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+        async getAlarm() { return st._alarm; },
+        async setAlarm(ts) { st._setCalls++; st._alarm = ts; },
+        async deleteAlarm() { st._delCalls++; st._alarm = null; },
+      },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); },
+      getWebSockets() { return sockets.slice(); },
+      setWebSocketAutoResponse() {},
+      waitUntil() {},
+    };
+    return st;
+  }
+  const putCntC = (st) => st._puts.filter((x) => x.k === "ws_close_stats").length;
+  const statsC = async (hub) => (await hub.fetch(new Request("https://events/stats"))).json();
+  const sleepC = (ms) => new Promise((r) => setTimeout(r, ms));
+  const cenv = { EVENTS_PING_MS: "60000", EVENTS_WS_CLOSE_FLUSH_MS: "8000",
+    EVENTS_OUTBOX_ALARM_MS: "40", EVENTS_OUTBOX_DEADMAN_MS: "60", EVENTS_OUTBOX_MAX_ATTEMPTS: "3" };
+
+  // WCP-1) close 여러 건 누적 → 즉시 put 0 · dirty · alarm 1회 무장(≈8s) → alarm() 에 ws_close_stats 1회 put
+  const stC1 = wsStateC();
+  const hubC1 = new FleetEventHub(stC1, cenv);
+  for (let i = 0; i < 5; i++) {
+    await hubC1.webSocketClose(new WsFakeC({ slot: "wcp-" + i }), i === 4 ? 1006 : 1001, i === 4 ? "gone" : "sigterm_drain", i !== 4);
+  }
+  await sleepC(0);
+  let sjC1 = await statsC(hubC1);
+  const dC1 = stC1._alarm - Date.now();
+  check("WCP: close 5건 → 즉시 storage.put 0회 · ws_close_dirty true · ws_close_persisted false · alarm 1회 무장(≈8s)",
+    putCntC(stC1) === 0 && stC1._setCalls === 1 && stC1._alarm !== null && dC1 > 7000 && dC1 <= 8050 &&
+    sjC1.ws_close_dirty === true && sjC1.ws_close_persisted === false && sjC1.ws_close_total === 5 &&
+    sjC1.ws_close_codes["1001"] === 4 && sjC1.ws_close_codes["1006"] === 1 && sjC1.ws_close_flushes === 0,
+    JSON.stringify({ puts: putCntC(stC1), set: stC1._setCalls, d: dC1, dirty: sjC1.ws_close_dirty, p: sjC1.ws_close_persisted, t: sjC1.ws_close_total, c: sjC1.ws_close_codes }));
+  stC1._alarm = null;   // 런타임이 알람을 소비했다고 본다
+  await hubC1.alarm();
+  sjC1 = await statsC(hubC1);
+  const savedC1 = stC1._m.get("ws_close_stats");
+  check("WCP: alarm() → ws_close_stats 1회 put {total:5, codes:{1001:4,1006:1}, last 1006 gone} · dirty false · persisted true · alarm 삭제",
+    putCntC(stC1) === 1 && savedC1 && savedC1.total === 5 && savedC1.codes["1001"] === 4 && savedC1.codes["1006"] === 1 &&
+    savedC1.last && savedC1.last.code === 1006 && savedC1.last.reason === "gone" && typeof savedC1.at === "number" &&
+    sjC1.ws_close_dirty === false && sjC1.ws_close_persisted === true && sjC1.ws_close_flushes === 1 && stC1._alarm === null,
+    JSON.stringify({ puts: putCntC(stC1), saved: savedC1, dirty: sjC1.ws_close_dirty, p: sjC1.ws_close_persisted, alarm: stC1._alarm }));
+  stC1._alarm = null;
+  await hubC1.alarm();
+  check("WCP: dirty 아닌 두 번째 alarm() 은 ws_close_stats 다시 쓰지 않음(put 1회 유지)",
+    putCntC(stC1) === 1 && stC1._alarm === null, `${putCntC(stC1)} ${stC1._alarm}`);
+
+  // WCP-2) 새 FleetEventHub 인스턴스(DO 재시작) → /stats 가 저장소에서 total · codes · last 복원
+  const hubC1b = new FleetEventHub(stC1, cenv);
+  const sjC1b = await statsC(hubC1b);
+  check("WCP: 재시작(새 인스턴스) /stats → ws_close_total 5 · ws_close_codes {1001:4,1006:1} · ws_last_close 1006 gone · persisted true · dirty false",
+    sjC1b.ws_close_total === 5 && sjC1b.ws_close_codes["1001"] === 4 && sjC1b.ws_close_codes["1006"] === 1 &&
+    sjC1b.ws_last_close && sjC1b.ws_last_close.code === 1006 && sjC1b.ws_last_close.reason === "gone" &&
+    sjC1b.ws_close_persisted === true && sjC1b.ws_close_dirty === false,
+    JSON.stringify({ t: sjC1b.ws_close_total, c: sjC1b.ws_close_codes, l: sjC1b.ws_last_close, dirty: sjC1b.ws_close_dirty }));
+  await hubC1b.webSocketClose(new WsFakeC({ slot: "wcp-restart" }), 1001, "sigterm_drain", true);
+  await sleepC(0);
+  stC1._alarm = null;
+  await hubC1b.alarm();
+  const savedC1b = stC1._m.get("ws_close_stats");
+  check("WCP: 재시작 뒤 close 1건 → 복원 5 + 1 = 6 · codes {1001:5,1006:1} · last 1001 wcp-restart · put 2회째",
+    savedC1b.total === 6 && savedC1b.codes["1001"] === 5 && savedC1b.codes["1006"] === 1 && savedC1b.last.code === 1001 && savedC1b.last.slot === "wcp-restart" && putCntC(stC1) === 2,
+    JSON.stringify(savedC1b));
+
+  // WCP-3) 로드 중 close 선착 — 저장소 읽기가 늦게 끝나도 덮어쓰기 없이 병합
+  const stC3 = wsStateC();
+  stC3._m.set("ws_close_stats", { total: 5, codes: { "1001": 4, "1006": 1 }, last: { code: 1006, reason: "old", wasClean: false, at: 1700000000000, slot: "old-slot" }, at: 1700000000000 });
+  let releaseLoadC; const loadGateC = new Promise((r) => { releaseLoadC = r; });
+  stC3._getGate = loadGateC;
+  const hubC3 = new FleetEventHub(stC3, cenv);
+  await hubC3.webSocketClose(new WsFakeC({ slot: "wcp-a" }), 1001, "sigterm_drain", true);
+  const pendingStatsC = statsC(hubC3);   // /stats 가 loadGateC 를 기다린다
+  await sleepC(0);
+  await hubC3.webSocketClose(new WsFakeC({ slot: "wcp-b" }), 4409, "slow_consumer", false);   // 로드 완료 전에 한 건 더
+  releaseLoadC();
+  const sjC3 = await pendingStatsC;
+  check("WCP: 로드 중 close 2건 선착 → 저장 5 + 신규 2 = 7 · codes {1001:5,1006:1,4409:1} · last 는 신규 4409 · dirty true(persisted false)",
+    sjC3.ws_close_total === 7 && sjC3.ws_close_codes["1001"] === 5 && sjC3.ws_close_codes["1006"] === 1 && sjC3.ws_close_codes["4409"] === 1 &&
+    sjC3.ws_last_close && sjC3.ws_last_close.code === 4409 && sjC3.ws_last_close.slot === "wcp-b" &&
+    sjC3.ws_close_dirty === true && sjC3.ws_close_persisted === false,
+    JSON.stringify({ t: sjC3.ws_close_total, c: sjC3.ws_close_codes, l: sjC3.ws_last_close, dirty: sjC3.ws_close_dirty }));
+  stC3._getGate = null;
+  stC3._alarm = null;
+  await hubC3.alarm();
+  const savedC3 = stC3._m.get("ws_close_stats");
+  check("WCP: 병합 뒤 alarm() flush → 저장값 total 7 · codes 합 · 마지막 4409 (덮어쓰기 없음 · put 1회)",
+    putCntC(stC3) === 1 && savedC3.total === 7 && savedC3.codes["1001"] === 5 && savedC3.codes["1006"] === 1 && savedC3.codes["4409"] === 1 && savedC3.last.code === 4409,
+    JSON.stringify({ puts: putCntC(stC3), saved: savedC3 }));
+
+  // WCP-4) 기존 outbox 알람 공존 — close 가 와도 setAlarm 다시 쓰지 않고, alarm() 이 둘 다 처리
+  const stC4 = wsStateC();
+  const hubC4 = new FleetEventHub(stC4, cenv);
+  await hubC4.publish({ type: "note", text: "wcp-outbox", agent: "pickle", at: "2027-01-01T00:00:00.000Z" });
+  hubC4.outboxAdd(hubC4.recent[hubC4.recent.length - 1], "send_failed");
+  await sleepC(0);
+  const outboxAlarmAtC = stC4._alarm;
+  const setCallsBeforeC = stC4._setCalls;
+  await hubC4.webSocketClose(new WsFakeC(), 1006, "gone", false);
+  await sleepC(0);
+  check("WCP: outbox 알람이 이미 있으면 close 가 setAlarm 다시 쓰지 않음(시각·횟수 그대로)",
+    stC4._setCalls === setCallsBeforeC && stC4._alarm === outboxAlarmAtC && outboxAlarmAtC !== null,
+    JSON.stringify({ calls: stC4._setCalls, before: setCallsBeforeC, a: stC4._alarm, b: outboxAlarmAtC }));
+  stC4._alarm = null;   // 공유 알람 소비
+  const aC4 = await hubC4.alarm();
+  const sjC4 = await statsC(hubC4);
+  const savedC4 = stC4._m.get("ws_close_stats");
+  check("WCP: 공존 alarm() → close 통계 flush(put 1회 · dirty false) + outbox 로직 그대로(rescheduled · pending 1)",
+    putCntC(stC4) === 1 && savedC4 && savedC4.total === 1 && savedC4.last.code === 1006 && sjC4.ws_close_dirty === false &&
+    aC4.pending === 1 && aC4.action === "rescheduled" && (hubC4.outbox || []).length === 1 && stC4._alarm !== null,
+    JSON.stringify({ puts: putCntC(stC4), a: aC4, saved: savedC4, outbox: hubC4.outbox.length }));
+
+  // WCP-5) flush 실패 → dirty 유지 · persisted false · alarm() 이 dirty 면 재무장 → 다음 alarm 에 저장 성공
+  const stC5 = wsStateC();
+  const hubC5 = new FleetEventHub(stC5, cenv);
+  await hubC5.webSocketClose(new WsFakeC(), 1001, "sigterm_drain", true);
+  await sleepC(0);
+  stC5._failPut = true;
+  stC5._alarm = null;
+  const aC5 = await hubC5.alarm();
+  let sjC5 = await statsC(hubC5);
+  check("WCP: put 실패 → dirty true 유지 · persisted false · alarm() 이 다시 무장(≈8s)",
+    putCntC(stC5) === 0 && sjC5.ws_close_dirty === true && sjC5.ws_close_persisted === false && aC5.ws_close_flushed === false &&
+    stC5._alarm !== null && stC5._alarm - Date.now() > 7000,
+    JSON.stringify({ puts: putCntC(stC5), a: aC5, dirty: sjC5.ws_close_dirty, alarm: stC5._alarm && stC5._alarm - Date.now() }));
+  stC5._failPut = false;
+  stC5._alarm = null;
+  await hubC5.alarm();
+  sjC5 = await statsC(hubC5);
+  const savedC5 = stC5._m.get("ws_close_stats");
+  check("WCP: 다음 alarm() 에 저장 성공 → total 1 · dirty false · persisted true · put 1회",
+    putCntC(stC5) === 1 && savedC5 && savedC5.total === 1 && sjC5.ws_close_dirty === false && sjC5.ws_close_persisted === true && sjC5.ws_close_flushes === 1,
+    JSON.stringify({ puts: putCntC(stC5), saved: savedC5, dirty: sjC5.ws_close_dirty, p: sjC5.ws_close_persisted }));
+
+  // WCP-6) 16키 cap + "other" 가 재시작 복원 뒤에도 유지 · 복원 뒤 새 코드는 "other" 로 합산
+  const stC6 = wsStateC();
+  const hubC6 = new FleetEventHub(stC6, cenv);
+  for (let i = 0; i < 16; i++) await hubC6.webSocketClose(new WsFakeC(), 3000 + i, "c", true);
+  for (const c of [3016, 3017, 3018]) await hubC6.webSocketClose(new WsFakeC(), c, "c", true);
+  await hubC6.webSocketClose(new WsFakeC(), 3000, "c", true);
+  await hubC6.webSocketClose(new WsFakeC(), 3019, "c", true);
+  await sleepC(0);
+  stC6._alarm = null;
+  await hubC6.alarm();
+  const hubC6b = new FleetEventHub(stC6, cenv);
+  const sjC6 = await statsC(hubC6b);
+  const keysC6 = Object.keys(sjC6.ws_close_codes || {});
+  check("WCP: 16키 cap 복원 — 재시작 뒤 키 16개 · other 5 · 3000은 2 · total 21 그대로",
+    keysC6.length === 16 && sjC6.ws_close_codes["other"] === 5 && sjC6.ws_close_codes["3000"] === 2 && sjC6.ws_close_codes["3015"] === undefined && sjC6.ws_close_total === 21,
+    JSON.stringify({ n: keysC6.length, c: sjC6.ws_close_codes, t: sjC6.ws_close_total }));
+  await hubC6b.webSocketClose(new WsFakeC(), 5000, "new", true);
+  await sleepC(0);
+  stC6._alarm = null;
+  await hubC6b.alarm();
+  const savedC6 = stC6._m.get("ws_close_stats");
+  check("WCP: 복원 뒤 새 코드 5000 → other 6 · 키 16 유지 · total 22 로 저장",
+    Object.keys(savedC6.codes).length === 16 && savedC6.codes["other"] === 6 && savedC6.codes["5000"] === undefined && savedC6.total === 22 && savedC6.last.code === 5000,
+    JSON.stringify({ n: Object.keys(savedC6.codes).length, c: savedC6.codes, t: savedC6.total }));
+}
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);
