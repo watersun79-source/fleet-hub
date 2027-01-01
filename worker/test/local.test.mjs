@@ -7376,6 +7376,121 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     JSON.stringify({ res: resAL7, t: sjAL7.ws_alarm_total, r: sjAL7.ws_alarm_retries, lr: sjAL7.ws_alarm_last_retry_count, le: sjAL7.ws_alarm_last_error }));
 }
 
+// 16-WSE) 2027-01-01 (PR #101) — FleetEventHub webSocketError(ws, error) 관측
+//   ws_errors_total · ws_last_error · ws_last_error_slot — 기본값·누적·슬롯·PII 마스킹·120자 캡·비 Error/미정의 안전 처리·/stats 노출
+{
+  function wsStateASE() {
+    const m = new Map();
+    const st = { _m: m, _alarm: null, _puts: 0,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { st._puts++; m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+        async getAlarm() { return st._alarm; },
+        async setAlarm(ts) { st._alarm = ts; },
+        async deleteAlarm() { st._alarm = null; },
+      },
+      getWebSockets() { return []; },
+      setWebSocketAutoResponse() {}, waitUntil() {} };
+    return st;
+  }
+  function wsMockASE(att, opts = {}) {
+    return {
+      _closed: [],
+      readyState: 1,
+      deserializeAttachment() { if (opts.throwAtt) throw new Error("att_boom"); return att; },
+      close(code, reason) { this._closed.push([code, reason]); },
+      serializeAttachment() {},
+    };
+  }
+  const statsASE = async (hub) => (await hub.fetch(new Request("https://events/stats"))).json();
+
+  // WSE-0) 기본 stats — 세 필드 초기값(0 · null · null) · 기존 필드 유지 · 쓰기 0
+  const stASE0 = wsStateASE();
+  const hubASE0 = new FleetEventHub(stASE0, {});
+  const sjASE0 = await statsASE(hubASE0);
+  check("WSE: 기본 /stats — ws_errors_total 0 · ws_last_error null · ws_last_error_slot null · 기존 필드 유지",
+    sjASE0.ws_errors_total === 0 && sjASE0.ws_last_error === null && sjASE0.ws_last_error_slot === null &&
+    typeof sjASE0.ws_close_total === "number" && typeof sjASE0.ws_alarm_total === "number" &&
+    typeof sjASE0.ws_attachment_errors === "number" && typeof sjASE0.ws_unsynced === "number",
+    JSON.stringify({ et: sjASE0.ws_errors_total, le: sjASE0.ws_last_error, ls: sjASE0.ws_last_error_slot }));
+
+  // WSE-1) webSocketError(ws, Error) → total 1 · 메시지 공백 정리 · 슬롯 · clearWake(멱등) · close(1011,"error") · 쓰기 0
+  const wsASE1 = wsMockASE({ slot: "claude", since: 1 });
+  let doneASE1 = 0;
+  hubASE0.wakeBuf.set(wsASE1, { timer: null, count: 1, first: { n: 1 }, last: { n: 1 }, done: () => { doneASE1++; } });
+  const putsASE1 = stASE0._puts;
+  await hubASE0.webSocketError(wsASE1, new Error("socket   failed\n\tboom"));
+  const sjASE1 = await statsASE(hubASE0);
+  check("WSE: webSocketError(ws, Error) → total 1 · 메시지 'socket failed boom' · 슬롯 'claude' · clearWake 실행 · close(1011,'error') · 쓰기 0",
+    sjASE1.ws_errors_total === 1 && sjASE1.ws_last_error === "socket failed boom" && sjASE1.ws_last_error_slot === "claude" &&
+    wsASE1._closed.length === 1 && wsASE1._closed[0][0] === 1011 && wsASE1._closed[0][1] === "error" &&
+    doneASE1 === 1 && !hubASE0.wakeBuf.has(wsASE1) && stASE0._puts === putsASE1,
+    JSON.stringify({ et: sjASE1.ws_errors_total, le: sjASE1.ws_last_error, ls: sjASE1.ws_last_error_slot, c: wsASE1._closed, d: doneASE1 }));
+  // clearWake 멱등 — wakeBuf 에 없는 소켓에 또 불러도 안전 · total 누적
+  await hubASE0.webSocketError(wsASE1, new Error("second"));
+  const sjASE2 = await statsASE(hubASE0);
+  check("WSE: 같은 소켓에 다시 webSocketError → total 2 · 마지막 메시지 갱신 · close 2번째 호출",
+    sjASE2.ws_errors_total === 2 && sjASE2.ws_last_error === "second" && sjASE2.ws_last_error_slot === "claude" && wsASE1._closed.length === 2,
+    JSON.stringify({ et: sjASE2.ws_errors_total, le: sjASE2.ws_last_error, c: wsASE1._closed.length }));
+
+  // WSE-2) PII 마스킹 — 전화번호·이메일은 [PII:*] 로 치환
+  const wsASE3 = wsMockASE({ slot: "gemini" });
+  await hubASE0.webSocketError(wsASE3, new Error("call 010-1234-5678 or mail someone@example.com now"));
+  const sjASE3 = await statsASE(hubASE0);
+  check("WSE: PII 마스킹 — 전화번호·이메일 [PII:phone]/[PII:email] 치환 · 원문 미포함 · total 3",
+    sjASE3.ws_errors_total === 3 && typeof sjASE3.ws_last_error === "string" &&
+    sjASE3.ws_last_error.includes("[PII:phone]") && sjASE3.ws_last_error.includes("[PII:email]") &&
+    !sjASE3.ws_last_error.includes("010-1234-5678") && !sjASE3.ws_last_error.includes("someone@example.com") &&
+    sjASE3.ws_last_error_slot === "gemini",
+    JSON.stringify({ le: sjASE3.ws_last_error }));
+
+  // WSE-3) 120자 캡 — 앞부분 보존 · 꼬리 잘림
+  const wsASE4 = wsMockASE({ slot: "pickle" });
+  await hubASE0.webSocketError(wsASE4, new Error("ERRHEAD " + "Q".repeat(400) + "-TAIL"));
+  const sjASE4 = await statsASE(hubASE0);
+  check("WSE: 120자 캡 — 길이 120 · 앞부분 'ERRHEAD Q' 보존 · '-TAIL' 미포함",
+    sjASE4.ws_errors_total === 4 && typeof sjASE4.ws_last_error === "string" && sjASE4.ws_last_error.length === 120 &&
+    sjASE4.ws_last_error.startsWith("ERRHEAD QQQ") && !sjASE4.ws_last_error.includes("TAIL"),
+    JSON.stringify({ len: String(sjASE4.ws_last_error || "").length, head: String(sjASE4.ws_last_error).slice(0, 24) }));
+
+  // WSE-4) 비 Error · 미정의 · 슬롯 없음/첨부 throw → 안전 처리("unknown_error" · 슬롯 null · close 유지)
+  const wsASE5 = wsMockASE({});
+  await hubASE0.webSocketError(wsASE5, undefined);
+  const sjASE5 = await statsASE(hubASE0);
+  check("WSE: error undefined → ws_last_error 'unknown_error' · 슬롯 없음 → ws_last_error_slot null · close(1011,'error') · total 5",
+    sjASE5.ws_errors_total === 5 && sjASE5.ws_last_error === "unknown_error" && sjASE5.ws_last_error_slot === null &&
+    wsASE5._closed.length === 1 && wsASE5._closed[0][0] === 1011,
+    JSON.stringify({ et: sjASE5.ws_errors_total, le: sjASE5.ws_last_error, ls: sjASE5.ws_last_error_slot, c: wsASE5._closed }));
+  const wsASE6 = wsMockASE(null, { throwAtt: true });
+  await hubASE0.webSocketError(wsASE6, "plain string error");
+  const sjASE6 = await statsASE(hubASE0);
+  check("WSE: 문자열 error + 첨부 throw → 'plain string error' · 슬롯 null(throw 삼킴) · total 6",
+    sjASE6.ws_errors_total === 6 && sjASE6.ws_last_error === "plain string error" && sjASE6.ws_last_error_slot === null &&
+    wsASE6._closed.length === 1,
+    JSON.stringify({ et: sjASE6.ws_errors_total, le: sjASE6.ws_last_error, ls: sjASE6.ws_last_error_slot }));
+  // error 인자 없이 부르는 기존 호출 형태도 안전
+  const wsASE7 = wsMockASE({ slot: "chatgpt" });
+  await hubASE0.webSocketError(wsASE7);
+  const sjASE7 = await statsASE(hubASE0);
+  check("WSE: error 인자 없이 webSocketError(ws) → 'unknown_error' · 슬롯 'chatgpt' · total 7",
+    sjASE7.ws_errors_total === 7 && sjASE7.ws_last_error === "unknown_error" && sjASE7.ws_last_error_slot === "chatgpt",
+    JSON.stringify({ et: sjASE7.ws_errors_total, le: sjASE7.ws_last_error, ls: sjASE7.ws_last_error_slot }));
+
+  // WSE-5) 워커 경유 GET /ai/events?stats=1 → 새 3필드 + 기존 필드(ws_alarm_* · ws_close_* · ws_attachment_errors · ws_unsynced) 유지
+  const wenvASE = { FLEET_KV: makeKV(), EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hubASE0.fetch(new Request(i, init)) }) } };
+  const wresASE = await worker.fetch(new Request(base + "/ai/events?stats=1"), wenvASE);
+  const wjASE = await wresASE.json();
+  check("WSE: 워커 경유 GET /ai/events?stats=1 → ws_errors_total 7 · ws_last_error 'unknown_error' · ws_last_error_slot 'chatgpt' · 기존 필드 유지",
+    wresASE.status === 200 && wjASE.ok === true && wjASE.ws_errors_total === 7 &&
+    wjASE.ws_last_error === "unknown_error" && wjASE.ws_last_error_slot === "chatgpt" &&
+    typeof wjASE.ws_alarm_total === "number" && typeof wjASE.ws_close_total === "number" &&
+    typeof wjASE.ws_close_codes === "object" && typeof wjASE.ws_attachment_errors === "number" &&
+    wjASE.ws_unsynced === 0 && typeof wjASE.ws_last_pong_age_s === "object",
+    JSON.stringify({ st: wresASE.status, et: wjASE.ws_errors_total, le: wjASE.ws_last_error, ls: wjASE.ws_last_error_slot, u: wjASE.ws_unsynced }).slice(0, 400));
+}
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);
