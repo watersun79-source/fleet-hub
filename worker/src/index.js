@@ -6058,6 +6058,9 @@ export const WS_BACKPRESSURE_CLOSE_WATER = 8 * 1024 * 1024;   // 8 MiB
 //  · 0 저장소 쓰기 · 새 타이머 0개 · bufferedAmount 가 없는 런타임·옛 클라이언트는 예전과 100% 같다.
 //  · env.WS_MAX_BUFFERED_BYTES 로 조정 가능(1 KiB..64 MiB 클램프). 기존 4MiB(보류)·8MiB(4409 slow_consumer) 단계보다 안쪽 구간을 맡는다.
 export const WS_MAX_BUFFERED_BYTES = 262144;   // 256 KiB
+// 2027-01-01 (PR #103): WS 팬아웃(라이브 이벤트를 연결된 소켓에 미는 루프) 처리 지연 관측 — 고정 64칸 링 버퍼.
+//  · 0 저장소 쓰기 · 새 타이머 0 · 메모리 상한 고정(64개 표본). p50/p95/max 는 정렬 사본에서 nearest-rank 로 뽑는다.
+export const WS_FANOUT_SAMPLE_CAP = 64;
 // 2026-12-31 (PR #95): HELLO 능력 협상 — wake hello 프레임의 capabilities 목록(하위 호환: 클라이언트는 모르는 값을 무시하면 된다).
 export const WS_CAPABILITIES = ["ack", "sync", "gap_first", "tombstone", "debounce", "idempotency", "backpressure_4409"];
 // 2026-12-30: 타이머 0개 Per-Agent Token Bucket — 경과 시간만으로 충전(hibernation 100% 보존) · 관대한 기본값(정상 다중 에이전트 트래픽은 안 걸린다)
@@ -6615,6 +6618,9 @@ export class FleetEventHub {
     try { this.wsEpoch = (typeof crypto !== "undefined" && crypto && typeof crypto.randomUUID === "function") ? crypto.randomUUID().slice(0, 12) : Date.now().toString(36); } catch (_) { this.wsEpoch = Date.now().toString(36); }
     if (!this.wsEpoch) this.wsEpoch = Date.now().toString(36);
     this.wsEpochMismatches = 0;        // 2027-01-01 (PR #102): 클라이언트 epoch 가 현재 wsEpoch 와 달라 강제 재동기화한 수(ws_epoch_mismatches)
+    this.wsFanoutSamples = [];         // 2027-01-01 (PR #103): 최근 팬아웃 지연 표본(ms · 최대 WS_FANOUT_SAMPLE_CAP 칸 링 버퍼 · 인스턴스 메모리)
+    this.wsFanoutIdx = 0;              // 2027-01-01 (PR #103): 링 버퍼에서 다음에 덮어쓸 칸
+    this.wsFanoutTotal = 0;            // 2027-01-01 (PR #103): recordFanoutMs 가 받아들인 누적 표본 수(ws_fanout_total)
     this.wsCloseCodes = {};            // 2027-01-01 (PR #97): 피어 close code 문자열 → 횟수 (최대 16키 · 초과는 "other" 로 합산 · ws_close_codes)
     this.wsCloseTotal = 0;             // 2027-01-01 (PR #97): 이번 인스턴스에서 webSocketClose 가 관측한 누적 close 수(ws_close_total)
     this.wsLastClose = null;           // 2027-01-01 (PR #97): 마지막 close 관측 { code, reason, wasClean, at, slot } (ws_last_close)
@@ -6700,6 +6706,7 @@ export class FleetEventHub {
         try { await this.loadWsCloseStats(); } catch (_) { /* 복원 실패 — 다음 호출 재시도 */ }
         const ws = this.wsSocketInfo();
         const alarmAt = await this.outboxAlarmAt();
+        const fanoutStats = this.fanoutLatencyStats();
         // 2026-12-30 (PR #92): 영속 nonce 저장소는 필요할 때 한 번 읽어 실제 살아 있는 건수를 보여 준다.
         let durableNonces = 0;
         try { const ns = this.durableNonceStore(); await ns.load(); durableNonces = ns.count(Date.now()); } catch (_) { durableNonces = 0; }
@@ -6739,6 +6746,11 @@ export class FleetEventHub {
           ws_max_buffered_bytes: this.wsMaxBufferedBytes || 0,
           ws_epoch: this.wsEpoch || null,
           ws_epoch_mismatches: this.wsEpochMismatches || 0,
+          ws_fanout_samples: fanoutStats.ws_fanout_samples,
+          ws_fanout_total: fanoutStats.ws_fanout_total,
+          ws_fanout_ms_p50: fanoutStats.ws_fanout_ms_p50,
+          ws_fanout_ms_p95: fanoutStats.ws_fanout_ms_p95,
+          ws_fanout_ms_max: fanoutStats.ws_fanout_ms_max,
           ws_rate_limited: this.rateLimited || 0,
           ws_compacted_total: this.compactedTotal || 0,
           ws_durable_nonces: durableNonces,
@@ -7363,6 +7375,33 @@ export class FleetEventHub {
     return out;
   }
 
+  // 2027-01-01 (PR #103): 팬아웃 지연 표본 하나를 64칸 링 버퍼에 기록한다(저장소 쓰기 0 · 타이머 0).
+  //  · 숫자가 아니거나 finite 가 아니거나 음수인 값은 조용히 버린다(표본 수 증가 없음).
+  //  · 0 이상으로 클램프하고 소수 둘째 자리로 반올림해 넣는다. 받아들이면 true.
+  recordFanoutMs(ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return false;
+    const v = Math.max(0, Math.round(ms * 100) / 100);
+    if (!Array.isArray(this.wsFanoutSamples)) this.wsFanoutSamples = [];
+    if (!Number.isFinite(this.wsFanoutIdx) || this.wsFanoutIdx < 0 || this.wsFanoutIdx >= WS_FANOUT_SAMPLE_CAP) this.wsFanoutIdx = 0;
+    if (this.wsFanoutSamples.length < WS_FANOUT_SAMPLE_CAP) this.wsFanoutSamples.push(v);
+    else this.wsFanoutSamples[this.wsFanoutIdx] = v;
+    this.wsFanoutIdx = (this.wsFanoutIdx + 1) % WS_FANOUT_SAMPLE_CAP;
+    this.wsFanoutTotal = (this.wsFanoutTotal || 0) + 1;
+    return true;
+  }
+
+  // 2027-01-01 (PR #103): 팬아웃 지연 통계 — 표본 0개면 p50/p95/max 는 null.
+  //  정렬한 사본에서 nearest-rank(ceil(q*n)-1) 로 뽑는다(원본 버퍼 순서는 그대로).
+  fanoutLatencyStats() {
+    const total = this.wsFanoutTotal || 0;
+    const src = Array.isArray(this.wsFanoutSamples) ? this.wsFanoutSamples : [];
+    const s = src.filter((x) => typeof x === "number" && Number.isFinite(x)).slice().sort((a, b) => a - b);
+    const len = s.length;
+    if (!len) return { ws_fanout_samples: 0, ws_fanout_total: total, ws_fanout_ms_p50: null, ws_fanout_ms_p95: null, ws_fanout_ms_max: null };
+    const pick = (q) => s[Math.min(len - 1, Math.max(0, Math.ceil(q * len) - 1))];
+    return { ws_fanout_samples: len, ws_fanout_total: total, ws_fanout_ms_p50: pick(0.5), ws_fanout_ms_p95: pick(0.95), ws_fanout_ms_max: s[len - 1] };
+  }
+
   // 2027-01-01 (PR #99): serializeAttachment 안전 가드 — Cloudflare DO 첨부는 직렬화 16,384바이트 초과·런타임 오류 시
   //  throw 하며, webSocketMessage() 밖으로 새면 fatal-channel error 가 된다(anolilab/lunora shard-do 패턴).
   //  모든 첨부 쓰기를 이 헬퍼로 감싸 실패해도 채널 처리(webSocketMessage · tombstoneSocket 등)는 계속 살고,
@@ -7596,8 +7635,12 @@ export class FleetEventHub {
     const text = renderSse(e);
     let wakeText = null;
     const ws = this.wsSocketInfo();
+    // 2027-01-01 (PR #103): 팬아웃 루프 처리 지연 — 실제로 소켓에 넘긴(시도한) 게 1개 이상일 때만 표본 하나를 남긴다.
+    const t0 = Date.now();
+    let fanoutAttempted = 0;
     for (const x of ws) {
       if (x.synced === false) continue;     // sync-first — sync 전에는 live 를 보내지 않는다(밀린 것은 sync 가 recent 에서 replay)
+      fanoutAttempted++;
       if (x.wake) {
         // 2026-12-29: wake 소켓은 기본으로 burst 묶음(debounce). ?debounce=0|false · a.debounce=false 만 즉시.
         if (x.debounce) { this.queueWake(x.ws, e); continue; }
@@ -7607,7 +7650,8 @@ export class FleetEventHub {
       }
       this.wsSend(x.ws, text, e);
     }
-    for (const c of [...this.clients.values()]) c.send(text);
+    for (const c of [...this.clients.values()]) { c.send(text); fanoutAttempted++; }
+    if (fanoutAttempted > 0) this.recordFanoutMs(Date.now() - t0);
     const st = this.state && this.state.storage;
     if (st && typeof st.put === "function") {
       try {
