@@ -1,4 +1,4 @@
-# In-isolate 마이크로 캐시 + 304 fast-path (PR #110, 2027-01-01 · PR #111 · PR #112 L2 확장)
+# In-isolate 마이크로 캐시 + 304 fast-path (PR #110, 2027-01-01 · PR #111 · PR #112 L2 확장 · PR #113 isolate_id 관측)
 
 `/ai/brief` · `/ai/board`(+ 별칭 `/4ai/*`)의 ETag 재검증이 **매번** `buildBrief` / `buildBoard` 로
 KV · DO 를 다시 읽고 JSON 을 다시 조립해 `dur=88~109ms` 가 걸렸다(Muse `T645` 실측).
@@ -17,7 +17,7 @@ KV · DO 를 다시 읽고 JSON 을 다시 조립해 `dur=88~109ms` 가 걸렸�
 | 사본 있음 · HEAD | `200` 빈 본문 / `304` 빈 본문 | 위와 같음 (`hit` · `revalidated-fast`) | 위와 같음 |
 
 - 사본이 없거나 TTL 이 지났으면 **예전 그대로** `build*` → `MISS` / `REVALIDATED` (PR #108 · #109 헤더·본문 불변).
-- `vary: Accept-Encoding` · `cache-control: private, no-cache` · `etag` · `content-type` · CORS 노출 4종 · `traceparent` 는
+- `vary: Accept-Encoding` · `cache-control: private, no-cache` · `etag` · `content-type` · CORS 노출 5종(`x-hub-isolate` 포함 · PR #113) · `traceparent` 는
   MISS 경로와 100% 같다.
 
 ## 안전 규칙
@@ -47,7 +47,7 @@ KV · DO 를 다시 읽고 JSON 을 다시 조립해 `dur=88~109ms` 가 걸렸�
 시험 파일 맨 위에서 `setMicroCacheEnabled(false)` 로 끄고, `16-IMC` 블록에서만 켠다.
 
 - **2)** `/ai/brief` MISS → HIT(`hit` · 같은 ETag · 같은 본문 · KV 읽기 0 · DO 호출 0) → `If-None-Match` 304
-  `revalidated-fast`(0B · 저장소 호출 0) → `/4ai/brief` 별칭 + `W/<etag>-gzip` 304 · CORS 노출 4종.
+  `revalidated-fast`(0B · 저장소 호출 0) → `/4ai/brief` 별칭 + `W/<etag>-gzip` 304 · CORS 노출 5종(`x-hub-isolate` 포함 · PR #113).
 - **3)** HEAD 200(빈 본문 · HIT) / HEAD 304(`revalidated-fast`).
 - **4)** `full=1` · `daily=0` 키 분리 · 항목 수 ≤ 8.
 - **5)** `/ai/board` MISS → HIT → 304 `revalidated-fast` · `?id=` · `?format=md` 는 캐시 안 탐.
@@ -64,7 +64,7 @@ KV · DO 를 다시 읽고 JSON 을 다시 조립해 `dur=88~109ms` 가 걸렸�
   - 연달아 `GET /ai/glance` → `200`, `x-cache-status: HIT`, `server-timing: hub-etag;desc="hit";dur=0`, 같은 ETag `W/"<rev>"` · 같은 본문 · KV/DO 읽기 0
   - 받은 ETag 로 `If-None-Match` → `304`, `x-cache-status: REVALIDATED`, `server-timing: hub-etag;desc="revalidated-fast";dur=0`, 0B
   - `HEAD` 는 200(빈 본문 · HIT) / 304(`revalidated-fast`) · `W/<rev>-gzip` 접미사 재검증도 같은 사본에서 즉답.
-  - **glance 응답 모양은 그대로** — ETag `W/"<rev>"` · `Cache-Control: no-store` · `Vary: Accept-Encoding` · CORS 노출 4종. 사본 응답도 같은 `no-store` 를 내준다.
+  - **glance 응답 모양은 그대로** — ETag `W/"<rev>"` · `Cache-Control: no-store` · `Vary: Accept-Encoding` · CORS 노출 5종(`x-hub-isolate` 포함 · PR #113). 사본 응답도 같은 `no-store` 를 내준다.
   - `?` 쿼리 변형(`/ai/glance?x=1`)과 GET/HEAD 밖의 메서드는 예전 `jsonEtag` 경로 그대로(캐시 bypass · 통계 불변).
   - `kvWrite` · `boardWrite` 의 `invalidateMicroCache()` 가 brief · board 와 함께 이 사본까지 그 자리에서 버린다.
   - 끄는 길은 공용 — `DISABLE_MICRO_CACHE=1` · `MICRO_CACHE_TTL_MS=0` · `setMicroCacheEnabled(false)`.
@@ -95,7 +95,7 @@ L1 `Map` 이 비면 연속 6회 중 hit 이 1회뿐이고 나머지는 `103~131m
 - **L2 엔트리 헤더**(내부에만 저장, 클라이언트에는 안 나간다) — `Cache-Control: public, max-age=<ttl 초>`(기본 3),
   `ETag`, `Content-Type: application/json; charset=utf-8`, `x-micro-stored-at`(ms · 조회 때 TTL 재확인용).
   **클라이언트 응답 헤더는 종전과 100% 같다** — `brief`/`board` 는 `private, no-cache`, `glance` 는 `no-store`,
-  `vary: Accept-Encoding`, `etag`, CORS 노출 4종은 L1 · MISS 경로가 만들던 그대로다.
+  `vary: Accept-Encoding`, `etag`, CORS 노출 5종(`x-hub-isolate` 포함 · PR #113)은 L1 · MISS 경로가 만들던 그대로다.
 - **조회 순서** — L1 `Map` HIT(`hit` / `revalidated-fast`) → L2 `caches.default.match` HIT
   (`x-cache-status: HIT` + `server-timing: hub-etag;desc="l2-hit";dur=…` 또는 304 `REVALIDATED` + `desc="l2-revalidated-fast"`,
   이 isolate L1 에 워밍업) → 기존 `build*` 조립(`MISS` / `REVALIDATED`) → L1 저장 + L2 `put`(비동기).

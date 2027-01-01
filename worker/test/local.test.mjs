@@ -1,5 +1,6 @@
 // 로컬 검증: KV/DB 를 흉내 내고 워커의 fetch/scheduled 를 그대로 돌린다.
 // 실행: node test/local.test.mjs
+import { execFileSync } from "node:child_process";
 import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelope, hmacBodyHash, createNonceCache,
   parseTraceparent, createTraceparent, deriveChildTraceparent, traceIdOf,
   CircuitBreaker, circuitBreakers, breakerSnapshot, resetCircuitBreakers,
@@ -12,6 +13,7 @@ import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelo
   MAX_WS_TOPICS, normalizeWsTopic, parseWsTopics, wsTopicsFromQuery, topicMatches, eventKindOf, socketTopicsAllow,
   ifNoneMatchHit, etagStatusHeaders, mergeVary, withVaryAcceptEncoding, VARY_ACCEPT_ENCODING,
   setMicroCacheEnabled, setMicroCacheL2, clearMicroCacheL1, invalidateMicroCache, getMicroCacheStats, resetMicroCacheStats,
+  getIsolateInfo, HUB_ISOLATE_HEADER, MICRO_CACHE_SCOPE,
   MICRO_CACHE_TTL_MS, MICRO_CACHE_TTL_MAX_MS, MICRO_CACHE_MAX_ENTRIES, MICRO_CACHE_L2_KEYS, MICRO_CACHE_L2_ORIGIN } from "../src/index.js";
 
 // 2027-01-01 (PR #110): isolate 마이크로 캐시는 프로덕션 기본 켜짐이다. 기존 시험들은 KV 를 직접
@@ -8756,7 +8758,8 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
 
   const MISS_R = /^hub-etag;desc="miss";dur=\d+$/;
   const REV_R = /^hub-etag;desc="revalidated";dur=\d+$/;
-  const EXPOSE = "traceparent, etag, server-timing, x-cache-status";
+  // 2027-01-01 (PR #113): CORS 노출 목록에 x-hub-isolate 추가 — isolate_id 를 브라우저 호출자도 읽는다.
+  const EXPOSE = "traceparent, etag, server-timing, x-cache-status, x-hub-isolate";
   const varyOk = (res) => (res.headers.get("vary") || "") === "Accept-Encoding";
   const exposeOk = (res) => res.headers.get("access-control-allow-origin") === "*" &&
     res.headers.get("access-control-expose-headers") === EXPOSE &&
@@ -8770,7 +8773,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   const rb0 = await worker.fetch(new Request(base + "/ai/brief"), renv);
   const rbTag = rb0.headers.get("etag") || "";
   const rbBody = await rb0.text();
-  check("RVE-C: GET /ai/brief 200 → vary Accept-Encoding · Cache-Control private, no-cache · s-maxage 없음 · Server-Timing miss · X-Cache-Status MISS · CORS 노출 4종",
+  check("RVE-C: GET /ai/brief 200 → vary Accept-Encoding · Cache-Control private, no-cache · s-maxage 없음 · Server-Timing miss · X-Cache-Status MISS · CORS 노출 5종",
     rb0.status === 200 && varyOk(rb0) && rb0.headers.get("cache-control") === "private, no-cache" && noSmaxage(rb0) &&
     MISS_R.test(rb0.headers.get("server-timing") || "") && rb0.headers.get("x-cache-status") === "MISS" && exposeOk(rb0),
     `${rb0.status} vary=${rb0.headers.get("vary")} cc=${rb0.headers.get("cache-control")} ex=${rb0.headers.get("access-control-expose-headers")}`);
@@ -8805,7 +8808,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   const rbd0 = await worker.fetch(new Request(base + "/ai/board"), renv);
   const rbdTag = rbd0.headers.get("etag") || "";
   const rbdBody = await rbd0.text();
-  check("RVE-C: GET /ai/board 200 → vary · Cache-Control private, no-cache · no s-maxage · miss/MISS · CORS 노출 4종",
+  check("RVE-C: GET /ai/board 200 → vary · Cache-Control private, no-cache · no s-maxage · miss/MISS · CORS 노출 5종",
     rbd0.status === 200 && varyOk(rbd0) && rbd0.headers.get("cache-control") === "private, no-cache" && noSmaxage(rbd0) &&
     MISS_R.test(rbd0.headers.get("server-timing") || "") && rbd0.headers.get("x-cache-status") === "MISS" && exposeOk(rbd0));
   check("RVE-C: /ai/board 본문·ETag 해시 불변(본문 재해시 = 응답 ETag)",
@@ -8834,7 +8837,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   const rg0 = await worker.fetch(new Request(base + "/ai/glance"), renv);
   const rgTag = rg0.headers.get("etag") || "";
   const rg304 = await worker.fetch(new Request(base + "/ai/glance", { headers: { "if-none-match": rgTag } }), renv);
-  check("RVE-C: GET /ai/glance 200 · 304 → vary Accept-Encoding · Cache-Control no-store 유지 · no s-maxage · miss→revalidated · CORS 노출 4종 · 0B",
+  check("RVE-C: GET /ai/glance 200 · 304 → vary Accept-Encoding · Cache-Control no-store 유지 · no s-maxage · miss→revalidated · CORS 노출 5종 · 0B",
     rg0.status === 200 && rg0.headers.get("cache-control") === "no-store" && varyOk(rg0) && noSmaxage(rg0) &&
     MISS_R.test(rg0.headers.get("server-timing") || "") && exposeOk(rg0) &&
     rg304.status === 304 && (await rg304.text()) === "" && rg304.headers.get("etag") === rgTag && varyOk(rg304) &&
@@ -8966,11 +8969,11 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       `${b304.status} ${b304.headers.get("server-timing")} +kv=${kvGets - g0} +relay=${relayCalls - r0}`);
 
     const bAlias = await worker.fetch(new Request(base + "/4ai/brief", { headers: { "if-none-match": "W/" + bTag.replace(/"$/, '-gzip"') } }), menv);
-    check("IMC-2: /4ai/brief 별칭 + W/<etag>-gzip → 304 revalidated-fast · 0B · CORS 노출 4종",
+    check("IMC-2: /4ai/brief 별칭 + W/<etag>-gzip → 304 revalidated-fast · 0B · CORS 노출 5종",
       bAlias.status === 304 && (await bAlias.text()) === "" && bAlias.headers.get("x-cache-status") === "REVALIDATED" &&
       (bAlias.headers.get("server-timing") || "").includes("revalidated-fast") &&
       bAlias.headers.get("access-control-allow-origin") === "*" &&
-      bAlias.headers.get("access-control-expose-headers") === "traceparent, etag, server-timing, x-cache-status",
+      bAlias.headers.get("access-control-expose-headers") === "traceparent, etag, server-timing, x-cache-status, x-hub-isolate",
       `${bAlias.status} ${bAlias.headers.get("server-timing")}`);
 
     // 3) HEAD — 캐시 위에서 200(빈 본문 · GET 과 같은 헤더) / 304
@@ -9160,7 +9163,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       hj.micro_cache && typeof hj.micro_cache === "object" && MCG_KEYS.every((k) => k in hj.micro_cache),
       JSON.stringify(hj.micro_cache));
     check("MCG-0: /health micro_cache = getMicroCacheStats() · total 0 → hit_rate_pct 0 · enabled true · ttl_ms 3000 · max_entries 8 · 저장소 호출 0",
-      JSON.stringify(hj.micro_cache) === JSON.stringify(hStats) && hj.micro_cache.hit_rate_pct === 0 &&
+      JSON.stringify({ ...hj.micro_cache, isolate_uptime_s: 0 }) === JSON.stringify({ ...hStats, isolate_uptime_s: 0 }) && hj.micro_cache.hit_rate_pct === 0 &&
       hj.micro_cache.enabled === true && hj.micro_cache.ttl_ms === 3000 && hj.micro_cache.max_entries === 8 &&
       hj.micro_cache.size === hSizeBefore && kvGetsG === hKvBefore && getMicroCacheStats().size === hSizeBefore,
       `${JSON.stringify(hj.micro_cache)} +kv=${kvGetsG - hKvBefore}`);
@@ -9200,17 +9203,17 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       kvGetsG === kvG0 && relayCallsG === rlG0,
       `${g304.status} ${g304.headers.get("server-timing")} +kv=${kvGetsG - kvG0} +relay=${relayCallsG - rlG0}`);
 
-    // 3) /4ai/glance 별칭 — 같은 사본(hit) · -gzip 접미사 재검증도 fast 304 · CORS 노출 4종
+    // 3) /4ai/glance 별칭 — 같은 사본(hit) · -gzip 접미사 재검증도 fast 304 · CORS 노출 5종
     const gA = await worker.fetch(new Request(base + "/4ai/glance"), genv);
     check("MCG-2: /4ai/glance 별칭(warm) → 200 HIT · 같은 ETag · 같은 본문 · 저장소 호출 0 · 사본 1건 유지(별칭 공유)",
       gA.status === 200 && gA.headers.get("x-cache-status") === "HIT" && gA.headers.get("etag") === gTag &&
       (await gA.text()) === g0Text && kvGetsG === kvG0 && relayCallsG === rlG0 && getMicroCacheStats().size === 1,
       `${gA.status} ${gA.headers.get("x-cache-status")} size=${getMicroCacheStats().size}`);
     const gA304 = await worker.fetch(new Request(base + "/4ai/glance", { headers: { "if-none-match": gTag.replace(/"$/, '-gzip"') } }), genv);
-    check("MCG-2: /4ai/glance 별칭 + -gzip 접미사 → 304 revalidated-fast · 0B · CORS 노출 4종",
+    check("MCG-2: /4ai/glance 별칭 + -gzip 접미사 → 304 revalidated-fast · 0B · CORS 노출 5종",
       gA304.status === 304 && (await gA304.text()) === "" && gA304.headers.get("x-cache-status") === "REVALIDATED" &&
       FAST_G.test(gA304.headers.get("server-timing") || "") && gA304.headers.get("access-control-allow-origin") === "*" &&
-      gA304.headers.get("access-control-expose-headers") === "traceparent, etag, server-timing, x-cache-status",
+      gA304.headers.get("access-control-expose-headers") === "traceparent, etag, server-timing, x-cache-status, x-hub-isolate",
       `${gA304.status} ${gA304.headers.get("server-timing")}`);
 
     // 4) HEAD — 캐시 위에서 200(빈 본문 · HIT) / 304
@@ -9592,14 +9595,266 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       stU.hit_rate_pct === 75 && stU.hit_rate_pct === Math.round(((stU.hits + stU.fast304 + stU.l2_hits + stU.l2_fast304) / (stU.hits + stU.fast304 + stU.l2_hits + stU.l2_fast304 + stU.misses)) * 1000) / 10 &&
       hResL.status === 200 && hL.ok === true && L2_KEYS.every((k) => k in hL.micro_cache) && hL.micro_cache.l2_enabled === true &&
       hL.micro_cache.l2_hits === 1 && hL.micro_cache.l2_fast304 === 1 && hL.micro_cache.l2_misses === 1 && hL.micro_cache.l2_errors === 0 &&
-      hL.micro_cache.hit_rate_pct === 75 && JSON.stringify(hL.micro_cache) === JSON.stringify(getMicroCacheStats()) &&
+      hL.micro_cache.hit_rate_pct === 75 && JSON.stringify({ ...hL.micro_cache, isolate_uptime_s: 0 }) === JSON.stringify({ ...getMicroCacheStats(), isolate_uptime_s: 0 }) &&
       mockH._calls.match === mBefore && mockH._calls.put === pBefore,
       `${JSON.stringify(stU)} health=${JSON.stringify(hL.micro_cache)}`);
-    check("L2C-8: l2-hit 응답도 server-timing·x-cache-status 외 헤더는 MISS 경로와 같다(vary · cache-control · etag · CORS 노출 4종)",
+    check("L2C-8: l2-hit 응답도 server-timing·x-cache-status 외 헤더는 MISS 경로와 같다(vary · cache-control · etag · CORS 노출 5종)",
       (u3.headers.get("vary") || "") === "Accept-Encoding" && (u3.headers.get("cache-control") || "") === "private, no-cache" &&
-      (u3.headers.get("etag") || "") === uTag && u3.headers.get("access-control-expose-headers") === "traceparent, etag, server-timing, x-cache-status" &&
+      (u3.headers.get("etag") || "") === uTag && u3.headers.get("access-control-expose-headers") === "traceparent, etag, server-timing, x-cache-status, x-hub-isolate" &&
       u3.headers.get("content-type") === "application/json; charset=utf-8",
       JSON.stringify(Object.fromEntries(u3.headers.entries())));
+  } finally {
+    setMicroCacheL2(null);
+    setMicroCacheEnabled(false);
+    invalidateMicroCache();
+  }
+}
+
+// 16-ISO) 2027-01-01 (PR #113) — isolate 정체성 관측(휘발성 isolate_id · isolate_uptime_s · x-hub-isolate 헤더)
+//   T648: /health micro_cache 카운터(hits · misses · l2_*)는 isolate 마다 따로 쌓이는 인메모리 값이라
+//   같은 PoP 여도 요청이 다른 isolate 로 떨어지면 0 에서 다시 시작한다(per-isolate 착시).
+//   응답 헤더 x-hub-isolate 로 "지금 답한 isolate" 를 드러내면 클라이언트는 같은 id = 이 isolate 의 L1 사본 ·
+//   다른 id = 다른 isolate 가 답함(PoP 공유 L2 l2-hit) 이라는 것을 즉시 가른다.
+//   ① isolate_id 8자 비공백 · 요청 간 불변 · isolate_uptime_s 정수 >= 0 · 1초 뒤 증가 · 모듈 최상위(global scope)에서 crypto 를 안 만진다(lazy)
+//   ② /health micro_cache — scope:"per-isolate" · isolate_id · isolate_uptime_s 추가 · 기존 14필드 그대로
+//   ③ /ai/brief · /ai/board · /ai/glance + /4ai/* · /board 별칭의 200 · 304 · HEAD 에 x-hub-isolate === isolate_id · CORS 노출 5종
+//   ④ 다른 PUBLIC_READ(/status · /4ai/glance/rev)에는 x-hub-isolate 헤더 없음(범위 최소)
+//   ⑤ ETag · 본문 · 304 0B · server-timing · x-cache-status · vary · cache-control 은 캐시를 끈 예전 경로와 같다(무변경 회귀)
+//   ⑥ MISS · L1 HIT · L1 fast 304 · L2 hit 모두 같은 x-hub-isolate
+{
+  const sleepIso = (ms) => new Promise((r) => setTimeout(r, ms));
+  const iso1 = getIsolateInfo();
+  check("ISO-1: isolate_id — 문자열 8자 · 공백 없음 · 헤더 이름 상수 x-hub-isolate · scope 상수 per-isolate",
+    typeof iso1.isolate_id === "string" && iso1.isolate_id.length === 8 && !/\s/.test(iso1.isolate_id) &&
+    HUB_ISOLATE_HEADER === "x-hub-isolate" && MICRO_CACHE_SCOPE === "per-isolate",
+    JSON.stringify(iso1));
+  const iso2 = getIsolateInfo();
+  check("ISO-1: 두 번 불러도 isolate_id 불변 · isolate_uptime_s 정수 >= 0 · 줄지 않는다",
+    iso2.isolate_id === iso1.isolate_id && Number.isInteger(iso1.isolate_uptime_s) && iso1.isolate_uptime_s >= 0 &&
+    Number.isInteger(iso2.isolate_uptime_s) && iso2.isolate_uptime_s >= iso1.isolate_uptime_s,
+    `${JSON.stringify(iso1)} ${JSON.stringify(iso2)}`);
+  await sleepIso(1100);
+  const iso3 = getIsolateInfo();
+  check("ISO-1: isolate_uptime_s 는 1초 뒤 1 이상 늘고 isolate_id 는 그대로(부팅 시각 고정)",
+    iso3.isolate_id === iso1.isolate_id && iso3.isolate_uptime_s >= iso1.isolate_uptime_s + 1,
+    `${iso1.isolate_uptime_s} -> ${iso3.isolate_uptime_s}`);
+
+  // 모듈 최상위(global scope)에서 crypto 를 만지지 않는다(lazy) — crypto 접근이 던지는 workerd 전역 스코프를 흉내 내도
+  // import 가 성공하고, 첫 getIsolateInfo() 가 대체 난수로 8자를 만든다(kentcdodds/kentcdodds.com 0227bc3 · CF 1101).
+  let isoProbe = null;
+  try {
+    const probeCode = `
+      Object.defineProperty(globalThis, "crypto", { configurable: true, get() { throw new Error("CF 1101 simulated global crypto access"); } });
+      const m = await import(${JSON.stringify(new URL("../src/index.js", import.meta.url).href)});
+      const a = m.getIsolateInfo();
+      const st = m.getMicroCacheStats();
+      console.log(JSON.stringify({ id: a.isolate_id, up: a.isolate_uptime_s, scope: st.scope, same: st.isolate_id === a.isolate_id }));
+    `;
+    isoProbe = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", probeCode], { encoding: "utf8" }).trim().split("\n").pop());
+  } catch (e) { isoProbe = { err: String((e && e.message) || e).slice(0, 200) }; }
+  check("ISO-1: 모듈 최상위는 crypto 를 만지지 않는다 — crypto 접근이 던져도 import 성공 · 첫 호출 lazy 생성 · 대체 난수 8자 · scope per-isolate",
+    !!isoProbe && typeof isoProbe.id === "string" && isoProbe.id.length === 8 && !/\s/.test(isoProbe.id) &&
+    Number.isInteger(isoProbe.up) && isoProbe.up >= 0 && isoProbe.scope === "per-isolate" && isoProbe.same === true,
+    JSON.stringify(isoProbe));
+
+  const stIso = (() => {
+    const m = new Map();
+    return { _m: m, storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+      async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); },
+      async list(opts) { const p = (opts && opts.prefix) || ""; return new Map([...m].filter(([k]) => String(k).startsWith(p))); } },
+      getWebSockets() { return []; }, setWebSocketAutoResponse() {} };
+  })();
+  const relayIso = new BrowserRelay(stIso, {});
+  const ikv = makeKV();
+  const ienv = { FLEET_KV: ikv, HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456",
+    FOURAI_TOKEN_CLAUDE: "agent-claude-1", FOURAI_TOKEN_PICKLE: "agent-pickle-1", RENDER_URL: "",
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => relayIso.fetch(new Request(i, init)) }) } };
+  // 작은 L2 모형 — L2 hit 응답의 x-hub-isolate 도 확인한다.
+  const l2Iso = (() => {
+    const store = new Map();
+    const keyOf = (req) => new URL(typeof req === "string" ? req : req.url).pathname;
+    return { _store: store,
+      async match(req) { const e = store.get(keyOf(req)); return e ? new Response(e.body, { status: 200, headers: { ...e.headers } }) : undefined; },
+      async put(req, res) { const headers = {}; for (const [k, v] of res.headers.entries()) headers[k] = v; store.set(keyOf(req), { body: await res.text(), headers }); },
+      async delete(req) { return store.delete(keyOf(req)); } };
+  })();
+
+  const EXPOSE_ISO = "traceparent, etag, server-timing, x-cache-status, x-hub-isolate";
+  const isoHdr = (res) => res.headers.get("x-hub-isolate") === iso1.isolate_id &&
+    res.headers.get("access-control-expose-headers") === EXPOSE_ISO;
+  const MISS_ISO = /^hub-etag;desc="miss";dur=\d+$/;
+  const REV_ISO = /^hub-etag;desc="revalidated";dur=\d+$/;
+
+  setMicroCacheL2(null);
+  setMicroCacheEnabled(false);   // 먼저 캐시를 끈 예전 경로로 기준 ETag · 본문을 잡는다
+  try {
+    const seedStateIso = await worker.fetch(new Request(base + "/4ai/state", { method: "POST",
+      headers: { authorization: "Bearer oracle-token-456", "content-type": "application/json" },
+      body: JSON.stringify({ round_id: "r-iso-1", pipeline_at: new Date().toISOString(), pipeline: { progress: "1/4", current: "claude", turns: [] },
+        hub: { build: "iso000111222", in_sync: true, doctor: { level: "ok", codes: [] },
+          quota: { claude_routine_runs: { used: 3, limit: 22, state: "green" } } } }) }), ienv);
+    await worker.fetch(new Request(base + "/push", { method: "POST",
+      headers: { authorization: "Bearer test-token-123", "content-type": "application/json" },
+      body: JSON.stringify({ id: "h1", cpu_pct: 12.5, disk_pct: 40, tests_ok: true, head: "abcdef123456", workers_ok: true }) }), ienv);
+    const seedBoardIso = await worker.fetch(new Request(base + "/ai/board", { method: "POST",
+      headers: { authorization: "Bearer agent-claude-1", "content-type": "application/json" },
+      body: JSON.stringify({ action: "add", title: "ISO 관측 시험", owner: "pickle" }) }), ienv);
+    check("ISO-0: 준비 — 상태 게시 200 · 판 글 200", seedStateIso.status === 200 && seedBoardIso.status === 200,
+      `${seedStateIso.status}/${seedBoardIso.status}`);
+
+    // ① /health — micro_cache 에 scope · isolate_id · isolate_uptime_s (기존 14필드 그대로)
+    const hResI1 = await worker.fetch(new Request(base + "/health"), ienv);
+    const hI1 = await hResI1.json();
+    const hResI2 = await worker.fetch(new Request(base + "/health"), ienv);
+    const hI2 = await hResI2.json();
+    const MC_LEGACY_KEYS = ["enabled", "size", "gen", "hits", "fast304", "misses", "hit_rate_pct", "ttl_ms", "max_entries",
+      "l2_enabled", "l2_hits", "l2_fast304", "l2_misses", "l2_errors"];
+    check("ISO-2: /health micro_cache — scope per-isolate · isolate_id === getIsolateInfo().isolate_id · isolate_uptime_s 정수 >= 0 · 두 번 호출에 불변/비감소 · 기존 14필드 + 새 3필드",
+      hResI1.status === 200 && hI1.ok === true && hI1.micro_cache.scope === "per-isolate" &&
+      hI1.micro_cache.isolate_id === iso1.isolate_id && hI2.micro_cache.isolate_id === hI1.micro_cache.isolate_id &&
+      Number.isInteger(hI1.micro_cache.isolate_uptime_s) && hI1.micro_cache.isolate_uptime_s >= 0 &&
+      hI2.micro_cache.isolate_uptime_s >= hI1.micro_cache.isolate_uptime_s &&
+      MC_LEGACY_KEYS.every((k) => k in hI1.micro_cache) && Object.keys(hI1.micro_cache).length === MC_LEGACY_KEYS.length + 3,
+      JSON.stringify(hI1.micro_cache));
+
+    // ② 기준(캐시 끈 예전 경로) — ETag · 본문 · 헤더
+    const refBrief = await worker.fetch(new Request(base + "/ai/brief"), ienv);
+    const refBriefBody = await refBrief.text();
+    const refBriefTag = refBrief.headers.get("etag") || "";
+    check("ISO-3: 기준(캐시 끔) GET /ai/brief 200 — x-hub-isolate === isolate_id · CORS 노출 5종 · miss/MISS · ETag = 본문 재해시(20hex)",
+      refBrief.status === 200 && isoHdr(refBrief) && MISS_ISO.test(refBrief.headers.get("server-timing") || "") &&
+      refBrief.headers.get("x-cache-status") === "MISS" && /^"[0-9a-f]{20}"$/.test(refBriefTag) &&
+      (await briefEtagOf(JSON.parse(refBriefBody))) === refBriefTag,
+      `iso=${refBrief.headers.get("x-hub-isolate")} ex=${refBrief.headers.get("access-control-expose-headers")} tag=${refBriefTag}`);
+    const refBrief304 = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": refBriefTag } }), ienv);
+    check("ISO-3: 기준 GET /ai/brief 304 — x-hub-isolate · 노출 5종 · revalidated/REVALIDATED · 0B",
+      refBrief304.status === 304 && (await refBrief304.text()) === "" && isoHdr(refBrief304) &&
+      REV_ISO.test(refBrief304.headers.get("server-timing") || "") && refBrief304.headers.get("x-cache-status") === "REVALIDATED",
+      `${refBrief304.status} iso=${refBrief304.headers.get("x-hub-isolate")}`);
+
+    const refBoard = await worker.fetch(new Request(base + "/ai/board"), ienv);
+    const refBoardBody = await refBoard.text();
+    const refBoardTag = refBoard.headers.get("etag") || "";
+    const refBoard304 = await worker.fetch(new Request(base + "/4ai/board", { headers: { "if-none-match": refBoardTag } }), ienv);
+    check("ISO-4: 기준 /ai/board 200 · /4ai/board 별칭 304 — x-hub-isolate === isolate_id · 노출 5종 · ETag = 본문 재해시 · 304 0B",
+      refBoard.status === 200 && isoHdr(refBoard) && refBoard.headers.get("x-cache-status") === "MISS" && /^"[0-9a-f]{20}"$/.test(refBoardTag) &&
+      (await boardEtagOf(JSON.parse(refBoardBody))) === refBoardTag &&
+      refBoard304.status === 304 && (await refBoard304.text()) === "" && isoHdr(refBoard304) && refBoard304.headers.get("etag") === refBoardTag &&
+      refBoard304.headers.get("x-cache-status") === "REVALIDATED",
+      `iso=${refBoard.headers.get("x-hub-isolate")} tag=${refBoardTag} 304=${refBoard304.status}`);
+
+    const refGlance = await worker.fetch(new Request(base + "/ai/glance"), ienv);
+    const refGlanceBody = await refGlance.text();
+    const refGlanceTag = refGlance.headers.get("etag") || "";
+    const refGlance304 = await worker.fetch(new Request(base + "/4ai/glance", { headers: { "if-none-match": refGlanceTag } }), ienv);
+    check("ISO-5: 기준 /ai/glance 200 · /4ai/glance 별칭 304 — x-hub-isolate === isolate_id · 노출 5종 · ETag W/\"rev\" · 304 0B",
+      refGlance.status === 200 && isoHdr(refGlance) && refGlance.headers.get("x-cache-status") === "MISS" &&
+      refGlanceTag === `W/"${JSON.parse(refGlanceBody).rev}"` &&
+      refGlance304.status === 304 && (await refGlance304.text()) === "" && isoHdr(refGlance304) &&
+      refGlance304.headers.get("etag") === refGlanceTag && refGlance304.headers.get("x-cache-status") === "REVALIDATED",
+      `iso=${refGlance.headers.get("x-hub-isolate")} tag=${refGlanceTag} 304=${refGlance304.status}`);
+
+    // ③ HEAD 200 · 304 (기준 경로)
+    for (const pathIso of ["/ai/brief", "/ai/board", "/ai/glance"]) {
+      const h200 = await worker.fetch(new Request(base + pathIso, { method: "HEAD" }), ienv);
+      const h200Body = await h200.text();
+      const hTag = h200.headers.get("etag") || "";
+      const h304 = await worker.fetch(new Request(base + pathIso, { method: "HEAD", headers: { "if-none-match": hTag } }), ienv);
+      check(`ISO-6: HEAD ${pathIso} 200 · 304 — 빈 본문 · x-hub-isolate === isolate_id · 노출 5종 · 200 miss/MISS · 304 REVALIDATED`,
+        h200.status === 200 && h200Body === "" && isoHdr(h200) && h200.headers.get("x-cache-status") === "MISS" && hTag !== "" &&
+        h304.status === 304 && (await h304.text()) === "" && isoHdr(h304) && h304.headers.get("x-cache-status") === "REVALIDATED",
+        `${h200.status}/${h304.status} iso=${h200.headers.get("x-hub-isolate")}/${h304.headers.get("x-hub-isolate")}`);
+    }
+
+    // ④ 범위 최소 — 다른 PUBLIC_READ 에는 헤더를 붙이지 않는다
+    const stResIso = await worker.fetch(new Request(base + "/status"), ienv);
+    const revResIso = await worker.fetch(new Request(base + "/4ai/glance/rev"), ienv);
+    check("ISO-7: 다른 PUBLIC_READ(/status · /4ai/glance/rev)에는 x-hub-isolate 헤더 없음 — 노출 목록은 5종 문자열 그대로",
+      stResIso.status === 200 && stResIso.headers.get("x-hub-isolate") === null &&
+      stResIso.headers.get("access-control-expose-headers") === EXPOSE_ISO &&
+      revResIso.headers.get("x-hub-isolate") === null && revResIso.headers.get("access-control-expose-headers") === EXPOSE_ISO,
+      `status=${stResIso.status} iso=${stResIso.headers.get("x-hub-isolate")} rev-iso=${revResIso.headers.get("x-hub-isolate")}`);
+
+    // ⑤ 캐시 경로 — MISS · L1 HIT · fast 304 모두 같은 isolate_id · ETag · 본문 무변경
+    setMicroCacheEnabled(true);
+    invalidateMicroCache();
+    resetMicroCacheStats();
+
+    const cBrief0 = await worker.fetch(new Request(base + "/ai/brief"), ienv);
+    const cBrief0Body = await cBrief0.text();
+    const cBriefTag = cBrief0.headers.get("etag") || "";
+    const cBrief1 = await worker.fetch(new Request(base + "/ai/brief"), ienv);
+    const cBrief1Body = await cBrief1.text();
+    const cBrief304 = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": cBriefTag } }), ienv);
+    const cBrief304Body = await cBrief304.text();
+    check("ISO-8: 캐시 경로 /ai/brief — MISS → L1 HIT → fast304 세 응답 모두 x-hub-isolate === isolate_id · 노출 5종 · HIT/REVALIDATED 유지",
+      cBrief0.status === 200 && cBrief0.headers.get("x-cache-status") === "MISS" && isoHdr(cBrief0) &&
+      cBrief1.status === 200 && cBrief1.headers.get("x-cache-status") === "HIT" && isoHdr(cBrief1) &&
+      cBrief304.status === 304 && cBrief304.headers.get("x-cache-status") === "REVALIDATED" && isoHdr(cBrief304),
+      `${cBrief0.headers.get("x-cache-status")}/${cBrief1.headers.get("x-cache-status")}/${cBrief304.status} iso=${cBrief1.headers.get("x-hub-isolate")}`);
+    check("ISO-8: 무변경 회귀 — 캐시 경로 ETag === 캐시 끈 기준 ETag · HIT 본문 === MISS 본문 · 304 0B · hit/revalidated-fast · vary · cache-control 그대로",
+      cBriefTag === refBriefTag && cBrief1.headers.get("etag") === refBriefTag && cBrief1Body === cBrief0Body &&
+      cBrief304Body === "" && cBrief304.headers.get("etag") === refBriefTag && cBrief1.headers.get("vary") === "Accept-Encoding" &&
+      cBrief1.headers.get("cache-control") === "private, no-cache" &&
+      /^hub-etag;desc="hit";dur=\d+$/.test(cBrief1.headers.get("server-timing") || "") &&
+      /^hub-etag;desc="revalidated-fast";dur=\d+$/.test(cBrief304.headers.get("server-timing") || "") &&
+      (await briefEtagOf(JSON.parse(cBrief1Body))) === refBriefTag,
+      `tag=${cBriefTag} ref=${refBriefTag}`);
+
+    const cBoard0 = await worker.fetch(new Request(base + "/ai/board"), ienv);
+    const cBoard0Body = await cBoard0.text();
+    const cBoardTag = cBoard0.headers.get("etag") || "";
+    const cBoard1 = await worker.fetch(new Request(base + "/4ai/board"), ienv);
+    const cBoard1Body = await cBoard1.text();
+    const cBoard304 = await worker.fetch(new Request(base + "/board", { headers: { "if-none-match": cBoardTag } }), ienv);
+    check("ISO-9: 캐시 경로 /ai/board(별칭 /4ai/board · /board) — MISS → HIT → fast304 모두 x-hub-isolate · 노출 5종 · ETag === 기준 ETag · 본문 일치",
+      cBoard0.status === 200 && cBoard0.headers.get("x-cache-status") === "MISS" && isoHdr(cBoard0) &&
+      cBoard1.status === 200 && cBoard1.headers.get("x-cache-status") === "HIT" && isoHdr(cBoard1) && cBoard1Body === cBoard0Body &&
+      cBoard304.status === 304 && (await cBoard304.text()) === "" && isoHdr(cBoard304) && cBoard304.headers.get("etag") === cBoardTag &&
+      cBoardTag === refBoardTag && cBoardTag === (await boardEtagOf(JSON.parse(cBoard1Body))),
+      `tag=${cBoardTag} ref=${refBoardTag} ${cBoard0.headers.get("x-cache-status")}/${cBoard1.headers.get("x-cache-status")}/${cBoard304.status}`);
+
+    const cGl0 = await worker.fetch(new Request(base + "/ai/glance"), ienv);
+    const cGl0Body = await cGl0.text();
+    const cGlTag = cGl0.headers.get("etag") || "";
+    const cGl1 = await worker.fetch(new Request(base + "/4ai/glance"), ienv);
+    const cGl1Body = await cGl1.text();
+    const cGl304 = await worker.fetch(new Request(base + "/ai/glance", { headers: { "if-none-match": cGlTag } }), ienv);
+    check("ISO-10: 캐시 경로 /ai/glance(별칭 /4ai/glance) — MISS → HIT → fast304 모두 x-hub-isolate · 노출 5종 · ETag === 기준 ETag · Cache-Control no-store 유지",
+      cGl0.status === 200 && cGl0.headers.get("x-cache-status") === "MISS" && isoHdr(cGl0) && cGl0.headers.get("cache-control") === "no-store" &&
+      cGl1.status === 200 && cGl1.headers.get("x-cache-status") === "HIT" && isoHdr(cGl1) && cGl1Body === cGl0Body &&
+      cGl1.headers.get("cache-control") === "no-store" &&
+      cGl304.status === 304 && (await cGl304.text()) === "" && isoHdr(cGl304) && cGl304.headers.get("etag") === cGlTag && cGlTag === refGlanceTag,
+      `tag=${cGlTag} ref=${refGlanceTag} ${cGl0.headers.get("x-cache-status")}/${cGl1.headers.get("x-cache-status")}/${cGl304.status}`);
+
+    // ⑥ 캐시(HIT) 위 HEAD 200 · 304
+    const hB200c = await worker.fetch(new Request(base + "/ai/brief", { method: "HEAD" }), ienv);
+    const hB304c = await worker.fetch(new Request(base + "/ai/brief", { method: "HEAD", headers: { "if-none-match": cBriefTag } }), ienv);
+    check("ISO-11: 캐시(HIT) 위 HEAD /ai/brief 200 · 304 — 빈 본문 · x-hub-isolate === isolate_id · 노출 5종",
+      hB200c.status === 200 && (await hB200c.text()) === "" && hB200c.headers.get("x-cache-status") === "HIT" && isoHdr(hB200c) &&
+      hB304c.status === 304 && (await hB304c.text()) === "" && hB304c.headers.get("x-cache-status") === "REVALIDATED" && isoHdr(hB304c),
+      `${hB200c.status}/${hB304c.status} ${hB200c.headers.get("x-cache-status")}/${hB304c.headers.get("x-cache-status")}`);
+
+    // ⑦ PoP 공유 L2 — 다른 isolate(L1 비움)의 l2-hit · l2-revalidated-fast 도 "지금 답한 isolate" 의 같은 id
+    const waitedIso = [];
+    const ctxIso = { waitUntil(p) { waitedIso.push(p); } };
+    setMicroCacheL2(l2Iso);
+    invalidateMicroCache();
+    await sleepIso(5);
+    resetMicroCacheStats();
+    const l2First = await worker.fetch(new Request(base + "/ai/glance"), ienv, ctxIso);        // MISS → L2 put
+    await Promise.all(waitedIso);
+    clearMicroCacheL1();
+    const l2Hit = await worker.fetch(new Request(base + "/ai/glance"), ienv, ctxIso);          // 다른 isolate 의 빈 L1 → L2 HIT
+    const l2Tag = l2Hit.headers.get("etag") || "";
+    clearMicroCacheL1();                                                                      // 다시 다른 isolate — L2 에서 304
+    const l2Hit304 = await worker.fetch(new Request(base + "/ai/glance", { headers: { "if-none-match": l2Tag } }), ienv, ctxIso);
+    check("ISO-12: PoP 공유 L2 — L1 을 비운 뒤 l2-hit · l2-revalidated-fast 도 x-hub-isolate === isolate_id · 노출 5종 · x-cache-status · server-timing 유지",
+      l2First.headers.get("x-cache-status") === "MISS" && isoHdr(l2First) &&
+      l2Hit.status === 200 && l2Hit.headers.get("x-cache-status") === "HIT" && (l2Hit.headers.get("server-timing") || "").includes("l2-hit") && isoHdr(l2Hit) &&
+      l2Hit304.status === 304 && (l2Hit304.headers.get("server-timing") || "").includes("l2-revalidated-fast") && isoHdr(l2Hit304) &&
+      l2Tag === refGlanceTag,
+      `${l2Hit.headers.get("server-timing")} | ${l2Hit304.headers.get("server-timing")} | iso=${l2Hit.headers.get("x-hub-isolate")}`);
   } finally {
     setMicroCacheL2(null);
     setMicroCacheEnabled(false);
