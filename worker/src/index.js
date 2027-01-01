@@ -6517,6 +6517,8 @@ export const WS_MAX_BUFFERED_BYTES = 262144;   // 256 KiB
 // 2027-01-01 (PR #103): WS 팬아웃(라이브 이벤트를 연결된 소켓에 미는 루프) 처리 지연 관측 — 고정 64칸 링 버퍼.
 //  · 0 저장소 쓰기 · 새 타이머 0 · 메모리 상한 고정(64개 표본). p50/p95/max 는 정렬 사본에서 nearest-rank 로 뽑는다.
 export const WS_FANOUT_SAMPLE_CAP = 64;
+// 2027-01-01 (PR #114): 실시간 liveness — 인메모리 슬롯별 마지막 수신(wsInboundAt) 상한. 넘치면 가장 오래 안 온 슬롯부터 버린다.
+export const WS_INBOUND_MAX_SLOTS = 128;
 // 2026-12-31 (PR #95): HELLO 능력 협상 — wake hello 프레임의 capabilities 목록(하위 호환: 클라이언트는 모르는 값을 무시하면 된다).
 export const WS_CAPABILITIES = ["ack", "sync", "gap_first", "tombstone", "debounce", "idempotency", "backpressure_4409"];
 // 2027-01-01 (PR #106): Per-Socket Topic Subscription Multiplexing (asynclucas/tv-time + partysub 패턴).
@@ -7166,10 +7168,15 @@ export class FleetEventHub {
     this.wsErrorsTotal = 0;            // 2027-01-01 (PR #101): webSocketError 호출 누적 횟수(ws_errors_total)
     this.wsLastError = null;           // 2027-01-01 (PR #101): 마지막 webSocketError 메시지(scrubText · 공백 정리 · 120자 캡 · ws_last_error)
     this.wsLastErrorSlot = null;       // 2027-01-01 (PR #101): 마지막 webSocketError 가 난 소켓 슬롯(24자 캡 · ws_last_error_slot)
+    // 2027-01-01 (PR #114): 실시간 liveness 정밀화 — auto-response 등록 여부 · 직전 팬아웃 1건 ms · 슬롯별 마지막 수신(인메모리).
+    this.wsAutoResponseEnabled = false; // 이번 인스턴스에서 setWebSocketAutoResponse("ping"→"pong") 를 실제로 등록했는지(ws_auto_response_enabled)
+    this.wsLastFanoutMs = null;        // 마지막으로 받아들인 팬아웃 표본 1건(ms · 소수 둘째 자리 · 없으면 null · ws_fanout_ms_last)
+    this.wsInboundAt = new Map();      // slot → 마지막 수신(webSocketMessage) epoch ms — 인스턴스 메모리(hibernation 뒤엔 비고 첨부·auto-pong 이 메운다)
     this.loadPromise = null;           // 2026-12-30: ensureLoaded() singleflight 공유 Promise
     try {
       if (typeof WebSocketRequestResponsePair !== "undefined" && state && typeof state.setWebSocketAutoResponse === "function") {
         state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+        this.wsAutoResponseEnabled = true;
       }
     } catch (_) { /* 자동 응답이 없으면 webSocketMessage 가 pong 한다 */ }
   }
@@ -7236,6 +7243,8 @@ export class FleetEventHub {
         const ws = this.wsSocketInfo();
         const alarmAt = await this.outboxAlarmAt();
         const fanoutStats = this.fanoutLatencyStats();
+        // 2027-01-01 (PR #114): auto-pong 나이 맵은 한 번만 만들어 ws_last_activity_age_s 와 함께 쓴다(플랫폼 조회 횟수 기존과 동일).
+        const pongAges = this.wsLastPongAges(ws);
         // 2026-12-30 (PR #92): 영속 nonce 저장소는 필요할 때 한 번 읽어 실제 살아 있는 건수를 보여 준다.
         let durableNonces = 0;
         try { const ns = this.durableNonceStore(); await ns.load(); durableNonces = ns.count(Date.now()); } catch (_) { durableNonces = 0; }
@@ -7249,7 +7258,9 @@ export class FleetEventHub {
           ws_close_persisted: this.wsCloseLoaded === true && !this.wsCloseDirty,
           ws_close_flushes: this.wsCloseFlushCount || 0,
           ws_attachment_errors: this.wsAttachmentErrors || 0,
-          ws_last_pong_age_s: this.wsLastPongAges(ws),
+          ws_auto_response_enabled: this.wsAutoResponseEnabled === true,
+          ws_last_pong_age_s: pongAges,
+          ws_last_activity_age_s: this.wsLastActivityAges(ws, pongAges),
           ws_alarm_total: this.wsAlarmTotal || 0,
           ws_alarm_retries: this.wsAlarmRetries || 0,
           ws_alarm_last_retry_count: this.wsAlarmLastRetryCount || 0,
@@ -7280,6 +7291,7 @@ export class FleetEventHub {
           ws_fanout_ms_p50: fanoutStats.ws_fanout_ms_p50,
           ws_fanout_ms_p95: fanoutStats.ws_fanout_ms_p95,
           ws_fanout_ms_max: fanoutStats.ws_fanout_ms_max,
+          ws_fanout_ms_last: fanoutStats.ws_fanout_ms_last,
           ws_fanout_serialized: this.wsFanoutSerialized || 0,
           ws_topic_filtered: this.wsTopicFiltered || 0,
           ws_rate_limited: this.rateLimited || 0,
@@ -7934,6 +7946,7 @@ export class FleetEventHub {
     else this.wsFanoutSamples[this.wsFanoutIdx] = v;
     this.wsFanoutIdx = (this.wsFanoutIdx + 1) % WS_FANOUT_SAMPLE_CAP;
     this.wsFanoutTotal = (this.wsFanoutTotal || 0) + 1;
+    this.wsLastFanoutMs = v;   // 2027-01-01 (PR #114): 직전 1건 스파이크를 p50/p95/max 와 함께 바로 본다(ws_fanout_ms_last)
     return true;
   }
 
@@ -7944,9 +7957,11 @@ export class FleetEventHub {
     const src = Array.isArray(this.wsFanoutSamples) ? this.wsFanoutSamples : [];
     const s = src.filter((x) => typeof x === "number" && Number.isFinite(x)).slice().sort((a, b) => a - b);
     const len = s.length;
-    if (!len) return { ws_fanout_samples: 0, ws_fanout_total: total, ws_fanout_ms_p50: null, ws_fanout_ms_p95: null, ws_fanout_ms_max: null };
+    // 2027-01-01 (PR #114): ws_fanout_ms_last — 마지막으로 받아들인 표본 1건(없으면 null). p50/p95/max 는 그대로.
+    const last = (typeof this.wsLastFanoutMs === "number" && Number.isFinite(this.wsLastFanoutMs)) ? this.wsLastFanoutMs : null;
+    if (!len) return { ws_fanout_samples: 0, ws_fanout_total: total, ws_fanout_ms_p50: null, ws_fanout_ms_p95: null, ws_fanout_ms_max: null, ws_fanout_ms_last: last };
     const pick = (q) => s[Math.min(len - 1, Math.max(0, Math.ceil(q * len) - 1))];
-    return { ws_fanout_samples: len, ws_fanout_total: total, ws_fanout_ms_p50: pick(0.5), ws_fanout_ms_p95: pick(0.95), ws_fanout_ms_max: s[len - 1] };
+    return { ws_fanout_samples: len, ws_fanout_total: total, ws_fanout_ms_p50: pick(0.5), ws_fanout_ms_p95: pick(0.95), ws_fanout_ms_max: s[len - 1], ws_fanout_ms_last: last };
   }
 
   // 2027-01-01 (PR #99): serializeAttachment 안전 가드 — Cloudflare DO 첨부는 직렬화 16,384바이트 초과·런타임 오류 시
@@ -7982,6 +7997,59 @@ export class FleetEventHub {
       } catch (_) { /* 이 소켓은 건너뜀 */ }
     }
     return out;
+  }
+
+  // 2027-01-01 (PR #114): 슬롯별 마지막 활동 경과 초(소수 1자리) — 살아 있는 슬롯 소켓(wake·full 모두)을 빠짐없이 담는다.
+  //  재료(추가 저장소 쓰기 0 · 새 타이머 0): ① pongAges 의 edge auto-pong 경과(wake 소켓 · wsLastPongAges 가 이미 조회)
+  //  ② 첨부의 기존 시각(since ms · hello · ackedAt · syncedAt 초) ③ 이번 인스턴스가 직접 받은 webSocketMessage 시각(wsInboundAt).
+  //  가장 최근 시각 하나를 골라 (now - 최근) 초, 소수 1자리(음수는 0 클램프). 시각 재료가 하나도 없는 슬롯만 뺀다.
+  wsLastActivityAges(wsList, pongAges) {
+    const out = {};
+    const now = Date.now();
+    const pongs = pongAges && typeof pongAges === "object" ? pongAges : {};
+    const mem = this.wsInboundAt instanceof Map ? this.wsInboundAt : null;
+    const toMs = (v) => {
+      const n = Number(v);
+      if (!Number.isFinite(n) || n <= 0) return 0;
+      return n < 1e12 ? n * 1000 : n;   // epoch 초 / 밀리초 모두 허용(since 는 ms · hello/ackedAt/syncedAt 은 초)
+    };
+    for (const x of (wsList || [])) {
+      if (!x || !x.ws) continue;
+      const slot = typeof x.label === "string" ? x.label : "";
+      if (!slot) continue;
+      let lastMs = 0;
+      const pa = pongs[slot];
+      if (typeof pa === "number" && Number.isFinite(pa) && pa >= 0) lastMs = Math.max(lastMs, now - pa * 1000);
+      let a = null;
+      try { a = typeof x.ws.deserializeAttachment === "function" ? x.ws.deserializeAttachment() : null; } catch (_) { a = null; }
+      if (a && typeof a === "object") {
+        for (const v of [a.since, a.hello, a.ackedAt, a.syncedAt]) {
+          const ms = toMs(v);
+          if (ms > lastMs) lastMs = ms;
+        }
+      }
+      if (mem) { const m = Number(mem.get(slot)); if (Number.isFinite(m) && m > lastMs) lastMs = m; }
+      if (!lastMs) continue;
+      out[slot] = Math.max(0, Math.round((now - lastMs) / 100) / 10);
+    }
+    return out;
+  }
+
+  // 2027-01-01 (PR #114): 슬롯별 마지막 수신 시각(인메모리 · 저장소 쓰기 0) — webSocketMessage · wsConnect 가 부른다.
+  //  슬롯이 비었거나 잘못된 값은 조용히 무시하고, 상한(WS_INBOUND_MAX_SLOTS)을 넘으면 가장 오래된 슬롯부터 버린다.
+  noteWsInbound(att, nowMs) {
+    try {
+      const slot = att && typeof att.slot === "string" ? att.slot : "";
+      if (!slot) return;
+      if (!(this.wsInboundAt instanceof Map)) this.wsInboundAt = new Map();
+      const t = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+      if (this.wsInboundAt.has(slot)) this.wsInboundAt.delete(slot);   // 최신으로 올린다(FIFO 순서 갱신)
+      this.wsInboundAt.set(slot, t);
+      while (this.wsInboundAt.size > WS_INBOUND_MAX_SLOTS) {
+        const oldest = this.wsInboundAt.keys().next().value;
+        this.wsInboundAt.delete(oldest);
+      }
+    } catch (_) { /* 관측 실패는 메시지 처리를 막지 않는다 */ }
   }
 
   // superseded 소켓 톰스톤(2026-12-31 · PR #94) — close(1012) 전에 첨부의 슬롯 소유권을 즉시 지운다.
@@ -8049,6 +8117,7 @@ export class FleetEventHub {
     // 2027-01-01 (PR #106): ?topics=board,node — 없거나 비어 있으면 ["*"](전부 · 예전과 같은 첨부 + topics 한 칸).
     att.topics = wsTopicsFromQuery(url.searchParams.get("topics"));
     this.safeSerializeAttachment(server, att);
+    this.noteWsInbound(att, Date.now());   // PR #114: 연결 시각도 마지막 활동의 기준(since 와 같은 값)
     try {
       if (hello) server.send(wake ? wakeHello(hello, this.n || null, this.wsEpoch) : `event: hello\ndata: ${hello}\n\n`);
       // 2027-01-01 (PR #106): last_id 메꾸기도 토픽을 따른다(기본 ["*"] 소켓은 예전과 100% 같다).
@@ -8312,9 +8381,11 @@ export class FleetEventHub {
     if (typeof message !== "string") return;
     // 2026-12-31 (PR #94): superseded 톰스톤 소켓(또는 CLOSING/CLOSED)의 늦은 메시지는 전부 버린다 —
     //  ack 이 ev:ack:<slot> 을 덮어쓰거나 sync 가 replay 를 다시 트리거할 수 없다.
-    try { const t = ws.deserializeAttachment(); if (t && t.replaced === true) return; } catch (_) { /* 첨부 없음 */ }
+    let t0 = null;
+    try { t0 = ws.deserializeAttachment(); if (t0 && t0.replaced === true) return; } catch (_) { /* 첨부 없음 */ }
     if (typeof ws.readyState === "number" && ws.readyState >= 2) return;
     if (wsFrameTooLarge(message)) return;   // 2026-12-30 R7 — 32 KiB 초과 클라이언트 프레임은 JSON.parse 전에 조용히 버린다
+    this.noteWsInbound(t0, Date.now());   // PR #114: 슬롯별 마지막 수신(인메모리) — 관측만 하고 동작은 그대로
     if (message === "ping") { try { ws.send("pong"); } catch (_) { /* 닫힘 */ } return; }
     let m = null;
     try { m = JSON.parse(message); } catch (_) { return; }
@@ -8326,6 +8397,7 @@ export class FleetEventHub {
       if (slot) a.slot = slot;
       a.hello = nowSec();
       this.safeSerializeAttachment(ws, a);
+      this.noteWsInbound(a, Date.now());   // PR #114: hello 로 슬롯이 정해진 경우도 메모리에 남긴다
       return;
     }
     if (m.type === "mode" || m.type === "wake") {

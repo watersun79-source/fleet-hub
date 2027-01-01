@@ -7,7 +7,7 @@ import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelo
   WS_MAX_FRAME_CHARS, WS_MAX_RELAY_FRAME_CHARS, wsFrameTooLarge, wsSendableCloseCode, safeClosePeer,
   boardEtagOf, briefEtagOf, hmacKidOf, parseHmacSig,
   validateHlc, hlcCompare, hlcMerge, canonicalJson, sha256HexSync, MAX_HLC_FUTURE_SKEW_MS, WS_BACKPRESSURE_HIGH_WATER,
-  WS_BACKPRESSURE_CLOSE_WATER, WS_CAPABILITIES, WS_MAX_BUFFERED_BYTES, WS_FANOUT_SAMPLE_CAP,
+  WS_BACKPRESSURE_CLOSE_WATER, WS_CAPABILITIES, WS_MAX_BUFFERED_BYTES, WS_FANOUT_SAMPLE_CAP, WS_INBOUND_MAX_SLOTS,
   tokenBucketTake, EVENTS_RATE_PER_SEC, EVENTS_RATE_BURST, EVENTS_RECENT_TTL_MS,
   createDurableNonceStore, DURABLE_NONCE_MAX, DURABLE_NONCE_KEY,
   MAX_WS_TOPICS, normalizeWsTopic, parseWsTopics, wsTopicsFromQuery, topicMatches, eventKindOf, socketTopicsAllow,
@@ -7770,6 +7770,168 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     globalThis.Response = RealResponseL;
     if (hadPairL) globalThis.WebSocketPair = RealPairL; else delete globalThis.WebSocketPair;
   }
+}
+
+// 16-WRL) 2027-01-01 (PR #114) — 실시간 liveness·fanout 정밀화
+//   ws_auto_response_enabled · ws_last_activity_age_s(모든 슬롯) · ws_fanout_ms_last
+{
+  class WsFakeW {
+    constructor(att, opts = {}) {
+      this.att = att || null; this.sent = []; this.closed = false; this.readyState = opts.readyState ?? 1; this.closeCalls = []; this.tags = null;
+    }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att ? JSON.parse(JSON.stringify(this.att)) : null; }
+    send(s) { if (this.closed || this.readyState !== 1) throw new Error("closed"); this.sent.push(s); }
+    close(...args) { this.closed = true; this.closeCalls.push(args); this.readyState = 2; }
+  }
+  function wsStateW(opts = {}) {
+    const m = new Map(); const sockets = [];
+    const st = { _m: m, _sockets: sockets, _puts: 0, _pong: new Map(), _pongCalls: 0, _auto: null, _autoCalls: 0,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { st._puts++; m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+        async getAlarm() { return null; },
+        async setAlarm() {},
+        async deleteAlarm() {},
+      },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); },
+      getWebSockets() { return sockets.slice(); },
+      setWebSocketAutoResponse(p) { st._auto = p; st._autoCalls++; if (opts.autoThrow) throw new Error("auto_boom"); },
+      waitUntil() {},
+    };
+    if (opts.pongApi !== false) st.getWebSocketAutoResponseTimestamp = function (ws) { st._pongCalls++; return st._pong.has(ws) ? st._pong.get(ws) : null; };
+    return st;
+  }
+  const statsW = async (hub) => (await hub.fetch(new Request("https://events/stats"))).json();
+
+  // WRL-0) 상수 · 새 허브 기본 /stats — ws_auto_response_enabled false · ws_last_activity_age_s {} · ws_fanout_ms_last null · 저장소 쓰기 0
+  check("WRL: WS_INBOUND_MAX_SLOTS = 128", WS_INBOUND_MAX_SLOTS === 128, String(WS_INBOUND_MAX_SLOTS));
+  const stW0 = wsStateW();
+  const hubW0 = new FleetEventHub(stW0, { EVENTS_PING_MS: "60000" });
+  const sjW0 = await statsW(hubW0);
+  check("WRL: 기본 /stats — ws_auto_response_enabled false · ws_last_activity_age_s {} · ws_fanout_ms_last null · ws_last_pong_age_s {} · 기존 필드 유지 · 저장소 쓰기 0",
+    sjW0.ws_auto_response_enabled === false && sjW0.ws_last_activity_age_s && typeof sjW0.ws_last_activity_age_s === "object" &&
+    Object.keys(sjW0.ws_last_activity_age_s).length === 0 && sjW0.ws_fanout_ms_last === null &&
+    sjW0.ws_last_pong_age_s && Object.keys(sjW0.ws_last_pong_age_s).length === 0 &&
+    typeof sjW0.ws_clients === "number" && typeof sjW0.ws_unsynced === "number" && typeof sjW0.ws_errors_total === "number" && stW0._m.size === 0,
+    JSON.stringify({ a: sjW0.ws_auto_response_enabled, l: sjW0.ws_last_activity_age_s, f: sjW0.ws_fanout_ms_last, w: stW0._m.size }));
+
+  // WRL-1) ws_auto_response_enabled — 생성자에서 setWebSocketAutoResponse("ping","pong") 를 실제로 등록했을 때만 true · throw/미정의 false
+  const hadPairW = Object.prototype.hasOwnProperty.call(globalThis, "WebSocketRequestResponsePair");
+  const RealPairW = globalThis.WebSocketRequestResponsePair;
+  try {
+    globalThis.WebSocketRequestResponsePair = class { constructor(req, res) { this.request = req; this.response = res; } };
+    const stWE = wsStateW();
+    const hubWE = new FleetEventHub(stWE, { EVENTS_PING_MS: "60000" });
+    const sjWE = await statsW(hubWE);
+    const testOk = stWE._autoCalls === 1 && stWE._auto && stWE._auto.request === "ping" && stWE._auto.response === "pong" &&
+      hubWE.wsAutoResponseEnabled === true && sjWE.ws_auto_response_enabled === true;
+    const stWT = wsStateW({ autoThrow: true });
+    const hubWT = new FleetEventHub(stWT, { EVENTS_PING_MS: "60000" });
+    const sjWT = await statsW(hubWT);
+    const throwOk = hubWT.wsAutoResponseEnabled === false && sjWT.ws_auto_response_enabled === false && stWT._autoCalls === 1;
+    delete globalThis.WebSocketRequestResponsePair;
+    const stWU = wsStateW();
+    const hubWU = new FleetEventHub(stWU, { EVENTS_PING_MS: "60000" });
+    const sjWU = await statsW(hubWU);
+    const undefOk = hubWU.wsAutoResponseEnabled === false && sjWU.ws_auto_response_enabled === false && stWU._autoCalls === 0;
+    check("WRL: ws_auto_response_enabled — pair 등록 성공 시 true(ping→pong 1회 등록) · setWebSocketAutoResponse throw 시 false · pair 미정의 시 false(등록 시도 0)",
+      testOk && throwOk && undefOk, JSON.stringify({ testOk, throwOk, undefOk, auto: stWE._auto && [stWE._auto.request, stWE._auto.response] }));
+  } finally {
+    if (hadPairW) globalThis.WebSocketRequestResponsePair = RealPairW; else delete globalThis.WebSocketRequestResponsePair;
+  }
+
+  // WRL-2) ws_fanout_ms_last — 직전 표본 1건(소수 둘째 자리) · 거절값은 last 불변 · 80개 뒤 80 · p50/p95/max 그대로
+  const hubWF = new FleetEventHub(wsStateW(), { EVENTS_PING_MS: "60000" });
+  hubWF.recordFanoutMs(0.5);
+  const sjWF1 = await statsW(hubWF);
+  hubWF.recordFanoutMs(3.14159);
+  const rejWF = hubWF.recordFanoutMs(-5) === false && hubWF.recordFanoutMs(NaN) === false && hubWF.recordFanoutMs(Infinity) === false &&
+    hubWF.recordFanoutMs("12") === false && hubWF.recordFanoutMs(null) === false;
+  const sjWF2 = await statsW(hubWF);
+  hubWF.recordFanoutMs(2);
+  const sjWF3 = await statsW(hubWF);
+  for (let i = 1; i <= 80; i++) hubWF.recordFanoutMs(i);
+  const sjWF4 = await statsW(hubWF);
+  check("WRL: ws_fanout_ms_last — 0.5 → 3.14159 기록 뒤 3.14 · 거절값(-5·NaN·Infinity·\"12\"·null)은 last 불변(3.14) · 2 기록 → 2 · 1..80 뒤 80(p50 48 · p95 77 · max 80 그대로)",
+    sjWF1.ws_fanout_ms_last === 0.5 && sjWF2.ws_fanout_ms_last === 3.14 && rejWF && sjWF3.ws_fanout_ms_last === 2 &&
+    sjWF4.ws_fanout_ms_last === 80 && sjWF4.ws_fanout_samples === 64 && sjWF4.ws_fanout_total === 83 &&
+    sjWF4.ws_fanout_ms_p50 === 48 && sjWF4.ws_fanout_ms_p95 === 77 && sjWF4.ws_fanout_ms_max === 80,
+    JSON.stringify({ a: sjWF1.ws_fanout_ms_last, b: sjWF2.ws_fanout_ms_last, c: sjWF3.ws_fanout_ms_last, d: sjWF4.ws_fanout_ms_last, p50: sjWF4.ws_fanout_ms_p50, n: sjWF4.ws_fanout_total }));
+
+  // WRL-3) ws_last_activity_age_s — 모든 살아 있는 슬롯 소켓(빠짐없이) · auto-pong + 첨부(since·hello·ackedAt·syncedAt) 조합 · 조회 과금 없음
+  const stW3 = wsStateW();
+  const hubW3 = new FleetEventHub(stW3, { EVENTS_PING_MS: "60000" });
+  const nowW3 = Date.now();
+  const wNoPong = new WsFakeW({ slot: "wrl-wake-nopong", since: nowW3 - 60000, wake: true });          // muse-vm 형: ping 없음→auto-pong null
+  const wPong = new WsFakeW({ slot: "wrl-wake-pong", since: nowW3 - 120000, wake: true });
+  const wFull = new WsFakeW({ slot: "wrl-full", since: nowW3 - 30000, wake: false });
+  const wAck = new WsFakeW({ slot: "wrl-ack", since: nowW3 - 500000, wake: true, ackedAt: Math.floor((nowW3 - 4000) / 1000) });
+  const wHello = new WsFakeW({ slot: "wrl-hello", since: nowW3 - 900000, hello: Math.floor((nowW3 - 20000) / 1000), syncedAt: Math.floor((nowW3 - 60000) / 1000) });
+  const wFuture = new WsFakeW({ slot: "wrl-future", since: nowW3 + 5000 });
+  const wAnon = new WsFakeW({ slot: "", since: nowW3 - 100, wake: true });
+  const wTomb = new WsFakeW({ slot: "wrl-dead", since: nowW3 - 100, wake: true, replaced: true });
+  const wClosing = new WsFakeW({ slot: "wrl-closing", since: nowW3 - 100, wake: true }, { readyState: 2 });
+  for (const w of [wNoPong, wPong, wFull, wAck, wHello, wFuture, wAnon, wTomb, wClosing]) stW3.acceptWebSocket(w, [w.att.slot]);
+  stW3._pong.set(wNoPong, null);
+  stW3._pong.set(wPong, new Date(nowW3 - 12000));
+  stW3._pong.set(wAck, null);
+  stW3._pong.set(wAnon, new Date(nowW3 - 1000));
+  stW3._pong.set(wTomb, new Date(nowW3 - 1000));
+  stW3._pong.set(wClosing, new Date(nowW3 - 1000));
+  const putsBeforeW3 = stW3._puts;
+  const sjW3 = await statsW(hubW3);
+  const actW3 = sjW3.ws_last_activity_age_s || {};
+  const actKeysW3 = Object.keys(actW3).sort();
+  const near = (v, lo, hi) => typeof v === "number" && v >= lo && v <= hi;
+  const rounded1 = (v) => typeof v === "number" && v === Math.round(v * 10) / 10;
+  check("WRL: ws_last_activity_age_s — 살아 있는 슬롯 6개 전부(auto-pong 없는 wake(wrl-wake-nopong)도 since 로 ≈60s) · pong 12s · full 30s · ackedAt ≈4s · hello/syncedAt 중 최신 ≈20s · 미래 시각 0 클램프 · 익명·톰스톤·CLOSING 제외",
+    JSON.stringify(actKeysW3) === JSON.stringify(["wrl-ack", "wrl-full", "wrl-future", "wrl-hello", "wrl-wake-nopong", "wrl-wake-pong"]) &&
+    near(actW3["wrl-wake-nopong"], 59, 61.5) && near(actW3["wrl-wake-pong"], 11, 13.5) && near(actW3["wrl-full"], 29, 31.5) &&
+    near(actW3["wrl-ack"], 3.5, 5.5) && near(actW3["wrl-hello"], 19, 21.5) && actW3["wrl-future"] === 0 &&
+    Object.values(actW3).every(rounded1) && actW3["wrl-dead"] === undefined && actW3["wrl-closing"] === undefined &&
+    !Object.prototype.hasOwnProperty.call(actW3, ""),
+    JSON.stringify({ keys: actKeysW3, act: actW3 }));
+  const pongW3 = sjW3.ws_last_pong_age_s || {};
+  check("WRL: 기존 ws_last_pong_age_s 계약 그대로 — auto-pong 타임스탬프가 있는 wake 소켓 wrl-wake-pong 하나만 ≈12s · 플랫폼 timestamp 조회는 wake·슬롯 살아있는 3개(nopong·pong·ack)만 · storage.put 0",
+    JSON.stringify(Object.keys(pongW3)) === JSON.stringify(["wrl-wake-pong"]) && near(pongW3["wrl-wake-pong"], 11, 13.5) &&
+    stW3._pongCalls === 3 && stW3._puts === putsBeforeW3 && sjW3.ws_clients === 7 && sjW3.ws_wake === 4 && sjW3.ws_unsynced === 0,
+    JSON.stringify({ pong: pongW3, calls: stW3._pongCalls, puts: stW3._puts - putsBeforeW3, c: sjW3.ws_clients, wk: sjW3.ws_wake }));
+
+  // WRL-4) 인메모리 마지막 수신(wsInboundAt) — hibernation 전 같은 인스턴스에서 webSocketMessage 가 들어오면 그 슬롯 활동이 지금으로 · ping→pong 그대로 · FIFO 상한 128
+  const stW4 = wsStateW();
+  const hubW4 = new FleetEventHub(stW4, { EVENTS_PING_MS: "60000" });
+  const wMem = new WsFakeW({ slot: "wrl-mem", since: Date.now() - 3600000, wake: true });
+  stW4.acceptWebSocket(wMem, ["wrl-mem"]);
+  const beforeW4 = (await statsW(hubW4)).ws_last_activity_age_s || {};
+  await hubW4.webSocketMessage(wMem, "ping");
+  const sjW4 = await statsW(hubW4);
+  const afterW4 = sjW4.ws_last_activity_age_s || {};
+  check("WRL: 인메모리 수신 — 메시지 전 since 1시간 ≈3600s → ping 수신 뒤 ≈0s · pong 응답 그대로 · ws_last_pong_age_s 는 여전히 {}(플랫폼 timestamp 없음)",
+    near(beforeW4["wrl-mem"], 3599, 3601.5) && near(afterW4["wrl-mem"], 0, 1.5) && wMem.sent.length === 1 && wMem.sent[0] === "pong" &&
+    Object.keys(sjW4.ws_last_pong_age_s || {}).length === 0,
+    JSON.stringify({ before: beforeW4, after: afterW4, sent: wMem.sent }));
+  for (let i = 0; i < 130; i++) hubW4.noteWsInbound({ slot: "cap-" + i }, 1000 + i);
+  hubW4.noteWsInbound(null, 1); hubW4.noteWsInbound({ slot: "" }, 1); hubW4.noteWsInbound({ slot: 7 }, 1);
+  check("WRL: wsInboundAt FIFO 상한 128 — 130개 넣으면 size 128 · 오래된 cap-0·cap-1 버림 · cap-129 남음 · 빈/비문자 슬롯 무시",
+    hubW4.wsInboundAt.size === 128 && !hubW4.wsInboundAt.has("cap-0") && !hubW4.wsInboundAt.has("cap-1") &&
+    hubW4.wsInboundAt.has("cap-129") && hubW4.wsInboundAt.get("cap-129") === 1129,
+    JSON.stringify({ size: hubW4.wsInboundAt.size, has0: hubW4.wsInboundAt.has("cap-0"), has129: hubW4.wsInboundAt.has("cap-129") }));
+
+  // WRL-5) 워커 경유 GET /ai/events?stats=1 → 새 필드(ws_auto_response_enabled · ws_last_activity_age_s · ws_fanout_ms_last) + 기존 필드 유지
+  const wenvW = { FLEET_KV: makeKV(), EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hubW3.fetch(new Request(i, init)) }) } };
+  const wresW = await worker.fetch(new Request(base + "/ai/events?stats=1"), wenvW);
+  const wjW = await wresW.json();
+  check("WRL: 워커 경유 GET /ai/events?stats=1 → ws_auto_response_enabled(boolean) · ws_last_activity_age_s(6슬롯) · ws_fanout_ms_last(null) · ws_last_pong_age_s · ws_unsynced · ws_errors_total · ws_fanout_ms_p50/p95/max 유지",
+    wresW.status === 200 && wjW.ok === true && wjW.ws_auto_response_enabled === false &&
+    wjW.ws_last_activity_age_s && typeof wjW.ws_last_activity_age_s["wrl-wake-nopong"] === "number" &&
+    typeof wjW.ws_last_activity_age_s["wrl-wake-pong"] === "number" && typeof wjW.ws_last_activity_age_s["wrl-full"] === "number" &&
+    wjW.ws_fanout_ms_last === null && wjW.ws_last_pong_age_s && typeof wjW.ws_last_pong_age_s["wrl-wake-pong"] === "number" &&
+    typeof wjW.ws_unsynced === "number" && typeof wjW.ws_errors_total === "number" && wjW.ws_fanout_ms_p50 === null &&
+    wjW.ws_fanout_ms_max === null && typeof wjW.ws_clients === "number" && typeof wjW.ws_close_total === "number",
+    JSON.stringify({ st: wresW.status, a: wjW.ws_auto_response_enabled, l: wjW.ws_last_activity_age_s, f: wjW.ws_fanout_ms_last }).slice(0, 400));
 }
 
 // 16-BCL) 2027-01-01 (PR #104) — 보드 claim 배타성 · doing Lease TTL(lease_until · lease_expired) · 409 already_claimed · 만료 뒤 인수
