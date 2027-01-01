@@ -7261,6 +7261,121 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     JSON.stringify({ st: wresA.status, e: wjA.ws_attachment_errors, p: wjA.ws_last_pong_age_s, t: wjA.ws_close_total }).slice(0, 400));
 }
 
+// 16-WAL) 2027-01-01 (PR #100) — FleetEventHub alarm(alarmInfo) 재시도 관측
+//   ws_alarm_total · ws_alarm_retries · ws_alarm_last_retry_count · ws_alarm_last_error — 정상·재시도·오류 캡·/stats 노출
+{
+  function wsStateAL() {
+    const m = new Map();
+    const st = { _m: m, _alarm: null, _setCalls: 0, _delCalls: 0, _puts: 0,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { st._puts++; m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+        async getAlarm() { return st._alarm; },
+        async setAlarm(ts) { st._setCalls++; st._alarm = ts; },
+        async deleteAlarm() { st._delCalls++; st._alarm = null; },
+      },
+      getWebSockets() { return []; },
+      setWebSocketAutoResponse() {}, waitUntil() {} };
+    return st;
+  }
+  const statsAL = async (hub) => (await hub.fetch(new Request("https://events/stats"))).json();
+  const aenvAL = { EVENTS_OUTBOX_MAX: "8", EVENTS_OUTBOX_MAX_ATTEMPTS: "3", EVENTS_OUTBOX_ALARM_MS: "40",
+    EVENTS_OUTBOX_ALARM_MAX_MS: "100000", EVENTS_OUTBOX_DEADMAN_MS: "60" };
+
+  // WAL-0) 기본 stats — 네 필드 초기값 · 기존 필드 유지
+  const stAL0 = wsStateAL();
+  const hubAL0 = new FleetEventHub(stAL0, aenvAL);
+  const sjAL0 = await statsAL(hubAL0);
+  check("WAL: 기본 /stats — ws_alarm_total 0 · ws_alarm_retries 0 · ws_alarm_last_retry_count 0 · ws_alarm_last_error null · 기존 필드 유지",
+    sjAL0.ws_alarm_total === 0 && sjAL0.ws_alarm_retries === 0 && sjAL0.ws_alarm_last_retry_count === 0 && sjAL0.ws_alarm_last_error === null &&
+    typeof sjAL0.ws_close_total === "number" && typeof sjAL0.ws_attachment_errors === "number" && typeof sjAL0.ws_clients === "number",
+    JSON.stringify({ t: sjAL0.ws_alarm_total, r: sjAL0.ws_alarm_retries, lr: sjAL0.ws_alarm_last_retry_count, le: sjAL0.ws_alarm_last_error }));
+
+  // WAL-1) 정상 alarm() (인자 없음 · outbox 0) → total 1 · retries 0 · last_retry_count 0 · error null · 기존 반환(cleared) 그대로 · storage.put 0
+  const putsAL1 = stAL0._puts;
+  const resAL1 = await hubAL0.alarm();
+  const sjAL1 = await statsAL(hubAL0);
+  check("WAL: 정상 alarm() — total 1 · retries 0 · last_retry_count 0 · error null · action cleared · storage.put 0",
+    resAL1 && resAL1.ok === true && resAL1.action === "cleared" && resAL1.pending === 0 &&
+    sjAL1.ws_alarm_total === 1 && sjAL1.ws_alarm_retries === 0 && sjAL1.ws_alarm_last_retry_count === 0 && sjAL1.ws_alarm_last_error === null &&
+    stAL0._puts === putsAL1,
+    JSON.stringify({ res: resAL1, t: sjAL1.ws_alarm_total, r: sjAL1.ws_alarm_retries, lr: sjAL1.ws_alarm_last_retry_count, le: sjAL1.ws_alarm_last_error, puts: stAL0._puts - putsAL1 }));
+
+  // WAL-2) 재시도 alarm({ isRetry: true, retryCount: 2 }) → total 2 · retries 1 · last 2 · 동작(cleared) 그대로
+  const resAL2 = await hubAL0.alarm({ isRetry: true, retryCount: 2 });
+  const sjAL2 = await statsAL(hubAL0);
+  check("WAL: 재시도 alarm({isRetry:true, retryCount:2}) → total 2 · retries 1 · last_retry_count 2 · error null · 동작(cleared) 그대로",
+    resAL2 && resAL2.action === "cleared" && sjAL2.ws_alarm_total === 2 && sjAL2.ws_alarm_retries === 1 &&
+    sjAL2.ws_alarm_last_retry_count === 2 && sjAL2.ws_alarm_last_error === null,
+    JSON.stringify({ res: resAL2, t: sjAL2.ws_alarm_total, r: sjAL2.ws_alarm_retries, lr: sjAL2.ws_alarm_last_retry_count }));
+  await hubAL0.alarm({ isRetry: false, retryCount: 0 });
+  const sjAL3 = await statsAL(hubAL0);
+  check("WAL: 이어서 정상 alarm({isRetry:false, retryCount:0}) → total 3 · retries 1 그대로 · last_retry_count 0 · error null 유지",
+    sjAL3.ws_alarm_total === 3 && sjAL3.ws_alarm_retries === 1 && sjAL3.ws_alarm_last_retry_count === 0 && sjAL3.ws_alarm_last_error === null,
+    JSON.stringify({ t: sjAL3.ws_alarm_total, r: sjAL3.ws_alarm_retries, lr: sjAL3.ws_alarm_last_retry_count }));
+
+  // WAL-3) retryOutbox 내부 예외 → 기존처럼 ok=false deadman_error 로 반환되지만 ws_alarm_last_error 에 짧게 기록
+  const stAL4 = wsStateAL();
+  const hubAL4 = new FleetEventHub(stAL4, aenvAL);
+  await hubAL4.publish({ type: "note", text: "alarm-wal", agent: "pickle", at: "2027-01-01T00:00:00.000Z" });
+  hubAL4.outboxAdd(hubAL4.recent[hubAL4.recent.length - 1], "send_failed");
+  stAL4._alarm = null;
+  hubAL4.retryOutbox = async () => { throw new Error("retry_boom_internal"); };
+  const resAL4 = await hubAL4.alarm({ isRetry: true, retryCount: 1 });
+  const sjAL4 = await statsAL(hubAL4);
+  check("WAL: retryOutbox 예외 → ok=false · deadman_error(기존 동작 유지) · ws_alarm_last_error 'retry_boom_internal' · retries 1 · last_retry_count 1",
+    resAL4 && resAL4.ok === false && resAL4.action === "deadman_error" && sjAL4.ws_alarm_total === 1 && sjAL4.ws_alarm_retries === 1 &&
+    sjAL4.ws_alarm_last_retry_count === 1 && sjAL4.ws_alarm_last_error === "retry_boom_internal",
+    JSON.stringify({ res: resAL4, le: sjAL4.ws_alarm_last_error, r: sjAL4.ws_alarm_retries, lr: sjAL4.ws_alarm_last_retry_count }));
+
+  // WAL-4) 미포착(최상위) 예외 → 그대로 다시 던진다(CF 백오프 재시도 보존) · counter·retryCount 는 먼저 세어짐 · 오류 120자 캡
+  const stAL5 = wsStateAL();
+  const hubAL5 = new FleetEventHub(stAL5, aenvAL);
+  hubAL5.clearOutboxAlarm = async () => { throw new Error("alarm_top_boom " + "Z".repeat(400) + "-TAIL"); };
+  let threwAL5 = false;
+  try { await hubAL5.alarm({ isRetry: true, retryCount: 4 }); } catch (_) { threwAL5 = true; }
+  const sjAL5 = await statsAL(hubAL5);
+  check("WAL: 최상위 예외 → 그대로 throw(재시도 보존) · total 1 · retries 1 · last_retry_count 4 · ws_alarm_last_error 120자 캡(앞부분 보존 · 잘림)",
+    threwAL5 === true && sjAL5.ws_alarm_total === 1 && sjAL5.ws_alarm_retries === 1 && sjAL5.ws_alarm_last_retry_count === 4 &&
+    typeof sjAL5.ws_alarm_last_error === "string" && sjAL5.ws_alarm_last_error.length === 120 &&
+    sjAL5.ws_alarm_last_error.startsWith("alarm_top_boom ZZZ") && !sjAL5.ws_alarm_last_error.endsWith("-TAIL") && !sjAL5.ws_alarm_last_error.includes("TAIL"),
+    JSON.stringify({ threw: threwAL5, le: String(sjAL5.ws_alarm_last_error).slice(0, 40), len: String(sjAL5.ws_alarm_last_error || "").length, t: sjAL5.ws_alarm_total }));
+
+  // WAL-5) PII 마스킹 — 오류 메시지의 전화번호·이메일은 scrubText 로 지운 뒤 저장
+  const stAL6 = wsStateAL();
+  const hubAL6 = new FleetEventHub(stAL6, aenvAL);
+  hubAL6.clearOutboxAlarm = async () => { throw new Error("contact 010-1234-5678 or someone@example.com"); };
+  try { await hubAL6.alarm(); } catch (_) { /* 예외는 그대로 던져진다 */ }
+  const sjAL6 = await statsAL(hubAL6);
+  check("WAL: 오류 메시지 PII 마스킹 — 전화번호·이메일은 [PII:*] 로 치환되어 저장",
+    typeof sjAL6.ws_alarm_last_error === "string" && sjAL6.ws_alarm_last_error.includes("[PII:phone]") &&
+    sjAL6.ws_alarm_last_error.includes("[PII:email]") && !sjAL6.ws_alarm_last_error.includes("010-1234-5678") && !sjAL6.ws_alarm_last_error.includes("someone@example.com"),
+    JSON.stringify({ le: sjAL6.ws_alarm_last_error }));
+
+  // WAL-6) 워커 경유 GET /ai/events?stats=1 → ws_alarm_* 4필드 노출 · 기존 계약 유지
+  const wenvAL = { FLEET_KV: makeKV(), EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hubAL4.fetch(new Request(i, init)) }) } };
+  const wresAL = await worker.fetch(new Request(base + "/ai/events?stats=1"), wenvAL);
+  const wjAL = await wresAL.json();
+  check("WAL: 워커 경유 GET /ai/events?stats=1 → ws_alarm_total/retries/last_retry_count/last_error 노출 · ws_close_total · ws_unsynced:0 · ws_close_persisted 계약 유지",
+    wresAL.status === 200 && wjAL.ok === true && wjAL.ws_alarm_total === 1 && wjAL.ws_alarm_retries === 1 &&
+    wjAL.ws_alarm_last_retry_count === 1 && wjAL.ws_alarm_last_error === "retry_boom_internal" &&
+    typeof wjAL.ws_close_total === "number" && wjAL.ws_unsynced === 0 && typeof wjAL.ws_close_persisted === "boolean" &&
+    typeof wjAL.ws_attachment_errors === "number" && typeof wjAL.ws_last_pong_age_s === "object",
+    JSON.stringify({ st: wresAL.status, t: wjAL.ws_alarm_total, r: wjAL.ws_alarm_retries, lr: wjAL.ws_alarm_last_retry_count, le: wjAL.ws_alarm_last_error, ct: wjAL.ws_close_total, u: wjAL.ws_unsynced }).slice(0, 400));
+
+  // WAL-7) 남은 outbox 재시도 재예약 alarm({ isRetry: true, retryCount: 2 }) → 기존 스케줄 동작 유지 · 카운터 누적 · 마지막 오류는 성공 호출 뒤에도 보존
+  hubAL4.retryOutbox = FleetEventHub.prototype.retryOutbox;
+  stAL4._alarm = null;
+  const resAL7 = await hubAL4.alarm({ isRetry: true, retryCount: 2 });
+  const sjAL7 = await statsAL(hubAL4);
+  check("WAL: 남은 outbox 재예약 alarm({isRetry:true, retryCount:2}) → action rescheduled · total 2 · retries 2 · last_retry_count 2 · 마지막 오류 보존",
+    resAL7 && resAL7.action === "rescheduled" && resAL7.pending === 1 && resAL7.tries === 2 && sjAL7.ws_alarm_total === 2 &&
+    sjAL7.ws_alarm_retries === 2 && sjAL7.ws_alarm_last_retry_count === 2 && sjAL7.ws_alarm_last_error === "retry_boom_internal",
+    JSON.stringify({ res: resAL7, t: sjAL7.ws_alarm_total, r: sjAL7.ws_alarm_retries, lr: sjAL7.ws_alarm_last_retry_count, le: sjAL7.ws_alarm_last_error }));
+}
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);
