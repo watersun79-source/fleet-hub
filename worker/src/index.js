@@ -4044,7 +4044,9 @@ async function relayCall(env, path, body) {
 //       1 MiB 상한은 Cloudflare 수신 한도(32 MiB)보다 충분히 낮으면서 중계 계약은 100% 그대로 둔다.
 //  ② close 코드: Hibernation `webSocketClose(ws, code, reason)` 에서 피어가 보낸 close frame 코드를 그대로 반영한다.
 //     · 보낼 수 있는 코드(1000·1001·1002·1003·1007..1011·3000..4999) → ws.close(code, reason)
-//     · 예약·비전송 코드(1004·1005·1006·1015 등) → close frame 이 없으므로 코드 없이 ws.close() 로만 닫는다(1000 "bye" 덮어쓰기 금지).
+//     · 예약 코드(1005·1006·1015) → 2027-01-01 (PR #118 · cloudflare/partykit#394) 부터 ws.close() 조차 호출하지 않는다
+//       (close frame 없이 끝난 소켓 = 이미 죽은 트랜스포트 · reciprocate 쓰기가 unhandled rejection 을 만든다 · 기록·메트릭만 남김).
+//     · 그 밖의 비전송 코드(1004 등) → close frame 이 없으므로 코드 없이 ws.close() 로만 닫는다(1000 "bye" 덮어쓰기 금지).
 //     · reason 은 120자 · UTF-8 120바이트 이하로 줄인다 — compat date 2026-11-01 은 reason >123 UTF-8 바이트에 SyntaxError 를 던진다.
 export const WS_MAX_FRAME_CHARS = 32768;          // 32 KiB — FleetEventHub 클라이언트 프레임 상한(문자 수 빠른 탈출 + UTF-8 바이트 상한)
 export const WS_MAX_RELAY_FRAME_CHARS = 1048576;   // 1 MiB — BrowserRelay 중계 프레임 상한(browse 결과 계약 유지)
@@ -4065,6 +4067,15 @@ export function wsSendableCloseCode(code) {
   return null;   // 1004·1005·1006·1015 등 예약 코드 · 범위 밖 코드
 }
 
+// 2027-01-01 (PR #118 · cloudflare/partykit#394): close frame 없이 끝난 예약 종료코드.
+//  피어가 이 코드로 끊겼다는 것은 트랜스포트가 이미 죽었다는 뜻이라, ws.close() 를 되돌려 보내면
+//  죽은 트랜스포트에 쓰기를 예약해 비동기 `Network connection lost` unhandled rejection 또는 InvalidAccessError 가 난다.
+//  → 이 코드들에는 reciprocate(ws.close) 자체를 건너뛴다. 상태·메트릭 기록(recordWsClose 등)은 호출부에서 그대로 한다.
+export function isReservedCloseCode(code) {
+  const c = Number(code);
+  return c === 1005 || c === 1006 || c === 1015;
+}
+
 function wsSafeCloseReason(reason) {
   if (typeof reason !== "string") return "";
   let r = reason.length > WS_CLOSE_REASON_MAX ? reason.slice(0, WS_CLOSE_REASON_MAX) : reason;
@@ -4082,12 +4093,20 @@ function wsSafeCloseReason(reason) {
 }
 
 // 피어가 보낸 close 코드를 그대로 돌려준다 — 보낼 수 없는 코드는 코드 없이 닫는다.
+// 2027-01-01 (PR #118): 예약 코드(1005·1006·1015)는 ws.close() 조차 호출하지 않고 건너뛴다(반환 false = 건너뜀).
 export function safeClosePeer(ws, code, reason) {
+  if (isReservedCloseCode(code)) return false;
   try {
     const c = wsSendableCloseCode(code);
-    if (c === null) { try { ws.close(); } catch (_) { /* 이미 닫힘 */ } return; }
+    if (c === null) { try { ws.close(); } catch (_) { /* 이미 닫힘 */ } return true; }
     ws.close(c, wsSafeCloseReason(reason));
   } catch (_) { /* 이미 닫힘 */ }
+  return true;
+}
+
+// webSocketClose 에서 쓰는 reciprocate 헬퍼 — 반환 true = 예약 코드라 건너뜀(호출부가 카운터를 센다), false = close 시도.
+export function closeQuietly(ws, code, reason) {
+  return safeClosePeer(ws, code, reason) === false;
 }
 
 export class BrowserRelay {
@@ -5022,7 +5041,7 @@ export class BrowserRelay {
     }
   }
 
-  async webSocketClose(ws, code, reason) { safeClosePeer(ws, code, reason); }
+  async webSocketClose(ws, code, reason) { closeQuietly(ws, code, reason); }
   async webSocketError(ws) { try { ws.close(1011, "error"); } catch (_) { /* 이미 닫힘 */ } }
 }
 
@@ -7371,6 +7390,7 @@ export class FleetEventHub {
     this.wsCloseCodes = {};            // 2027-01-01 (PR #97): 피어 close code 문자열 → 횟수 (최대 16키 · 초과는 "other" 로 합산 · ws_close_codes)
     this.wsCloseTotal = 0;             // 2027-01-01 (PR #97): 이번 인스턴스에서 webSocketClose 가 관측한 누적 close 수(ws_close_total)
     this.wsLastClose = null;           // 2027-01-01 (PR #97): 마지막 close 관측 { code, reason, wasClean, at, slot } (ws_last_close)
+    this.wsCloseReciprocateSkipped = 0; // 2027-01-01 (PR #118 · cloudflare/partykit#394): 예약 코드(1005·1006·1015)라 close reciprocate 를 건너뛴 수(ws_close_reciprocate_skipped · 인스턴스 메모리 · 저장소 쓰기 0)
     this.wsCloseDirty = false;         // 2027-01-01 (PR #98): 배치 영속화 대기 — close 가 들어와 아직 ws_close_stats 로 저장되지 않음
     this.wsCloseLoaded = false;        // 2027-01-01 (PR #98): ws_close_stats 를 저장소에서 한 번 읽었는지(복원 완료)
     this.wsCloseLoadPromise = null;    // 2027-01-01 (PR #98): loadWsCloseStats() singleflight 공유 Promise
@@ -7470,6 +7490,7 @@ export class FleetEventHub {
           ws_close_total: this.wsCloseTotal || 0,
           ws_close_codes: { ...(this.wsCloseCodes || {}) },
           ws_last_close: this.wsLastClose || null,
+          ws_close_reciprocate_skipped: this.wsCloseReciprocateSkipped || 0,
           ws_close_dirty: !!this.wsCloseDirty,
           ws_close_persisted: this.wsCloseLoaded === true && !this.wsCloseDirty,
           ws_close_flushes: this.wsCloseFlushCount || 0,
@@ -8872,7 +8893,12 @@ export class FleetEventHub {
     } catch (_) { this.wsCloseDirty = true; return false; }
   }
 
-  async webSocketClose(ws, code, reason, wasClean) { this.clearWake(ws); this.recordWsClose(ws, code, reason, wasClean); safeClosePeer(ws, code, reason); }
+  // 2027-01-01 (PR #118 · cloudflare/partykit#394): 예약 코드(1005·1006·1015)는 기록만 하고 close reciprocate(ws.close)를 건너뛴다.
+  async webSocketClose(ws, code, reason, wasClean) {
+    this.clearWake(ws);
+    this.recordWsClose(ws, code, reason, wasClean);
+    if (closeQuietly(ws, code, reason)) this.wsCloseReciprocateSkipped = (this.wsCloseReciprocateSkipped || 0) + 1;
+  }
   // 2027-01-01 (PR #101): webSocketError 관측 — 지금까지 error 인자를 통째로 버렸다.
   //  · 슬롯은 clearWake 전에 첨부에서 안전하게 읽는다(throw·없음 → null).
   //  · 메시지는 scrubText(PII 마스킹) · 공백 정리 · 120자 캡, 비면 "unknown_error".
