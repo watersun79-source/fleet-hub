@@ -41,6 +41,15 @@ function check(name, cond, extra = "") {
   else { fail++; console.log(`FAIL ${name} ${extra}`); }
 }
 
+// 2027-01-01 (PR #120) — glance 개인정보 탐지식 정밀화.
+//  옛 /@|010-?\d{4}/ 는 "010"+숫자 4개만 있어도 걸려서, glance 의 16자리 hex 해시(rev)가
+//  우연히 그 모양(…0101234…)을 품으면 CI 가 간헐 실패했다(PR #119 push 런 53123195077).
+//  이제 이메일은 @, 전화는 010+4자리+4자리(하이픈 선택) 전체를 요구하고 앞뒤가 영문·숫자면 hex 조각으로 본다.
+//  해시 필드(rev)는 사람 글이 아니므로 검사 본문에서 지운다.
+const GLANCE_PII_RE = /@|(?<![0-9a-z])010-?\d{4}-?\d{4}(?![0-9a-z])/i;
+const glanceHasPii = (text) => GLANCE_PII_RE.test(String(text));
+const glanceTextForPii = (text) => String(text).replace(/"(rev)":"[0-9a-f]{8,64}"/g, '"$1":"hash"');
+
 const base = "https://hub.test";
 const b64urlOf = (buf) => Buffer.from(new Uint8Array(buf)).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const sha256 = (s) => globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
@@ -1568,7 +1577,23 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       g7.spark.cpu.length === 24 && g7.spark.cpu[23] === 98 && g7.spark.cpu[0] === null && g7.spark.mem[23] === 50, JSON.stringify(g7));
     check("glance 할 일 · 알림", g.tasks.user === 1 && g.tasks.top.length >= 1 && g.tasks.top.every((x) => x.length <= 61) &&
       g.alerts.includes("사용자 할 일 1") && g.alerts.includes("피클 한도 0% 남음") && g.alerts.length <= 5, JSON.stringify([g.tasks, g.alerts]));
-    check("glance 에 개인정보 없음", !/@|010-?\d{4}/.test(gtx));
+    check("glance 에 개인정보 없음", !glanceHasPii(glanceTextForPii(gtx)));
+    // PR #120 회귀 — 옛 식은 hex 해시 조각 0101234 에 걸렸고, 새 식은 통과 · 진짜 전화(하이픈 유무)·메일은 잡는다
+    const gtxHashHit = gtx.replace(/"rev":"[0-9a-f]+"/, '"rev":"ab0101234cd5678e"');
+    check("PR #120: hex id·해시 조각 안 0101234 는 개인정보 아님",
+      /@|010-?\d{4}/.test('{"rev":"ab0101234cd5678e"}') === true &&
+      !glanceHasPii('{"rev":"ab0101234cd5678e"}') && !glanceHasPii('{"id":"a0101234b"}') &&
+      !glanceHasPii('{"trace_id":"01012345678abcde"}') && !glanceHasPii('{"etag":"abcde01012345678"}') &&
+      !glanceHasPii('{"id":"0101234567890"}'),
+      'hex 조각에서 새 식이 걸림');
+    check("PR #120: 진짜 전화(010-1234-5678 · 01012345678)·메일(a@b.com)은 그대로 잡는다",
+      glanceHasPii('{"phone":"010-1234-5678"}') && glanceHasPii('01012345678') &&
+      glanceHasPii('연락 010-1234-5678 · a@b.com') && glanceHasPii('{"email":"a@b.com"}'),
+      '전화·메일을 못 잡음');
+    check("PR #120: glance 해시가 0101234 를 품어도 통과 · 해시 필드(rev)는 검사 본문에서 빠진다",
+      /010-?\d{4}/.test(gtxHashHit) && !glanceHasPii(gtxHashHit) && !glanceHasPii(glanceTextForPii(gtxHashHit)) &&
+      glanceTextForPii('{"ok":true,"rev":"deadbeef0101234"}') === '{"ok":true,"rev":"hash"}' &&
+      glanceTextForPii(gtx).includes('"rev":"hash"'), glanceTextForPii(gtx).slice(-60));
     check("glance 한도 초기화 시계: 피클은 % 몰라도 04:00", gai("pickle").reset === "04:00" && gai("pickle").reset_in_s > 0 &&
       gai("pickle").reset_in_s <= 86400 && (gai("claude").reset === null || typeof gai("claude").reset_in_s === "number"), JSON.stringify(g.ais.map((x) => [x.id, x.reset, x.reset_in_s])));
     check("glance 하는 일 요약: 지금 차례는 역할 · 질문, 다른 AI 는 알린 일 · 차례, 끝에 오늘 낸 수",
