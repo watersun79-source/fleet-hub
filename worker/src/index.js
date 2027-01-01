@@ -6212,12 +6212,22 @@ export const MICRO_CACHE_MAX_ENTRIES = 8;
 //  caches.default 미정의(로컬 시험 · Node) · 예외 시 항상 fail-open — 기존 L1/MISS 경로로 폴백.
 export const MICRO_CACHE_L2_ORIGIN = "https://micro-cache.internal";
 export const MICRO_CACHE_L2_KEYS = ["brief:full:daily", "brief:full:nodaily", "brief:compact:daily", "brief:compact:nodaily", "board:default", "glance:default"];
+// 2027-01-01 (PR #115): L2 Stale-While-Revalidate + Coalesce(ctx.waitUntil) — max-sixty/tend#449(a75c518) 패턴.
+//  · 신선 3s(FRESH) → 낡음 구간 12s(SWR · 합계 15s = L2 엔트리 max-age) 동안 즉시 STALE 서빙 + 배경 갱신 1회.
+//  · 모듈 스코프 Promise 공유 금지("code had hung" 위험) — 대신 x-hub-stale-at 헤더 범프-put 으로 동시 stale-hit 를 병합한다.
+//  · 갱신 결과는 microCacheGen 일치 시에만 L1/L2 에 쓴다(쓰기 무효화 뒤 낡은 값 부활 금지).
+//  · 킬 스위치 env.DISABLE_MICRO_CACHE_SWR === "1" → PR #112/#113 의 3s 하드 만료 그대로.
+export const MICRO_CACHE_L2_FRESH_MS = 3000;
+export const MICRO_CACHE_L2_SWR_MS = 12000;
+export const MICRO_CACHE_SWR_GRACE_MS = 10000;
+export const MICRO_CACHE_STALE_AT_HEADER = "x-hub-stale-at";
 const microCache = new Map();     // key -> { etag, jsonText, storedAtMs }
 let microCacheGen = 0;            // 무효화 세대 — 조립을 시작한 뒤 쓰기가 끼면 그 결과는 저장하지 않는다
 let microCacheEnabled = true;     // 시험 · 운영 킬 스위치(기본 켜짐 · 프로덕션 기본 ON)
 let microCacheHits = 0, microCacheFast304 = 0, microCacheMisses = 0;
 let microCacheL2Override = null;  // 시험용 주입 Cache (null 이면 전역 caches.default)
 let microCacheL2Hits = 0, microCacheL2Fast304 = 0, microCacheL2Misses = 0, microCacheL2Errors = 0;
+let microCacheL2StaleHits = 0, microCacheL2SwrRefreshes = 0, microCacheL2SwrSkippedGen = 0;
 const microCacheCtxOfEnv = new WeakMap();   // 요청 env(프록시) → ctx — kvWrite 처럼 ctx 인자가 없는 무효화에서 waitUntil 을 쓰려고
 
 // 2027-01-01 (PR #113): isolate 정체성 관측 — 휘발성 isolate_id(8자) · isolate_uptime_s · x-hub-isolate 헤더.
@@ -6276,7 +6286,29 @@ function microCacheL2Allowed(env) {
 function microCacheL2Request(key) {
   return new Request(`${MICRO_CACHE_L2_ORIGIN}/${key}`, { method: "GET" });
 }
-// L2 조회 — 없거나 · TTL 이 지났거나 · 예외면 null(fail-open · 호출자가 기존 MISS 경로).
+function microCacheSwrAllowed(env) {
+  if (!microCacheL2Allowed(env)) return false;
+  if (env && env.DISABLE_MICRO_CACHE_SWR === "1") return false;   // 킬 스위치 — 3s 하드 만료로 복귀
+  return true;
+}
+// L2 내부 엔트리(합성 키 전용) — 클라이언트 응답 헤더에는 절대 섞이지 않는다.
+//  · Cache-Control 은 `public, max-age=<15>` — Cloudflare Cache API 는 `private` 응답을 저장하지 않는다(cache.put 413 · workers-sdk miniflare test).
+//    합성 origin(micro-cache.internal)은 워커만 읽으므로 public 이 안전하다.
+//  · x-hub-stale-at — 이 사본이 신선한 마지막 시각(ms). 그 뒤 MICRO_CACHE_L2_SWR_MS 안이면 stale 서빙 + 배경 갱신.
+function microCacheL2StoredResponse(etag, jsonText, storedAtMs, staleAtMs, maxAgeSec) {
+  const headers = { "content-type": "application/json; charset=utf-8",
+    "cache-control": `public, max-age=${maxAgeSec}`, etag, "x-micro-stored-at": String(storedAtMs) };
+  if (staleAtMs > 0) headers[MICRO_CACHE_STALE_AT_HEADER] = String(staleAtMs);
+  return new Response(jsonText, { status: 200, headers });
+}
+function microCacheL2MaxAge(env) {
+  const ttlMs = microCacheTtl(env);
+  return microCacheSwrAllowed(env)
+    ? Math.max(1, Math.ceil((ttlMs + MICRO_CACHE_L2_SWR_MS) / 1000))   // 기본: (3000+12000)/1000 = 15초
+    : Math.max(1, Math.floor(ttlMs / 1000));                          // 킬 스위치: 예전 3초
+}
+// L2 조회 — 없거나 · 만료됐거나 · 예외면 null(fail-open · 호출자가 기존 MISS 경로).
+//  반환: { etag, jsonText, storedAtMs, state: "fresh" | "stale" }
 async function microCacheL2Lookup(env, key, gen) {
   const c = microCacheL2Cache();
   if (!c) return null;
@@ -6286,9 +6318,25 @@ async function microCacheL2Lookup(env, key, gen) {
     const etag = res.headers.get("etag") || "";
     const jsonText = await res.text();
     const storedAt = Number(res.headers.get("x-micro-stored-at")) || 0;
-    if (!etag || !jsonText || (storedAt > 0 && Date.now() - storedAt >= microCacheTtl(env))) { microCacheL2Misses += 1; return null; }
+    if (!etag || !jsonText) { microCacheL2Misses += 1; return null; }
+    const now = Date.now();
+    const ttlMs = microCacheTtl(env);
+    let state = "fresh";
+    if (!microCacheSwrAllowed(env)) {
+      // 킬 스위치 — PR #112 그대로 3s 하드 만료(x-hub-stale-at 무시)
+      if (storedAt > 0 && now - storedAt >= ttlMs) { microCacheL2Misses += 1; return null; }
+    } else {
+      // 절대 상한 — 데이터 나이 15s(FRESH+SWR) 를 넘으면 bump 로 stale-at 이 미래여도 받지 않는다(무한 stale 금지)
+      if (storedAt > 0 && now - storedAt > ttlMs + MICRO_CACHE_L2_SWR_MS) { microCacheL2Misses += 1; return null; }
+      const staleAtHdr = Number(res.headers.get(MICRO_CACHE_STALE_AT_HEADER)) || 0;
+      const freshUntil = staleAtHdr > 0 ? staleAtHdr : (storedAt > 0 ? storedAt + ttlMs : 0);
+      if (freshUntil > 0 && now > freshUntil) {
+        if (now <= freshUntil + MICRO_CACHE_L2_SWR_MS) state = "stale";
+        else { microCacheL2Misses += 1; return null; }
+      }
+    }
     if (gen !== microCacheGen) return null;   // 조회 중에 같은 isolate 쓰기(무효화)가 끼었다 — 낡은 값 금지
-    return { etag, jsonText, storedAtMs: storedAt };
+    return { etag, jsonText, storedAtMs: storedAt, state };
   } catch (_) { microCacheL2Errors += 1; return null; }
 }
 // L2 저장 — 응답은 막지 않는다(ctx.waitUntil · 없으면 best-effort). 예외는 l2_errors 만 올린다.
@@ -6296,15 +6344,58 @@ function microCacheL2Put(env, ctx, key, etag, jsonText, gen) {
   if (!microCacheL2Allowed(env)) return null;
   const c = microCacheL2Cache();
   if (!c) return null;
-  const maxAge = Math.max(1, Math.floor(microCacheTtl(env) / 1000));
+  const swr = microCacheSwrAllowed(env);
+  const ttlMs = microCacheTtl(env);
+  const maxAge = microCacheL2MaxAge(env);
   const run = (async () => {
     try {
       if (gen !== microCacheGen) return;   // 조립 중 무효화가 있었다 — 낡은 결과는 저장하지 않는다
-      const res = new Response(jsonText, { status: 200, headers: {
-        "content-type": "application/json; charset=utf-8",
-        "cache-control": `public, max-age=${maxAge}`,
-        etag, "x-micro-stored-at": String(Date.now()) } });
+      const now = Date.now();
+      const res = microCacheL2StoredResponse(etag, jsonText, now, swr ? now + ttlMs : 0, maxAge);
       await c.put(microCacheL2Request(key), res);
+    } catch (_) { microCacheL2Errors += 1; }
+  })();
+  if (ctx && typeof ctx.waitUntil === "function") { try { ctx.waitUntil(run); } catch (_) { /* 무시 */ } }
+  return run;
+}
+// 2027-01-01 (PR #115): Stale-While-Revalidate 배경 갱신 + Coalesce.
+//  ① bump-put — 같은 사본을 x-hub-stale-at = now + GRACE(10s) 로 먼저 다시 써서, 그 사이 다른 isolate 의 stale-hit 는
+//     곧바로 신선(l2-hit)으로 보고 각자 갱신을 시작하지 않는다(동시 갱신 병합 · 모듈 스코프 Promise 공유 없음).
+//  ② refresh() 로 새 데이터를 만든 뒤 microCacheGen 이 그대로일 때만 L1 · L2 를 덮어쓴다.
+//  · bump/fresh put 도중 무효화(쓰기)가 끼면 방금 쓴 사본을 지우고 skipped_gen 만 올린다 — 쓰기 뒤 stale 부활 금지.
+//  · 예외는 l2_errors 만 올리고 삼킨다(fail-open — 이미 보낸 stale 응답 · 기존 L2 사본은 남는다).
+function microCacheScheduleSwrRefresh(env, ctx, key, gen, stale, refresh) {
+  if (!microCacheSwrAllowed(env) || typeof refresh !== "function") return null;
+  const c = microCacheL2Cache();
+  const ttlMs = microCacheTtl(env);
+  const maxAge = microCacheL2MaxAge(env);
+  microCacheL2SwrRefreshes += 1;
+  const run = (async () => {
+    let bumped = false;
+    try {
+      if (gen !== microCacheGen) { microCacheL2SwrSkippedGen += 1; return; }
+      if (c) {
+        await c.put(microCacheL2Request(key), microCacheL2StoredResponse(stale.etag, stale.jsonText, stale.storedAtMs, Date.now() + MICRO_CACHE_SWR_GRACE_MS, maxAge));
+        bumped = true;
+      }
+      if (gen !== microCacheGen) {   // bump 도중 무효화 — 방금 쓴 사본을 되돌린다
+        microCacheL2SwrSkippedGen += 1;
+        if (bumped && c) { try { await c.delete(microCacheL2Request(key)); } catch (_) { microCacheL2Errors += 1; } }
+        return;
+      }
+      const fresh = await refresh();   // buildBrief / buildBoard / buildGlance
+      if (!fresh || !fresh.etag || typeof fresh.jsonText !== "string") return;
+      if (gen !== microCacheGen) { microCacheL2SwrSkippedGen += 1; return; }
+      if (c) {
+        const now = Date.now();
+        await c.put(microCacheL2Request(key), microCacheL2StoredResponse(fresh.etag, fresh.jsonText, now, now + ttlMs, maxAge));
+        if (gen !== microCacheGen) {   // put 도중 무효화 — 방금 쓴 신선 사본도 되돌린다(L1 저장 안 함)
+          microCacheL2SwrSkippedGen += 1;
+          try { await c.delete(microCacheL2Request(key)); } catch (_) { microCacheL2Errors += 1; }
+          return;
+        }
+      }
+      microCacheStore(env, key, fresh.etag, fresh.jsonText, gen);   // L2 저장 뒤 L1 — 병합 창에서 먼저 워밍된 옛 L1 사본을 덮어쓴다
     } catch (_) { microCacheL2Errors += 1; }
   })();
   if (ctx && typeof ctx.waitUntil === "function") { try { ctx.waitUntil(run); } catch (_) { /* 무시 */ } }
@@ -6340,6 +6431,7 @@ export function getMicroCacheStats(env) {
     ttl_ms: MICRO_CACHE_TTL_MS, max_entries: MICRO_CACHE_MAX_ENTRIES,
     l2_enabled: microCacheL2Allowed(env),
     l2_hits: microCacheL2Hits, l2_fast304: microCacheL2Fast304, l2_misses: microCacheL2Misses, l2_errors: microCacheL2Errors,
+    l2_stale_hits: microCacheL2StaleHits, l2_swr_refreshes: microCacheL2SwrRefreshes, l2_swr_skipped_gen: microCacheL2SwrSkippedGen,
     scope: MICRO_CACHE_SCOPE,
     isolate_id: iso.isolate_id,
     isolate_uptime_s: iso.isolate_uptime_s };
@@ -6347,6 +6439,7 @@ export function getMicroCacheStats(env) {
 export function resetMicroCacheStats() {
   microCacheHits = 0; microCacheFast304 = 0; microCacheMisses = 0;
   microCacheL2Hits = 0; microCacheL2Fast304 = 0; microCacheL2Misses = 0; microCacheL2Errors = 0;
+  microCacheL2StaleHits = 0; microCacheL2SwrRefreshes = 0; microCacheL2SwrSkippedGen = 0;
 }
 
 function microCacheTtl(env) {
@@ -6380,41 +6473,55 @@ function microCacheFastHeaders(desc, cacheStatus, t0) {
 }
 function microCacheResponse(entry, request, t0, cacheControl, layer) {
   // cacheControl — 기본은 brief · board 규약(private, no-cache). glance 는 기존 no-store 를 그대로 넘긴다(PR #111).
-  // layer — "l2" 면 PoP 공유 L2 에서 온 사본(server-timing desc l2-hit / l2-revalidated-fast · 카운터도 l2_*).
-  const l2 = layer === "l2";
+  // layer — "l2" 면 PoP 공유 L2 사본(l2-hit / l2-revalidated-fast · 카운터 l2_hits/l2_fast304),
+  //         "l2-stale" 면 SWR 낡은 사본 즉답(desc l2-stale · 200 STALE / 304 REVALIDATED · 카운터 l2_stale_hits).
+  const stale = layer === "l2-stale";
+  const l2 = layer === "l2" || stale;
   const headers = withVaryAcceptEncoding({ etag: entry.etag, "cache-control": cacheControl || "private, no-cache" });
   if (ifNoneMatchHit(request, entry.etag)) {
-    if (l2) microCacheL2Fast304 += 1; else microCacheFast304 += 1;
-    return new Response(null, { status: 304, headers: { ...headers, ...microCacheFastHeaders(l2 ? "l2-revalidated-fast" : "revalidated-fast", "REVALIDATED", t0) } });
+    if (stale) microCacheL2StaleHits += 1;
+    else if (l2) microCacheL2Fast304 += 1;
+    else microCacheFast304 += 1;
+    return new Response(null, { status: 304, headers: { ...headers, ...microCacheFastHeaders(stale ? "l2-stale" : (l2 ? "l2-revalidated-fast" : "revalidated-fast"), "REVALIDATED", t0) } });
   }
-  if (l2) microCacheL2Hits += 1; else microCacheHits += 1;
-  const h = { ...headers, ...microCacheFastHeaders(l2 ? "l2-hit" : "hit", "HIT", t0) };
+  if (stale) microCacheL2StaleHits += 1;
+  else if (l2) microCacheL2Hits += 1;
+  else microCacheHits += 1;
+  const h = { ...headers, ...microCacheFastHeaders(stale ? "l2-stale" : (l2 ? "l2-hit" : "hit"), stale ? "STALE" : "HIT", t0) };
   if (isHeadRequest(request)) return new Response(null, { status: 200, headers: { "content-type": "application/json; charset=utf-8", ...h } });
   return new Response(entry.jsonText, { status: 200, headers: { "content-type": "application/json; charset=utf-8", ...h } });
 }
-// L1 → L2 → 빌드 공통 흐름. L2 HIT 이면 L1 에 워밍업하고 l2-hit / l2-revalidated-fast 로 즉답한다.
-async function microCacheL2HitOrNull(env, key, request, t0, cacheControl) {
+// L1 → L2 → 빌드 공통 흐름. L2 신선 hit 이면 L1 에 워밍업하고 l2-hit / l2-revalidated-fast 로 즉답한다.
+// Stale 구간이면 L1 워밍업 없이 l2-stale 로 즉답하고, ctx.waitUntil 로 배경 갱신(bump-put → 새 데이터)을 예약한다.
+async function microCacheL2HitOrNull(env, key, request, t0, cacheControl, ctx, refresh) {
   if (!microCacheL2Allowed(env)) return null;
-  const hit = await microCacheL2Lookup(env, key, microCacheGen);
+  const gen = microCacheGen;
+  const hit = await microCacheL2Lookup(env, key, gen);
   if (!hit) return null;
-  microCacheStore(env, key, hit.etag, hit.jsonText, microCacheGen);   // 이 isolate L1 워밍업
+  if (hit.state === "stale") {
+    microCacheScheduleSwrRefresh(env, ctx, key, gen, hit, refresh);
+    return microCacheResponse(hit, request, t0, cacheControl, "l2-stale");
+  }
+  microCacheStore(env, key, hit.etag, hit.jsonText, gen);   // 이 isolate L1 워밍업
   return microCacheResponse(hit, request, t0, cacheControl, "l2");
 }
 async function briefCachedResponse(request, env, t0, full, daily, ctx) {
   const key = `brief:${full ? "full" : "compact"}:${daily ? "daily" : "nodaily"}`;
+  const build = async () => {
+    const b = await buildBrief(env, daily);
+    const obj = full ? b : compactBrief(b);
+    return { etag: await briefEtagOf(obj), jsonText: JSON.stringify(obj) };
+  };
   const allowed = microCacheAllowed(env, request);
   if (allowed) {
     const hit = microCacheLookup(env, key, Date.now());
     if (hit) return microCacheResponse(hit, request, t0);
-    const l2res = await microCacheL2HitOrNull(env, key, request, t0);
+    const l2res = await microCacheL2HitOrNull(env, key, request, t0, undefined, ctx, build);
     if (l2res) return l2res;
     microCacheMisses += 1;
   }
   const gen = microCacheGen;
-  const b = await buildBrief(env, daily);
-  const obj = full ? b : compactBrief(b);
-  const etag = await briefEtagOf(obj);
-  const jsonText = JSON.stringify(obj);
+  const { etag, jsonText } = await build();
   if (allowed) {
     microCacheStore(env, key, etag, jsonText, gen);
     microCacheL2Put(env, ctx, key, etag, jsonText, gen);
@@ -6423,18 +6530,20 @@ async function briefCachedResponse(request, env, t0, full, daily, ctx) {
 }
 async function boardCachedResponse(request, env, t0, ctx) {
   const key = "board:default";
+  const build = async () => {
+    const b = await buildBoard(env);
+    return { etag: await boardEtagOf(b), jsonText: JSON.stringify(b) };
+  };
   const allowed = microCacheAllowed(env, request);
   if (allowed) {
     const hit = microCacheLookup(env, key, Date.now());
     if (hit) return microCacheResponse(hit, request, t0);
-    const l2res = await microCacheL2HitOrNull(env, key, request, t0);
+    const l2res = await microCacheL2HitOrNull(env, key, request, t0, undefined, ctx, build);
     if (l2res) return l2res;
     microCacheMisses += 1;
   }
   const gen = microCacheGen;
-  const b = await buildBoard(env);
-  const etag = await boardEtagOf(b);
-  const jsonText = JSON.stringify(b);
+  const { etag, jsonText } = await build();
   if (allowed) {
     microCacheStore(env, key, etag, jsonText, gen);
     microCacheL2Put(env, ctx, key, etag, jsonText, gen);
@@ -6447,19 +6556,21 @@ async function boardCachedResponse(request, env, t0, ctx) {
 //  · kvWrite · boardWrite 가 부르는 invalidateMicroCache() 가 이 사본까지 함께 버린다.
 async function glanceCachedResponse(request, env, t0, ctx) {
   const key = "glance:default";
+  const build = async () => {
+    const g = await buildGlance(env);
+    return { etag: `W/"${g.rev}"`, jsonText: JSON.stringify(g) };
+  };
   const allowed = microCacheAllowed(env, request);
   if (allowed) {
     const hit = microCacheLookup(env, key, Date.now());
     if (hit) return microCacheResponse(hit, request, t0, "no-store");
-    const l2res = await microCacheL2HitOrNull(env, key, request, t0, "no-store");
+    const l2res = await microCacheL2HitOrNull(env, key, request, t0, "no-store", ctx, build);
     if (l2res) return l2res;
     microCacheMisses += 1;
   }
+  if (!allowed) { const g = await buildGlance(env); return jsonEtag(g, request, g.rev, t0); }   // 캐시를 못 타는 요청은 예전 경로와 100% 같다
   const gen = microCacheGen;
-  const g = await buildGlance(env);
-  if (!allowed) return jsonEtag(g, request, g.rev, t0);   // 캐시를 못 타는 요청은 예전 경로와 100% 같다
-  const etag = `W/"${g.rev}"`;
-  const jsonText = JSON.stringify(g);
+  const { etag, jsonText } = await build();
   microCacheStore(env, key, etag, jsonText, gen);
   microCacheL2Put(env, ctx, key, etag, jsonText, gen);
   return etagJsonTextResponse(etag, jsonText, request, t0, "no-store");
