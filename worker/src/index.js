@@ -5981,7 +5981,7 @@ async function glanceRevResponse(request, env, ctx) {
   const c = glanceRevCache;
   const age = c ? Math.max(0, now - c.at) : Infinity;
   const serve = (kind) => {
-    const res = jsonEtag({ ...c.body, ts: Math.floor(now / 1000) }, request, c.rev);
+    const res = jsonEtag({ ...c.body, ts: Math.floor(now / 1000) }, request, c.rev, now);
     res.headers.set("x-rev-cache", kind);
     res.headers.set("x-rev-age-ms", String(Math.round(age)));
     return res;
@@ -5998,18 +5998,34 @@ async function glanceRevResponse(request, env, ctx) {
     return serve("stale");
   }
   const made = await refreshGlanceRev(env, Date.now(), glanceRevGen);
-  const res = jsonEtag({ ...made.body, ts: Math.floor(Date.now() / 1000) }, request, made.rev);
+  const res = jsonEtag({ ...made.body, ts: Math.floor(Date.now() / 1000) }, request, made.rev, now);
   res.headers.set("x-rev-cache", "miss");
   return res;
 }
 
+// ── Server-Timing · X-Cache-Status (2027-01-01 · PR #108, p-j/eapi + cloudflare/workers-sdk#8373 패턴) ──
+//  · 304(If-None-Match 일치) = 캐시 재검증 성공 → `Server-Timing: hub-etag;desc="revalidated"` · `X-Cache-Status: REVALIDATED`
+//  · 200(본문 전송)          = 캐시 미스            → `Server-Timing: hub-etag;desc="miss"`        · `X-Cache-Status: MISS`
+//  · startMs 를 넘기면 `;dur=<ms>` 를 덧붙인다(ETag 계산·응답 생성에 걸린 시간, 0 이상 정수 ms).
+//  · 새 헤더만 더한다 — 본문 · ETag 해시 · Cache-Control · ETag 는 한 글자도 바뀌지 않는다.
+//  · Cloudflare 자체 캐시 머리글 `CF-Cache-Status` 와 겹치지 않게 이름을 `X-Cache-Status` 로 둔다.
+export function etagStatusHeaders(status, startMs) {
+  const revalidated = status === 304;
+  const dur = Number.isFinite(startMs) ? `;dur=${Math.max(0, Math.round(Date.now() - startMs))}` : "";
+  return {
+    "server-timing": `hub-etag;desc="${revalidated ? "revalidated" : "miss"}"${dur}`,
+    "x-cache-status": revalidated ? "REVALIDATED" : "MISS",
+  };
+}
+
 // 같은 뜻이면 304 · ETag 는 `W/"<rev>"` 하나로 통일(중간 캐시 · 폰 앱이 그대로 되돌려 보낸다).
-function jsonEtag(obj, request, rev) {
+function jsonEtag(obj, request, rev, t0) {
   const etag = `W/"${rev}"`;
   const headers = { etag, "cache-control": "no-store" };
-  if (etagMatches(request, etag, rev)) return new Response(null, { status: 304, headers });
+  if (etagMatches(request, etag, rev)) return new Response(null, { status: 304, headers: { ...headers, ...etagStatusHeaders(304, t0) } });
   const res = json(obj);
   res.headers.set("etag", etag);
+  for (const [k, v] of Object.entries(etagStatusHeaders(200, t0))) res.headers.set(k, v);
   return res;
 }
 
@@ -6082,12 +6098,12 @@ function ifNoneMatchMatches(request, targets) {
 export function ifNoneMatchHit(request, etag) {
   return ifNoneMatchMatches(request, [etag]);
 }
-async function boardEtagResponse(board, request) {
+async function boardEtagResponse(board, request, t0) {
   const etag = await boardEtagOf(board);
   const headers = { etag, "cache-control": "private, no-cache" };
-  if (ifNoneMatchHit(request, etag)) return new Response(null, { status: 304, headers });
+  if (ifNoneMatchHit(request, etag)) return new Response(null, { status: 304, headers: { ...headers, ...etagStatusHeaders(304, t0) } });
   return new Response(JSON.stringify(board), { status: 200,
-    headers: { "content-type": "application/json; charset=utf-8", ...headers } });
+    headers: { "content-type": "application/json; charset=utf-8", ...headers, ...etagStatusHeaders(200, t0) } });
 }
 
 // ── GET /4ai/brief ETag · If-None-Match 304 (2027-01-01 · PR #105) ──────────────────────────────
@@ -6117,12 +6133,12 @@ export async function briefEtagOf(brief) {
   const d = await crypto.subtle.digest("SHA-256", bytes);
   return '"' + [...new Uint8Array(d)].slice(0, 10).map((b) => b.toString(16).padStart(2, "0")).join("") + '"';
 }
-async function briefEtagResponse(brief, request) {
+async function briefEtagResponse(brief, request, t0) {
   const etag = await briefEtagOf(brief);
   const headers = { etag, "cache-control": "private, no-cache" };
-  if (ifNoneMatchHit(request, etag)) return new Response(null, { status: 304, headers });
+  if (ifNoneMatchHit(request, etag)) return new Response(null, { status: 304, headers: { ...headers, ...etagStatusHeaders(304, t0) } });
   return new Response(JSON.stringify(brief), { status: 200,
-    headers: { "content-type": "application/json; charset=utf-8", ...headers } });
+    headers: { "content-type": "application/json; charset=utf-8", ...headers, ...etagStatusHeaders(200, t0) } });
 }
 
 // ── T29 실시간 푸시(SSE) — 쓰기가 있으면 폴링을 기다리지 않고 그 자리에서 밀어 준다 ──────────────
@@ -9709,17 +9725,20 @@ async function route(request, env, ctx, traceparent) {
     if (path === "/health") return json({ ok: true, ts: nowSec(), kv_last_error: lastKvError });
     if (path === "/status") return json(await buildStatus(env));
     if (path === "/4ai/brief") {
+      // 2027-01-01 (PR #108): Server-Timing dur 측정 시작점 — 응답 생성까지의 실제 ms.
+      const t0 = Date.now();
       const b = await buildBrief(env, url.searchParams.get("daily") !== "0");
       // 2027-01-01 (PR #105): Hash ETag + If-None-Match 304 — 뜻이 그대로면 2.7KB 본문 대신 0바이트.
-      return briefEtagResponse(url.searchParams.get("full") === "1" ? b : compactBrief(b), request);
+      return briefEtagResponse(url.searchParams.get("full") === "1" ? b : compactBrief(b), request, t0);
     }
     if (path === "/4ai/monitor") {
       if (request.method !== "GET") return json({ ok: false, error: "use GET" }, 405);
       return monitorResponse(env);
     }
     if (path === "/4ai/glance") {
+      const t0 = Date.now();
       const g = await buildGlance(env);
-      return jsonEtag(g, request, g.rev);
+      return jsonEtag(g, request, g.rev, t0);
     }
     // 가벼운 의미 서명 — {rev, ts, level} 만. If-None-Match 가 맞으면 304(본문 0). 사본이 있으면 계산을 건너뛴다.
     if (path === "/4ai/glance/rev" || path === "/4ai/rev") return glanceRevResponse(request, env, ctx);
@@ -9762,12 +9781,13 @@ async function route(request, env, ctx, traceparent) {
         if (!/^[A-Za-z0-9_-]{1,16}$/.test(wantId)) return json({ ok: false, error: "bad_id" }, 400);
         return json(await buildBoardTask(env, wantId));
       }
+      const t0 = Date.now();
       const b = await buildBoard(env);
       if (url.searchParams.get("format") === "md") {
         return new Response(boardMd(b), { headers: { "content-type": "text/markdown; charset=utf-8", "cache-control": "no-store",
           "access-control-allow-origin": "*" } });
       }
-      return boardEtagResponse(b, request);
+      return boardEtagResponse(b, request, t0);
     }
     if (path === "/usage/report" || path === "/4ai/usage/report") {
       if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
@@ -10092,7 +10112,7 @@ export default {
         let path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
         if (path === "/ai") path = "/4ai";
         else if (path.startsWith("/ai/")) path = "/4ai/" + path.slice(4);
-        if (PUBLIC_READ.has(path)) { try { res.headers.set("access-control-allow-origin", "*"); res.headers.set("access-control-expose-headers", "traceparent, etag"); } catch (_) { /* 불변 헤더 */ } }
+        if (PUBLIC_READ.has(path)) { try { res.headers.set("access-control-allow-origin", "*"); res.headers.set("access-control-expose-headers", "traceparent, etag, server-timing, x-cache-status"); } catch (_) { /* 불변 헤더 */ } }
       }
       try { res.headers.set("traceparent", outTp); } catch (_) { /* 101 업그레이드 등 불변 머리글 */ }
       return res;

@@ -10,7 +10,7 @@ import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelo
   tokenBucketTake, EVENTS_RATE_PER_SEC, EVENTS_RATE_BURST, EVENTS_RECENT_TTL_MS,
   createDurableNonceStore, DURABLE_NONCE_MAX, DURABLE_NONCE_KEY,
   MAX_WS_TOPICS, normalizeWsTopic, parseWsTopics, wsTopicsFromQuery, topicMatches, eventKindOf, socketTopicsAllow,
-  ifNoneMatchHit } from "../src/index.js";
+  ifNoneMatchHit, etagStatusHeaders } from "../src/index.js";
 
 function makeKV() {
   const m = new Map();
@@ -8565,6 +8565,125 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   check("ETC-B: /4ai/board 별칭도 W/<etag>-zstd → 304 · 0B · 헤더 유지", rbAlias.status === 304 && (await rbAlias.text()) === "" && hdrOk(rbAlias));
   const rStaleX = await worker.fetch(new Request(base + "/ai/board", { headers: { "if-none-match": 'W/"zzzzzzzzzzzzzzzzzzzz-gzip"' } }), eenv);
   check("ETC-B: 낡은 태그 W/\"zzz…-gzip\" 는 /ai/board 200 (오탐 없음)", rStaleX.status === 200);
+}
+
+// 16-STM) 2027-01-01 (PR #108) — Server-Timing · X-Cache-Status 캐시 재검증 관측(p-j/eapi + cloudflare/workers-sdk#8373 패턴)
+//   A) 단위: etagStatusHeaders(304/200, startMs) — 헤더 이름 · desc · X-Cache-Status · ;dur=<ms>
+//   B) HTTP 끝단: /ai/brief · /ai/board (별칭 /4ai/* · /4ai/glance · /4ai/glance/rev)
+//      — 200=MISS · 304=REVALIDATED · CORS 노출(server-timing, x-cache-status) · 본문·ETag 해시 불변
+{
+  const h304 = etagStatusHeaders(304);
+  const h200 = etagStatusHeaders(200);
+  check("STM-A: 304 → Server-Timing hub-etag;desc=\"revalidated\" · X-Cache-Status REVALIDATED",
+    h304["server-timing"] === 'hub-etag;desc="revalidated"' && h304["x-cache-status"] === "REVALIDATED", JSON.stringify(h304));
+  check("STM-A: 200 → Server-Timing hub-etag;desc=\"miss\" · X-Cache-Status MISS",
+    h200["server-timing"] === 'hub-etag;desc="miss"' && h200["x-cache-status"] === "MISS", JSON.stringify(h200));
+  const hd = etagStatusHeaders(304, Date.now() - 7);
+  check("STM-A: startMs 를 넘기면 ;dur=<정수 ms> 가 붙는다",
+    /^hub-etag;desc="revalidated";dur=\d+$/.test(hd["server-timing"]) && Number(hd["server-timing"].split("dur=")[1]) >= 7,
+    hd["server-timing"]);
+
+  // ── B) HTTP 끝단 ────────────────────────────────────────────────────────────
+  const stS = (() => {
+    const m = new Map();
+    return { _m: m, storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+      async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); }, async list() { return new Map(m); } },
+      getWebSockets() { return []; }, setWebSocketAutoResponse() {} };
+  })();
+  const relayS = new BrowserRelay(stS, {});
+  const senv = { FLEET_KV: makeKV(), HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456",
+    FOURAI_TOKEN_CLAUDE: "agent-claude-1", FOURAI_TOKEN_PICKLE: "agent-pickle-1", RENDER_URL: "",
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => relayS.fetch(new Request(i, init)) }) } };
+  const seedS = await worker.fetch(new Request(base + "/4ai/state", { method: "POST",
+    headers: { authorization: "Bearer oracle-token-456", "content-type": "application/json" },
+    body: JSON.stringify({ round_id: "r-stm-1", pipeline_at: new Date().toISOString(), pipeline: { progress: "1/4", current: "claude", turns: [] },
+      hub: { build: "abc123def456", in_sync: true, doctor: { level: "ok", codes: [] },
+        quota: { claude_routine_runs: { used: 5, limit: 22, state: "green" } },
+        daily: { day: "2027-01-01", rounds: 40, reward_avg: 7.1, turns: { claude: { done: 20 } } } } }) }), senv);
+  await worker.fetch(new Request(base + "/push", { method: "POST",
+    headers: { authorization: "Bearer test-token-123", "content-type": "application/json" },
+    body: JSON.stringify({ id: "h1", cpu_pct: 12.5, disk_pct: 40, tests_ok: true, head: "abcdef123456", workers_ok: true }) }), senv);
+  await worker.fetch(new Request(base + "/ai/board", { method: "POST",
+    headers: { authorization: "Bearer agent-claude-1", "content-type": "application/json" },
+    body: JSON.stringify({ action: "add", title: "STM 관측 시험", owner: "pickle" }) }), senv);
+  check("STM-B: 준비 — 상태 게시 200", seedS.status === 200, String(seedS.status));
+
+  const MISS_RE = /^hub-etag;desc="miss";dur=\d+$/;
+  const REV_RE = /^hub-etag;desc="revalidated";dur=\d+$/;
+  const corsOk = (res) => {
+    const ex = res.headers.get("access-control-expose-headers") || "";
+    return res.headers.get("access-control-allow-origin") === "*" &&
+      ex.includes("traceparent") && ex.includes("etag") && ex.includes("server-timing") && ex.includes("x-cache-status") &&
+      /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/.test(res.headers.get("traceparent") || "");
+  };
+
+  // /ai/brief — 200(MISS) → 304(REVALIDATED)
+  const sb0 = await worker.fetch(new Request(base + "/ai/brief"), senv);
+  const sbTag = sb0.headers.get("etag") || "";
+  const sbBody = await sb0.text();
+  check("STM-B: /ai/brief 200 → Server-Timing miss · X-Cache-Status MISS · CORS 노출",
+    sb0.status === 200 && MISS_RE.test(sb0.headers.get("server-timing") || "") &&
+    sb0.headers.get("x-cache-status") === "MISS" && corsOk(sb0),
+    `${sb0.status} ${sb0.headers.get("server-timing")} ${sb0.headers.get("x-cache-status")} ${sb0.headers.get("access-control-expose-headers")}`);
+  check("STM-B: /ai/brief 본문·ETag 해시 불변(본문을 다시 해시하면 같은 ETag)",
+    /^"[0-9a-f]{20}"$/.test(sbTag) && (await briefEtagOf(JSON.parse(sbBody))) === sbTag, sbTag);
+  const sb304 = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": sbTag } }), senv);
+  const sb304Body = await sb304.text();
+  check("STM-B: /ai/brief 304 → Server-Timing revalidated · X-Cache-Status REVALIDATED · ETag · Cache-Control · CORS · traceparent 유지 · 0B",
+    sb304.status === 304 && sb304Body === "" && REV_RE.test(sb304.headers.get("server-timing") || "") &&
+    sb304.headers.get("x-cache-status") === "REVALIDATED" && sb304.headers.get("etag") === sbTag &&
+    sb304.headers.get("cache-control") === "private, no-cache" && corsOk(sb304),
+    `${sb304.status} ${sb304Body.length} ${sb304.headers.get("server-timing")} ${sb304.headers.get("x-cache-status")}`);
+  const sbAlias0 = await worker.fetch(new Request(base + "/4ai/brief"), senv);
+  const sbAlias304 = await worker.fetch(new Request(base + "/4ai/brief", { headers: { "if-none-match": sbTag } }), senv);
+  check("STM-B: /4ai/brief 별칭 200=MISS · 304=REVALIDATED 동일",
+    sbAlias0.status === 200 && MISS_RE.test(sbAlias0.headers.get("server-timing") || "") &&
+    sbAlias0.headers.get("x-cache-status") === "MISS" && sbAlias304.status === 304 &&
+    REV_RE.test(sbAlias304.headers.get("server-timing") || "") && sbAlias304.headers.get("x-cache-status") === "REVALIDATED");
+
+  // /ai/board — 200(MISS) → 304(REVALIDATED) · Cloudflare 압축 접미사 W/"<etag>-gzip" 도 같은 헤더
+  const sbd0 = await worker.fetch(new Request(base + "/ai/board"), senv);
+  const sbdTag = sbd0.headers.get("etag") || "";
+  const sbdBody = await sbd0.text();
+  check("STM-B: /ai/board 200 → Server-Timing miss · X-Cache-Status MISS · CORS 노출",
+    sbd0.status === 200 && MISS_RE.test(sbd0.headers.get("server-timing") || "") &&
+    sbd0.headers.get("x-cache-status") === "MISS" && corsOk(sbd0),
+    `${sbd0.status} ${sbd0.headers.get("server-timing")} ${sbd0.headers.get("x-cache-status")}`);
+  check("STM-B: /ai/board 본문·ETag 해시 불변(본문을 다시 해시하면 같은 ETag)",
+    /^"[0-9a-f]{20}"$/.test(sbdTag) && (await boardEtagOf(JSON.parse(sbdBody))) === sbdTag, sbdTag);
+  const sbd304 = await worker.fetch(new Request(base + "/ai/board", { headers: { "if-none-match": sbdTag } }), senv);
+  check("STM-B: /ai/board 304 → Server-Timing revalidated · X-Cache-Status REVALIDATED · 헤더 유지 · 0B",
+    sbd304.status === 304 && (await sbd304.text()) === "" && REV_RE.test(sbd304.headers.get("server-timing") || "") &&
+    sbd304.headers.get("x-cache-status") === "REVALIDATED" && sbd304.headers.get("etag") === sbdTag &&
+    sbd304.headers.get("cache-control") === "private, no-cache" && corsOk(sbd304));
+  const sbdGz = await worker.fetch(new Request(base + "/ai/board", { headers: { "if-none-match": sbdTag.replace(/"$/, '-gzip"') } }), senv);
+  check("STM-B: /ai/board W/<etag>-gzip 304 → Server-Timing revalidated · X-Cache-Status REVALIDATED · 0B",
+    sbdGz.status === 304 && (await sbdGz.text()) === "" && REV_RE.test(sbdGz.headers.get("server-timing") || "") &&
+    sbdGz.headers.get("x-cache-status") === "REVALIDATED");
+  const sbdAlias0 = await worker.fetch(new Request(base + "/4ai/board"), senv);
+  const sbdAlias304 = await worker.fetch(new Request(base + "/4ai/board", { headers: { "if-none-match": sbdTag } }), senv);
+  check("STM-B: /4ai/board 별칭 200=MISS · 304=REVALIDATED 동일 · ETag 해시 같다(본문 불변)",
+    sbdAlias0.status === 200 && MISS_RE.test(sbdAlias0.headers.get("server-timing") || "") &&
+    sbdAlias0.headers.get("x-cache-status") === "MISS" && sbdAlias0.headers.get("etag") === sbdTag &&
+    (await boardEtagOf(JSON.parse(await sbdAlias0.text()))) === sbdTag &&
+    sbdAlias304.status === 304 && REV_RE.test(sbdAlias304.headers.get("server-timing") || "") &&
+    sbdAlias304.headers.get("x-cache-status") === "REVALIDATED");
+
+  // /4ai/glance · /4ai/glance/rev — 같은 jsonEtag 도우미를 쓰므로 같이 붙는다
+  const sg0 = await worker.fetch(new Request(base + "/4ai/glance"), senv);
+  const sgTag = sg0.headers.get("etag") || "";
+  check("STM-B: /4ai/glance 200 → Server-Timing miss · X-Cache-Status MISS",
+    sg0.status === 200 && MISS_RE.test(sg0.headers.get("server-timing") || "") && sg0.headers.get("x-cache-status") === "MISS");
+  const sg304 = await worker.fetch(new Request(base + "/4ai/glance", { headers: { "if-none-match": sgTag } }), senv);
+  check("STM-B: /4ai/glance 304 → Server-Timing revalidated · X-Cache-Status REVALIDATED",
+    sg304.status === 304 && (await sg304.text()) === "" && REV_RE.test(sg304.headers.get("server-timing") || "") &&
+    sg304.headers.get("x-cache-status") === "REVALIDATED");
+  const sgr0 = await worker.fetch(new Request(base + "/4ai/glance/rev"), senv);
+  const sgrTag = sgr0.headers.get("etag") || "";
+  const sgr304 = await worker.fetch(new Request(base + "/4ai/glance/rev", { headers: { "if-none-match": sgrTag } }), senv);
+  check("STM-B: /4ai/glance/rev 200=MISS · 304=REVALIDATED",
+    sgr0.status === 200 && MISS_RE.test(sgr0.headers.get("server-timing") || "") && sgr0.headers.get("x-cache-status") === "MISS" &&
+    sgr304.status === 304 && REV_RE.test(sgr304.headers.get("server-timing") || "") && sgr304.headers.get("x-cache-status") === "REVALIDATED");
 }
 
 // 11) 없는 경로
