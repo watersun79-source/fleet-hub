@@ -4,7 +4,7 @@ import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelo
   parseTraceparent, createTraceparent, deriveChildTraceparent, traceIdOf,
   CircuitBreaker, circuitBreakers, breakerSnapshot, resetCircuitBreakers,
   WS_MAX_FRAME_CHARS, WS_MAX_RELAY_FRAME_CHARS, wsFrameTooLarge, wsSendableCloseCode, safeClosePeer,
-  boardEtagOf, hmacKidOf, parseHmacSig,
+  boardEtagOf, briefEtagOf, hmacKidOf, parseHmacSig,
   validateHlc, hlcCompare, hlcMerge, canonicalJson, sha256HexSync, MAX_HLC_FUTURE_SKEW_MS, WS_BACKPRESSURE_HIGH_WATER,
   WS_BACKPRESSURE_CLOSE_WATER, WS_CAPABILITIES, WS_MAX_BUFFERED_BYTES, WS_FANOUT_SAMPLE_CAP,
   tokenBucketTake, EVENTS_RATE_PER_SEC, EVENTS_RATE_BURST, EVENTS_RECENT_TTL_MS,
@@ -7886,6 +7886,311 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   c = await postC("agent-gemini-1", { action: "update", id: idC, state: "doing", owner: "me" });
   check("BCL-9: 다른 주인으로 doing 덮어쓰기 → 409 already_claimed", c.status === 409 && c.j.error === "already_claimed" &&
     c.j.owner === "pickle", JSON.stringify({ s: c.status, j: c.j }));
+}
+
+// 16-BET) 2027-01-01 (PR #105) — /ai/brief Hash ETag + If-None-Match 304 · Serialize-Once Fanout
+//   A) brief ETag: 결정적 해시(now · *ago_s · *age_s 무시 · 키 정렬) · 200 ETag · 304 빈 본문 · 상태 바뀌면 새 ETag
+//   B) HTTP: /ai/brief · /4ai/brief 별칭 · If-None-Match(* · W/ · 목록) · 본문 무변경 · CORS · traceparent
+//   C) FleetEventHub.publish() — 이벤트 JSON 은 소켓 수와 무관하게 모양별 한 번(full 1 + wake 1) · 디바운스 flush 재사용
+{
+  // ── A) briefEtagOf — 결정적 해시 ─────────────────────────────────────────────
+  const mkBrief = (over = {}) => ({
+    ok: true, now: 1767200001, level: "ok", why: [],
+    nodes: { h1: { ok: true, age_s: 3, tests_ok: true, head: "abcdef123456", cpu_pct: 12.5, disk_pct: 40 } },
+    hub: { build: "abc123def456", in_sync: true, selfupdate: null, lease: null },
+    doctor: { level: "ok", codes: [] },
+    pipeline: { round_id: "r-bet", progress: "2/4", current: "gemini", state_age_s: 5 },
+    quota: { claude_routine_runs: "5/22 green" },
+    render_age_s: 20, auto_healed: null,
+    pickle_inbox: { node: "h1", pending: 0, by_level: {}, ack_upto: 1, ack_received: 1, ack_hint: null, urgent: [{ seq: 1, level: "info", at: "2027-01-01T03:00", text: "안내" }] },
+    relay: null, usage_hot: null,
+    board: { open: 1, blocked: 0, for_pickle: ["T1 todo·pickle 하나"], top: [], hourly: null },
+    muse: { state: "doing", doing: "일", ago_s: 30, stale: false },
+    daily: { day: "2026-12-31", rounds: 40, reward_avg: 7.1, turns_done: { claude: 20 } }, act: [], ...over,
+  });
+  const br1 = mkBrief();
+  const br2 = mkBrief({ now: 1767200060,
+    nodes: { h1: { ok: true, age_s: 61, tests_ok: true, head: "abcdef123456", cpu_pct: 12.5, disk_pct: 40 } },
+    pipeline: { round_id: "r-bet", progress: "2/4", current: "gemini", state_age_s: 63 },
+    render_age_s: 68, muse: { state: "doing", doing: "일", ago_s: 90, stale: false } });
+  const eB1 = await briefEtagOf(br1), eB2 = await briefEtagOf(br2);
+  check("BET-A: briefEtagOf — 강한 ETag 20hex(따옴표) · now·age_s·ago_s·state_age_s 만 다르면 같은 값",
+    /^"[0-9a-f]{20}"$/.test(eB1) && eB1 === eB2, `${eB1} ${eB2}`);
+  const brReordered = Object.fromEntries(Object.keys(br1).reverse().map((k) => [k, br1[k]]));
+  check("BET-A: 키 순서가 달라도 같은 ETag(정렬 직렬화)", (await briefEtagOf(brReordered)) === eB1);
+  const brLevel = mkBrief({ level: "critical", why: ["node_silent:h1"] });
+  check("BET-A: level·why 가 바뀌면 ETag 도 바뀐다", (await briefEtagOf(brLevel)) !== eB1);
+  const brBoard = mkBrief({ board: { open: 2, blocked: 0, for_pickle: ["T1 todo·pickle 하나", "T2 todo·pickle 둘"], top: [], hourly: null } });
+  check("BET-A: board 가 바뀌면(pending/for_pickle) ETag 도 바뀐다", (await briefEtagOf(brBoard)) !== eB1);
+  const brDoc = mkBrief({ doctor: { level: "warn", codes: ["warn:tests_failing:h1"] } });
+  check("BET-A: doctor 가 바뀌면 ETag 도 바뀐다", (await briefEtagOf(brDoc)) !== eB1);
+  const brRound = mkBrief({ pipeline: { ...br1.pipeline, round_id: "r-other" } });
+  check("BET-A: pipeline.round_id 가 바뀌면 ETag 도 바뀐다", (await briefEtagOf(brRound)) !== eB1);
+  const brHead = mkBrief({ nodes: { h1: { ...br1.nodes.h1, head: "999999999999" } } });
+  check("BET-A: nodes.head 가 바뀌면 ETag 도 바뀐다", (await briefEtagOf(brHead)) !== eB1);
+  const brPending = mkBrief({ pickle_inbox: { ...br1.pickle_inbox, pending: 1 } });
+  check("BET-A: pickle_inbox.pending 이 바뀌면 ETag 도 바뀐다", (await briefEtagOf(brPending)) !== eB1);
+  check("BET-A: 안쪽 at(긴급 알림 시각)은 뜻 — 바뀌면 ETag 도 바뀐다",
+    (await briefEtagOf(mkBrief({ pickle_inbox: { ...br1.pickle_inbox, urgent: [{ seq: 1, level: "info", at: "2027-01-01T03:05", text: "안내" }] } }))) !== eB1);
+
+  // ── B) HTTP — /ai/brief · /ai/brief 별칭 ─────────────────────────────────────
+  const stK = (() => {
+    const m = new Map();
+    return { _m: m, storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+      async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); }, async list() { return new Map(m); } },
+      getWebSockets() { return []; }, setWebSocketAutoResponse() {} };
+  })();
+  const relayK = new BrowserRelay(stK, {});
+  const kenv = { FLEET_KV: makeKV(), HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456",
+    FOURAI_TOKEN_CLAUDE: "agent-claude-1", FOURAI_TOKEN_PICKLE: "agent-pickle-1", RENDER_URL: "",
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => relayK.fetch(new Request(i, init)) }) } };
+  // 상태 게시는 실제 경로(POST /4ai/state · 오라클 토큰)로 — KV 직통 put 은 DO 캐시를 건너뛴다
+  const seedStateB = async (round, docLevel, codes) => (await worker.fetch(new Request(base + "/4ai/state", { method: "POST",
+    headers: { authorization: "Bearer oracle-token-456", "content-type": "application/json" },
+    body: JSON.stringify({ round_id: round, pipeline_at: new Date().toISOString(), pipeline: { progress: "2/4", current: "gemini", turns: [] },
+      hub: { build: "abc123def456", in_sync: true, doctor: { level: docLevel, codes },
+        quota: { claude_routine_runs: { used: 5, limit: 22, state: "green" } },
+        daily: { day: "2026-12-31", rounds: 40, reward_avg: 7.1, turns: { claude: { done: 20 } } } } }) }), kenv)).status;
+  const seedRes = await seedStateB("r-etag-1", "ok", []);
+  check("BET-B: 준비 — POST /4ai/state 200(오라클 토큰)", seedRes === 200, String(seedRes));
+  const pushB = (body) => worker.fetch(new Request(base + "/push", { method: "POST",
+    headers: { authorization: "Bearer test-token-123", "content-type": "application/json" }, body: JSON.stringify(body) }), kenv);
+  await pushB({ id: "h1", cpu_pct: 12.5, disk_pct: 40, tests_ok: true, head: "abcdef123456", workers_ok: true });
+  const addBoardB = (title) => worker.fetch(new Request(base + "/ai/board", { method: "POST",
+    headers: { authorization: "Bearer agent-claude-1", "content-type": "application/json" },
+    body: JSON.stringify({ action: "add", title, owner: "pickle" }) }), kenv);
+  await addBoardB("BET 시험 하나");
+
+  const t1 = await worker.fetch(new Request(base + "/ai/brief"), kenv);
+  const tag1 = t1.headers.get("etag") || "";
+  const j1 = await t1.json();
+  check("BET-B: GET /ai/brief 200 · 강한 ETag 20hex · Cache-Control private, no-cache · JSON",
+    t1.status === 200 && /^"[0-9a-f]{20}"$/.test(tag1) && t1.headers.get("cache-control") === "private, no-cache" &&
+    (t1.headers.get("content-type") || "").includes("application/json"), `${t1.status} ${tag1} ${t1.headers.get("cache-control")}`);
+  check("BET-B: 본문은 예전 그대로 — 새 필드 없음 · now 숫자 · level · board · doctor · daily",
+    j1.ok === true && typeof j1.now === "number" && j1.level === "ok" && !("etag" in j1) &&
+    j1.hub.build === "abc123def456" && j1.board.open === 1 && Array.isArray(j1.board.for_pickle) &&
+    j1.doctor.level === "ok" && j1.daily && j1.daily.day === "2026-12-31" && j1.nodes.h1.head === "abcdef123456",
+    JSON.stringify(Object.keys(j1)));
+  check("BET-B: CORS · etag 노출 · traceparent", t1.headers.get("access-control-allow-origin") === "*" &&
+    (t1.headers.get("access-control-expose-headers") || "").includes("etag") &&
+    /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/.test(t1.headers.get("traceparent") || ""),
+    `${t1.headers.get("access-control-expose-headers")} ${t1.headers.get("traceparent")}`);
+
+  // 다음 초로 넘어가 재폴링 — now(벽시계)는 달라졌는데 ETag 는 같다
+  await new Promise((r) => setTimeout(r, 1060 - (Date.now() % 1000)));
+  const t2 = await worker.fetch(new Request(base + "/ai/brief"), kenv);
+  const j2 = await t2.json();
+  check("BET-B: 다음 초 재폴링 — now 는 달라졌는데 ETag 는 그대로(200)",
+    t2.status === 200 && t2.headers.get("etag") === tag1 && j2.now !== j1.now, `${tag1} ${t2.headers.get("etag")} now ${j1.now}/${j2.now}`);
+
+  // If-None-Match 일치 → 304 · 빈 본문 · 같은 ETag · 헤더 유지
+  let t3 = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": tag1 } }), kenv);
+  const t3body = await t3.text();
+  check("BET-B: If-None-Match 일치 → 304 · 빈 본문(0B) · 같은 ETag · Cache-Control", t3.status === 304 && t3body === "" &&
+    t3.headers.get("etag") === tag1 && t3.headers.get("cache-control") === "private, no-cache", `${t3.status} ${t3body.length}`);
+  check("BET-B: 304 에도 CORS · etag 노출 · traceparent 유지", t3.headers.get("access-control-allow-origin") === "*" &&
+    (t3.headers.get("access-control-expose-headers") || "").includes("etag") &&
+    /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/.test(t3.headers.get("traceparent") || ""), t3.headers.get("traceparent"));
+  t3 = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": "*" } }), kenv);
+  check("BET-B: If-None-Match * → 304", t3.status === 304 && (await t3.text()) === "");
+  t3 = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": "W/" + tag1 } }), kenv);
+  check("BET-B: 약한 형식 W/<etag> → 304", t3.status === 304);
+  t3 = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": '"aaaaaaaaaaaaaaaaaaaa", ' + tag1 } }), kenv);
+  check("BET-B: 쉼표 목록 중 하나가 맞아도 304", t3.status === 304);
+  t3 = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": '"00000000000000000000"' } }), kenv);
+  const t3j = await t3.json();
+  check("BET-B: 안 맞으면 200 + 본문 + 같은 ETag", t3.status === 200 && (await Promise.resolve(t3.headers.get("etag") === tag1)) && t3j.ok === true && typeof t3j.now === "number");
+  t3 = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": "not-an-etag" } }), kenv);
+  check("BET-B: 이상한 If-None-Match 도 200", t3.status === 200);
+
+  // /4ai/brief 별칭도 똑같다
+  const t4 = await worker.fetch(new Request(base + "/4ai/brief"), kenv);
+  check("BET-B: /4ai/brief 별칭도 같은 ETag", t4.status === 200 && t4.headers.get("etag") === tag1, `${t4.headers.get("etag")} vs ${tag1}`);
+  const t4n = await worker.fetch(new Request(base + "/4ai/brief", { headers: { "if-none-match": tag1 } }), kenv);
+  check("BET-B: /4ai/brief 별칭도 If-None-Match 304", t4n.status === 304 && (await t4n.text()) === "");
+
+  // 변형(full=1 · daily=0)은 본문이 다르니 ETag 도 다르다
+  const tFull = await worker.fetch(new Request(base + "/ai/brief?full=1"), kenv);
+  const tagFull = tFull.headers.get("etag") || "";
+  check("BET-B: ?full=1 은 다른 ETag(본문 모양이 다르다 · 강한 20hex)", tFull.status === 200 && /^"[0-9a-f]{20}"$/.test(tagFull) && tagFull !== tag1, `${tagFull} ${tag1}`);
+  const tNoDaily = await worker.fetch(new Request(base + "/ai/brief?daily=0"), kenv);
+  const tagNoDaily = tNoDaily.headers.get("etag") || "";
+  check("BET-B: ?daily=0 은 다른 ETag(daily 빠짐) · 그 ETag 로 다시 부르면 304", tagNoDaily !== tag1 &&
+    (await worker.fetch(new Request(base + "/ai/brief?daily=0", { headers: { "if-none-match": tagNoDaily } }), kenv)).status === 304, `${tagNoDaily} ${tag1}`);
+  check("BET-B: ?full=1 의 ETag 는 compact ETag 로 304 가 아니다(모양이 다르다)",
+    (await worker.fetch(new Request(base + "/ai/brief?full=1", { headers: { "if-none-match": tag1 } }), kenv)).status === 200);
+
+  // 보드가 바뀌면(새 일 추가) 옛 ETag → 200 · 새 ETag · 다시 304
+  await addBoardB("BET 시험 둘");
+  const t5 = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": tag1 } }), kenv);
+  const tag2 = t5.headers.get("etag") || "";
+  const j5 = await t5.json();
+  check("BET-B: 보드가 바뀌면 옛 ETag 로는 200 · 새 ETag · board.open 2", t5.status === 200 && tag2 !== tag1 &&
+    /^"[0-9a-f]{20}"$/.test(tag2) && j5.board.open === 2, `${t5.status} ${tag2} open=${j5.board.open}`);
+  check("BET-B: 새 ETag 로 다시 부르면 304",
+    (await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": tag2 } }), kenv)).status === 304);
+
+  // 상태가 바뀌면(회차 · doctor) 새 ETag
+  const seed2 = await seedStateB("r-etag-2", "warn", ["warn:tests_failing:h1"]);
+  check("BET-B: 준비 — 두 번째 상태 게시 200", seed2 === 200, String(seed2));
+  const t6 = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": tag2 } }), kenv);
+  const tag3 = t6.headers.get("etag") || "";
+  const j6 = await t6.json();
+  check("BET-B: 상태 변화(round_id · level warn) → 옛 ETag 200 · 새 ETag · level warn · round_id", t6.status === 200 && tag3 !== tag2 &&
+    j6.level === "warn" && j6.doctor.level === "warn" && j6.pipeline.round_id === "r-etag-2", `${t6.status} ${tag3} ${j6.level}`);
+  check("BET-B: 바뀐 뒤 새 ETag 는 304",
+    (await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": tag3 } }), kenv)).status === 304);
+
+  // ── C) Serialize-Once Fanout (FleetEventHub.publish) ─────────────────────────
+  class WsBet {
+    constructor() { this.att = null; this.sent = []; this.closed = false; this.readyState = 1; this.closeCalls = []; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att ? this.att : null; }   // 스파이 대상이 아니게 JSON 없이 — 런타임 첨부 읽기 흉내
+    send(s) { if (this.closed || this.readyState !== 1) throw new Error("closed"); this.sent.push(s); }
+    close(code, reason) { this.closed = true; this.closeCalls.push([code, reason]); this.closeCode = code; this.closeReason = reason; this.readyState = 2; }
+  }
+  function wsStateBet() {
+    const m = new Map(); const sockets = [];
+    return {
+      _m: m, _sockets: sockets,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+      },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); },
+      getWebSockets() { return sockets.slice(); },
+      setWebSocketAutoResponse(p) { this._auto = p; },
+      waitUntil(p) { (this._waits = this._waits || []).push(p); },
+    };
+  }
+  const RealResponseB = globalThis.Response;
+  const hadPairB = Object.prototype.hasOwnProperty.call(globalThis, "WebSocketPair");
+  const RealPairB = globalThis.WebSocketPair;
+  class NodeResponse101B extends RealResponseB {
+    constructor(body, init) {
+      if (init && Number(init.status) === 101) { super(null, { headers: init.headers || {} }); this._wsStatus = 101; this.webSocket = init.webSocket || null; }
+      else super(body, init);
+    }
+    get status() { return this._wsStatus || super.status; }
+  }
+  globalThis.Response = NodeResponse101B;
+  globalThis.WebSocketPair = class { constructor() { this[0] = { side: "client" }; this[1] = new WsBet(); this[1].side = "server"; } };
+  const connB = async (hub, st, qs) => {
+    await hub.fetch(new Request("https://events/ws?" + qs, { headers: { upgrade: "websocket" } }));
+    return st._sockets[st._sockets.length - 1];
+  };
+  const statsB = async (hub) => (await hub.fetch(new Request("https://events/stats"))).json();
+  // SSE 클라이언트 더블 — publish 가 c.send(text) 를 부르는 것만 그대로 받아 적는다
+  const addSseB = (hub, box) => {
+    const id = ++hub.cid;
+    const c = { id, since: Date.now(), label: "sbet", dead: false, chain: Promise.resolve() };
+    c.send = (t) => { box.push(t); return c.chain; };
+    hub.clients.set(id, c);
+    return c;
+  };
+  // publish 한 번 동안 JSON.stringify 가 몇 번 불렸나 — 소켓 수에 비례하지 않아야 한다
+  const countStringifyB = async (fn) => {
+    const orig = JSON.stringify; let n = 0;
+    JSON.stringify = function (...a) { n++; return orig.apply(JSON, a); };
+    try { const out = await fn(); return { n, out }; } finally { JSON.stringify = orig; }
+  };
+  try {
+    // BET-C1) 0에서 시작 · 소켓 1개 publish → full 직렬화 1번 · 문자열은 예전과 한 글자도 다르지 않다
+    const stB1 = wsStateBet();
+    const hubB1 = new FleetEventHub(stB1, { EVENTS_PING_MS: "60000", EVENTS_RATE_ENABLED: "0" });
+    const s0 = await statsB(hubB1);
+    check("BET-C: 새 허브 /stats ws_fanout_serialized = 0 · 기존 ws_fanout_* 필드 유지", s0.ws_fanout_serialized === 0 &&
+      typeof s0.ws_fanout_total === "number" && typeof s0.ws_fanout_ms_p50 === "object", JSON.stringify({ s: s0.ws_fanout_serialized, t: s0.ws_fanout_total }));
+    const fa1 = await connB(hubB1, stB1, "slot=bet-f1");
+    const p1 = await hubB1.publish({ type: "note", text: "bet-one", at: "2027-01-01T06:00:01.000Z" });
+    const s1 = await statsB(hubB1);
+    const expFull = `id: ${p1.id}\nevent: update\ndata: ${JSON.stringify({ type: "note", text: "bet-one", at: "2027-01-01T06:00:01.000Z" })}\n\n`;
+    check("BET-C: full 소켓 1개 publish — ws_fanout_serialized 1(full 1) · 소켓은 예전과 같은 SSE 한 덩이(sent 1)",
+      s1.ws_fanout_serialized === 1 && fa1.sent.length === 1 && fa1.sent[0] === expFull, `${s1.ws_fanout_serialized} ${JSON.stringify(fa1.sent[0])}`);
+
+    // BET-C2) 같은 허브에 full 소켓을 6개로 늘려도 직렬화 횟수는 그대로(JSON.stringify 호출 수까지 같다)
+    for (let i = 2; i <= 6; i++) await connB(hubB1, stB1, "slot=bet-f" + i);
+    const cnt1 = await countStringifyB(() => hubB1.publish({ type: "note", text: "bet-many", at: "2027-01-01T06:00:02.000Z" }));
+    const s2 = await statsB(hubB1);
+    const fullSockets = [fa1, ...stB1._sockets.slice(1)];
+    check("BET-C: full 소켓 6개 publish — ws_fanout_serialized 는 1만 늘어남(2) · 6개 모두 같은 문자열 수신",
+      s2.ws_fanout_serialized === 2 && fullSockets.every((w) => w.sent[w.sent.length - 1] === fa1.sent[1]) &&
+      fa1.sent.length === 2 && stB1._sockets.slice(1).every((w) => w.sent.length === 1) &&
+      fa1.sent[1].includes('"text":"bet-many"') && !fa1.sent[1].includes('"n":'),
+      `ser=${s2.ws_fanout_serialized} lens=${fullSockets.map((w) => w.sent.length).join(",")}`);
+
+    // BET-C3) 1개일 때와 6개일 때 JSON.stringify 호출 수가 같다(소켓 수에 비례하지 않는다)
+    const stB1b = wsStateBet();
+    const hubB1b = new FleetEventHub(stB1b, { EVENTS_PING_MS: "60000", EVENTS_RATE_ENABLED: "0" });
+    await connB(hubB1b, stB1b, "slot=bet-solo");
+    const cntSolo = await countStringifyB(() => hubB1b.publish({ type: "note", text: "bet-one", at: "2027-01-01T06:00:01.000Z" }));
+    check("BET-C: JSON.stringify 스파이 — full 소켓 1개와 6개 publish 의 호출 수가 같다", cntSolo.n === cnt1.n && cnt1.n > 0,
+      `solo=${cntSolo.n} many=${cnt1.n}`);
+
+    // BET-C4) wake 소켓 3개(즉시) — wake 1줄만 한 번 직렬화 · 셋 다 같은 문자열 · full 텍스트는 만들지도 않는다
+    const stB2 = wsStateBet();
+    const hubB2 = new FleetEventHub(stB2, { EVENTS_PING_MS: "60000", EVENTS_RATE_ENABLED: "0" });
+    const wA = await connB(hubB2, stB2, "slot=bet-w1&mode=wake&debounce=0");
+    const wB = await connB(hubB2, stB2, "slot=bet-w2&mode=wake&debounce=0");
+    const wC = await connB(hubB2, stB2, "slot=bet-w3&mode=wake&debounce=0");
+    const cntW = await countStringifyB(() => hubB2.publish({ type: "board", action: "update", id: "T9", state: "doing", owner: "pickle", at: "2027-01-01T06:00:03.000Z" }));
+    const sW = await statsB(hubB2);
+    const wj = JSON.parse(wA.sent[0] || "null");
+    check("BET-C: wake 즉시 소켓 3개 — ws_fanout_serialized 1(wake 1줄만) · 셋 다 같은 1줄 · 모양 {type,seq,kind,at}",
+      sW.ws_fanout_serialized === 1 && wA.sent.length === 1 && wA.sent[0] === wB.sent[0] && wB.sent[0] === wC.sent[0] &&
+      wj && wj.type === "wake" && wj.seq > 0 && wj.kind === "board" && wj.at === "2027-01-01T06:00:03.000Z" &&
+      Object.keys(wj).sort().join(",") === "at,kind,seq,type", JSON.stringify(wj));
+
+    // BET-C5) 섞인 허브 — full 2 · wake(즉시) 2 · wake(디바운스) 1 · SSE 더블 2 → publish 한 번에 직렬화는 정확히 2(full 1 + wake 1)
+    const stB3 = wsStateBet();
+    const hubB3 = new FleetEventHub(stB3, { EVENTS_PING_MS: "60000", EVENTS_RATE_ENABLED: "0", EVENTS_WAKE_DEBOUNCE_MS: "5000", EVENTS_WAKE_MAXWAIT_MS: "5000" });
+    const mf1 = await connB(hubB3, stB3, "slot=bet-mf1");
+    const mf2 = await connB(hubB3, stB3, "slot=bet-mf2");
+    const mw1 = await connB(hubB3, stB3, "slot=bet-mw1&mode=wake&debounce=0");
+    const mw2 = await connB(hubB3, stB3, "slot=bet-mw2&mode=wake&debounce=0");
+    const md1 = await connB(hubB3, stB3, "slot=bet-md1&mode=wake");
+    const sseBox1 = [], sseBox2 = [];
+    addSseB(hubB3, sseBox1); addSseB(hubB3, sseBox2);
+    const sentBefore = stB3._sockets.map((w) => w.sent.length);
+    const pm = await hubB3.publish({ type: "state", round_id: "r-bet", progress: "3/4", at: "2027-01-01T06:00:04.000Z" });
+    const sM = await statsB(hubB3);
+    check("BET-C: 섞인 허브(2 full · 2 wake 즉시 · 1 wake 디바운스 · 2 SSE) publish 1회 → ws_fanout_serialized 정확히 2",
+      sM.ws_fanout_serialized === 2 && sM.ws_debounce_pending === 1 && sM.clients === 2 && sM.ws_wake === 3,
+      JSON.stringify({ ser: sM.ws_fanout_serialized, pend: sM.ws_debounce_pending, cl: sM.clients, wake: sM.ws_wake }));
+    check("BET-C: full 2 + SSE 2 는 모두 같은 SSE 한 덩이 · wake 2 는 같은 1줄 · 디바운스 소켓은 아직 0줄",
+      mf1.sent.length === sentBefore[0] + 1 && mf2.sent.length === sentBefore[1] + 1 &&
+      mf1.sent[mf1.sent.length - 1] === mf2.sent[mf2.sent.length - 1] && mf1.sent[mf1.sent.length - 1] === sseBox1[0] && sseBox1[0] === sseBox2[0] &&
+      mf1.sent[mf1.sent.length - 1] === `id: ${pm.id}\nevent: update\ndata: ${JSON.stringify({ type: "state", round_id: "r-bet", progress: "3/4", at: "2027-01-01T06:00:04.000Z" })}\n\n` &&
+      mw1.sent.length === 1 && mw1.sent[0] === mw2.sent[0] && JSON.parse(mw1.sent[0]).seq === pm.id && md1.sent.length === 0,
+      JSON.stringify({ f: [mf1.sent.length, mf2.sent.length], sse: [sseBox1.length, sseBox2.length], w: [mw1.sent.length, mw2.sent.length], d: md1.sent.length }));
+
+    // BET-C6) 워커 경유 /ai/events?stats=1 도 ws_fanout_serialized 노출
+    const wenvB = { FLEET_KV: makeKV(), EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hubB3.fetch(new Request(i, init)) }) } };
+    const wrB = await worker.fetch(new Request(base + "/ai/events?stats=1"), wenvB);
+    const wjB = await wrB.json();
+    check("BET-C: GET /ai/events?stats=1 → ws_fanout_serialized 2 + 기존 지표 유지", wrB.status === 200 && wjB.ws_fanout_serialized === 2 &&
+      typeof wjB.ws_fanout_total === "number" && typeof wjB.ws_fanout_ms_p50 === "number", JSON.stringify({ s: wrB.status, ser: wjB.ws_fanout_serialized }));
+
+    // BET-C7) 디바운스 flush 재사용 — 같은 이벤트 e 를 두 소켓이 각자 flush 해도 wakeLine 직렬화는 첫 flush 1번뿐(두 번째 0)
+    const stB4 = wsStateBet();
+    const hubB4 = new FleetEventHub(stB4, { EVENTS_PING_MS: "60000", EVENTS_RATE_ENABLED: "0", EVENTS_WAKE_DEBOUNCE_MS: "5000", EVENTS_WAKE_MAXWAIT_MS: "5000" });
+    const db1 = await connB(hubB4, stB4, "slot=bet-db1&mode=wake");
+    const db2 = await connB(hubB4, stB4, "slot=bet-db2&mode=wake");
+    const pd = await hubB4.publish({ type: "note", text: "bet-deb", at: "2027-01-01T06:00:05.000Z" });
+    const sD0 = await statsB(hubB4);
+    const flush1 = await countStringifyB(async () => { hubB4.flushWake(db1); return db1.sent[0]; });
+    const flush2 = await countStringifyB(async () => { hubB4.flushWake(db2); return db2.sent[0]; });
+    check("BET-C: 디바운스 — publish 중 직렬화 0(아직 안 보냄) · 첫 flush 1번 · 두 번째 flush 0번(문자열 재사용) · 둘은 같은 1줄",
+      sD0.ws_fanout_serialized === 0 && sD0.ws_debounce_pending === 2 && flush1.n === 1 && flush2.n === 0 &&
+      typeof flush1.out === "string" && flush1.out === flush2.out && JSON.parse(flush1.out).seq === pd.id &&
+      JSON.parse(flush1.out).type === "wake", JSON.stringify({ ser: sD0.ws_fanout_serialized, p: sD0.ws_debounce_pending, f1: flush1.n, f2: flush2.n }));
+  } finally {
+    globalThis.Response = RealResponseB;
+    if (hadPairB) globalThis.WebSocketPair = RealPairB; else delete globalThis.WebSocketPair;
+  }
 }
 
 // 11) 없는 경로
