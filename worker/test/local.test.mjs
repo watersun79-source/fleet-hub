@@ -15,7 +15,8 @@ import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelo
   setMicroCacheEnabled, setMicroCacheL2, clearMicroCacheL1, invalidateMicroCache, getMicroCacheStats, resetMicroCacheStats,
   getIsolateInfo, HUB_ISOLATE_HEADER, MICRO_CACHE_SCOPE,
   MICRO_CACHE_TTL_MS, MICRO_CACHE_TTL_MAX_MS, MICRO_CACHE_MAX_ENTRIES, MICRO_CACHE_L2_KEYS, MICRO_CACHE_L2_ORIGIN,
-  MICRO_CACHE_L2_FRESH_MS, MICRO_CACHE_L2_SWR_MS, MICRO_CACHE_SWR_GRACE_MS, MICRO_CACHE_STALE_AT_HEADER } from "../src/index.js";
+  MICRO_CACHE_L2_FRESH_MS, MICRO_CACHE_L2_SWR_MS, MICRO_CACHE_SWR_GRACE_MS, MICRO_CACHE_STALE_AT_HEADER,
+  MICRO_CACHE_L2_SIE_MS, MICRO_CACHE_L2_MAX_AGE_S, microCacheSieAttempt } from "../src/index.js";
 
 // 2027-01-01 (PR #110): isolate 마이크로 캐시는 프로덕션 기본 켜짐이다. 기존 시험들은 KV 를 직접
 // 바꿔 즉시 반영을 기대하거나, 연속 호출에서 매번 MISS/REVALIDATED 를 확인하므로 여기서는 끄고
@@ -9478,7 +9479,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
 // 16-L2C) 2027-01-01 (PR #112) — PoP 공유 L2(caches.default) 마이크로 캐시
 //   T647: 같은 PoP 라도 isolate 가 나뉘면 L1 Map 이 비어 연속 6회 중 hit 1회뿐(103~131ms 재계산).
 //   ① MISS → L2 put(합성 키 URL · public max-age=3 · etag · x-micro-stored-at · 클라이언트 헤더는 종전 그대로)
-//   ※ PR #115(SWR)부터 합성 키 Cache-Control 은 `public, max-age=15` + `x-hub-stale-at` — 여기 값 단언만 그에 맞춰 갱신.
+//   ※ PR #115(SWR)부터 합성 키 Cache-Control 은 `public, max-age=15` + `x-hub-stale-at`, PR #116(SIE)부터 `public, max-age=60` — 여기 값 단언만 그에 맞춰 갱신.
 //   ② 다른 isolate(L1 clear) → l2-hit 200 · 저장소 호출 0 · L1 워밍업(size 1) → 다음 요청은 L1 hit
 //   ③ L2 revalidated-fast 304(0B · l2_fast304) · ④ board · glance 도 L2 공유(glance 는 no-store)
 //   ⑤ POST /4ai/board · /4ai/state 쓰기 → 알려진 canonical 키 6종 L2 delete
@@ -9581,8 +9582,8 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       /^"[0-9a-f]{20}"$/.test(l2Tag) && s0.headers.get("cache-control") === "private, no-cache" &&
       s0.headers.get("vary") === "Accept-Encoding" && s0.headers.get("x-micro-stored-at") === null &&
       JSON.parse(s0Text).ok === true, `${s0.status} ${s0.headers.get("server-timing")} cc=${s0.headers.get("cache-control")}`);
-    check("L2C-1: ctx.waitUntil 로 put 1건 · 합성 키 /brief:compact:daily · 내부 헤더 public max-age=15(SWR) · etag · json · stored-at",
-      waited.length === 1 && mockL2._calls.put === 1 && !!storedBrief && storedBrief.headers["cache-control"] === "public, max-age=15" &&
+    check("L2C-1: ctx.waitUntil 로 put 1건 · 합성 키 /brief:compact:daily · 내부 헤더 public max-age=60(SIE) · etag · json · stored-at",
+      waited.length === 1 && mockL2._calls.put === 1 && !!storedBrief && storedBrief.headers["cache-control"] === "public, max-age=60" &&
       storedBrief.headers.etag === l2Tag && (storedBrief.headers["content-type"] || "").startsWith("application/json; charset=utf-8") &&
       Number(storedBrief.headers["x-micro-stored-at"]) > 0 && storedBrief.body === s0Text,
       `waited=${waited.length} keys=${JSON.stringify(mockL2._calls.putKeys)} hdr=${JSON.stringify(storedBrief && storedBrief.headers)}`);
@@ -9628,9 +9629,9 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     const bd0Text = await bd0.text();
     const bdTag = bd0.headers.get("etag") || "";
     await sleep(5);
-    check("L2C-4: /ai/board MISS → L2 put(/board:default) · public max-age=15(SWR)",
+    check("L2C-4: /ai/board MISS → L2 put(/board:default) · public max-age=60(SIE)",
       bd0.status === 200 && bd0.headers.get("x-cache-status") === "MISS" && mockL2._store.has("/board:default") &&
-      mockL2._store.get("/board:default").headers["cache-control"] === "public, max-age=15" &&
+      mockL2._store.get("/board:default").headers["cache-control"] === "public, max-age=60" &&
       mockL2._store.get("/board:default").headers.etag === bdTag, `store=${[...mockL2._store.keys()].join(",")}`);
     clearMicroCacheL1();
     const bd1 = await worker.fetch(new Request(base + "/ai/board"), lenv);
@@ -9873,12 +9874,12 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     const hI2 = await hResI2.json();
     const MC_LEGACY_KEYS = ["enabled", "size", "gen", "hits", "fast304", "misses", "hit_rate_pct", "ttl_ms", "max_entries",
       "l2_enabled", "l2_hits", "l2_fast304", "l2_misses", "l2_errors"];
-    check("ISO-2: /health micro_cache — scope per-isolate · isolate_id === getIsolateInfo().isolate_id · isolate_uptime_s 정수 >= 0 · 두 번 호출에 불변/비감소 · 기존 14필드 + ISO 3 + SWR 3(PR #115)",
+    check("ISO-2: /health micro_cache — scope per-isolate · isolate_id === getIsolateInfo().isolate_id · isolate_uptime_s 정수 >= 0 · 두 번 호출에 불변/비감소 · 기존 14필드 + ISO 3 + SWR 3(PR #115) + SIE 1(PR #116)",
       hResI1.status === 200 && hI1.ok === true && hI1.micro_cache.scope === "per-isolate" &&
       hI1.micro_cache.isolate_id === iso1.isolate_id && hI2.micro_cache.isolate_id === hI1.micro_cache.isolate_id &&
       Number.isInteger(hI1.micro_cache.isolate_uptime_s) && hI1.micro_cache.isolate_uptime_s >= 0 &&
       hI2.micro_cache.isolate_uptime_s >= hI1.micro_cache.isolate_uptime_s &&
-      MC_LEGACY_KEYS.every((k) => k in hI1.micro_cache) && Object.keys(hI1.micro_cache).length === MC_LEGACY_KEYS.length + 6,
+      MC_LEGACY_KEYS.every((k) => k in hI1.micro_cache) && Object.keys(hI1.micro_cache).length === MC_LEGACY_KEYS.length + 7,
       JSON.stringify(hI1.micro_cache));
 
     // ② 기준(캐시 끈 예전 경로) — ETag · 본문 · 헤더
@@ -10028,7 +10029,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
 
 // 16-SWR) 2027-01-01 (PR #115) — L2 Stale-While-Revalidate + Coalesce(ctx.waitUntil)
 //   max-sixty/tend#449(a75c518) — 모듈 스코프 Promise 공유 금지, x-hub-stale-at 헤더 범프-put + ctx.waitUntil 로만 병합.
-//   ① MISS put 내부 헤더(public max-age=15 · x-hub-stale-at ≈ now+3000 · 클라이언트 헤더 무변경)
+//   ① MISS put 내부 헤더(public max-age=15 → PR #116 부터 60 · x-hub-stale-at ≈ now+3000 · 클라이언트 헤더 무변경)
 //   ② 신선 구간 l2-hit 무변경 · ③ Stale 구간 즉시 200 STALE(l2-stale · 무대기 · l2_stale_hits/l2_swr_refreshes)
 //   ④ bump-put(stale-at→now+GRACE 10s) 뒤 다른 isolate 요청은 l2-hit 로 병합 · ⑤ 갱신 완료 시 새 ETag/본문으로 L1·L2 덮어씀
 //   ⑥ Stale + If-None-Match → 304 REVALIDATED(l2-stale) · ⑦ bump 중 무효화 → 세대 불일치 스킵 + 사본 되돌림
@@ -10108,7 +10109,7 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     const drainS = async () => { const ps = waitedS; waitedS = []; await Promise.all(ps); };
     const mkey = "/brief:compact:daily";
 
-    // ① MISS → L2 put 내부 헤더 (SWR: public max-age=15 · x-hub-stale-at ≈ now+3000)
+    // ① MISS → L2 put 내부 헤더 (SWR+SIE: public max-age=60 · x-hub-stale-at ≈ now+3000)
     const t0S = Date.now();
     const m0 = await worker.fetch(new Request(base + "/ai/brief"), senv, ctxS);
     const m0Text = await m0.text();
@@ -10119,10 +10120,10 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     const oldHeaders = ent0 ? { ...ent0.headers } : {};
     const oldBody = ent0 ? ent0.body : "";
     const staleAt0 = Number(oldHeaders[MICRO_CACHE_STALE_AT_HEADER]);
-    check("SWR-1: MISS → L2 put 내부 헤더 — public max-age=15 · x-hub-stale-at ≈ now+3000 · etag · stored-at · 클라이언트 헤더는 private, no-cache(x-hub-stale-at 비노출) · waitUntil 1",
+    check("SWR-1: MISS → L2 put 내부 헤더 — public max-age=60(SIE) · x-hub-stale-at ≈ now+3000 · etag · stored-at · 클라이언트 헤더는 private, no-cache(x-hub-stale-at 비노출) · waitUntil 1",
       m0.status === 200 && m0.headers.get("x-cache-status") === "MISS" && m0.headers.get("cache-control") === "private, no-cache" &&
       m0.headers.get("x-hub-stale-at") === null && m0.headers.get("x-micro-stored-at") === null &&
-      /^"[0-9a-f]{20}"$/.test(oldTag) && !!ent0 && oldHeaders["cache-control"] === "public, max-age=15" &&
+      /^"[0-9a-f]{20}"$/.test(oldTag) && !!ent0 && oldHeaders["cache-control"] === "public, max-age=60" &&
       staleAt0 >= t0S + 3000 && staleAt0 <= t1S + 3000 && oldHeaders.etag === oldTag &&
       Number(oldHeaders["x-micro-stored-at"]) >= t0S && oldBody === m0Text && mockS._calls.put === 1,
       `st=${m0.status} ${m0.headers.get("server-timing")} hdr=${JSON.stringify(oldHeaders)} staleAt=${staleAt0 - t0S}`);
@@ -10188,9 +10189,9 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     const bumpEnt = mockS._store.get(mkey) || { headers: {}, body: "" };
     const bumpStaleAt = Number(bumpEnt.headers[MICRO_CACHE_STALE_AT_HEADER]);
     const bumpAtMs = Date.now();
-    check("SWR-4: bump-put — 같은 옛 ETag/본문 유지 · x-hub-stale-at ≈ now+10000(GRACE) · max-age 15",
+    check("SWR-4: bump-put — 같은 옛 ETag/본문 유지 · x-hub-stale-at ≈ now+10000(GRACE) · max-age 60",
       bumped && bumpEnt.headers.etag === oldTag && bumpEnt.body === oldBody &&
-      bumpEnt.headers["cache-control"] === "public, max-age=15" &&
+      bumpEnt.headers["cache-control"] === "public, max-age=60" &&
       Math.abs(bumpStaleAt - (bumpAtMs + MICRO_CACHE_SWR_GRACE_MS)) <= 1500,
       `bumped=${bumped} etag=${bumpEnt.headers.etag === oldTag} staleAt-now=${bumpStaleAt - bumpAtMs}`);
 
@@ -10218,11 +10219,11 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     const sFresh = await worker.fetch(new Request(base + "/ai/brief"), senv);
     const sFreshText = await sFresh.text();
     const stFresh = getMicroCacheStats();
-    check("SWR-5: 백그라운드 갱신 완료 → 새 ETag ≠ 옛 ETag · 본문에 새 build(swr222333444) · L1·L2 덮어씀 · stale-at ≈ now+3000 · max-age 15 · skipped_gen 0 · 다음 요청 L1 hit",
+    check("SWR-5: 백그라운드 갱신 완료 → 새 ETag ≠ 옛 ETag · 본문에 새 build(swr222333444) · L1·L2 덮어씀 · stale-at ≈ now+3000 · max-age 60 · skipped_gen 0 · 다음 요청 L1 hit",
       chState.status === 200 && !!entFresh && freshTag !== oldTag && freshTag === sFresh.headers.get("etag") &&
       sFreshText.includes("swr222333444") && sFresh.headers.get("x-cache-status") === "HIT" &&
       /^hub-etag;desc="hit";dur=\d+$/.test(sFresh.headers.get("server-timing") || "") &&
-      entFresh.headers["cache-control"] === "public, max-age=15" && freshStaleAt >= tRelS + 3000 - 100 && freshStaleAt <= tDoneS + 3000 + 100 &&
+      entFresh.headers["cache-control"] === "public, max-age=60" && freshStaleAt >= tRelS + 3000 - 100 && freshStaleAt <= tDoneS + 3000 + 100 &&
       stFresh.l2_swr_skipped_gen === 0 && stFresh.size === 1,
       `tag=${freshTag} old=${oldTag} hasNew=${sFreshText.includes("swr222333444")} staleAt-now=${freshStaleAt - tDoneS} ${JSON.stringify(stFresh)}`);
 
@@ -10396,16 +10397,17 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     const goodS = mcS.hits + mcS.fast304 + mcS.l2_hits + mcS.l2_fast304;
     const totalS = goodS + mcS.misses;
     const expRate = totalS > 0 ? Math.round((goodS / totalS) * 1000) / 10 : 0;
-    check("SWR-12: /health micro_cache — 기존 17키 그대로 + 새 3키(l2_stale_hits · l2_swr_refreshes · l2_swr_skipped_gen) = 20키 · hit_rate_pct 는 기존 4카운터 수식 그대로(stale 는 별도)",
+    check("SWR-12: /health micro_cache — 기존 17키 그대로 + SWR 3키 + SIE 1키(l2_sie_hits) = 21키 · hit_rate_pct 는 기존 4카운터 수식 그대로(stale · SIE 는 별도)",
       hResS.status === 200 && hS.ok === true && OLD17.every((k) => k in mcS) && NEW3.every((k) => k in mcS) &&
-      Object.keys(mcS).length === 20 && mcS.l2_stale_hits === 1 && mcS.l2_swr_refreshes === 1 && mcS.l2_swr_skipped_gen === 0 &&
+      Object.keys(mcS).length === 21 && mcS.l2_stale_hits === 1 && mcS.l2_swr_refreshes === 1 && mcS.l2_swr_skipped_gen === 0 &&
+      mcS.l2_sie_hits === 0 && "l2_sie_hits" in mcS &&
       mcS.hit_rate_pct === expRate &&
       JSON.stringify({ ...mcS, isolate_uptime_s: 0 }) === JSON.stringify({ ...getMicroCacheStats(), isolate_uptime_s: 0 }),
       `${JSON.stringify(mcS)}`);
     resetMicroCacheStats();
     const stResetS = getMicroCacheStats();
-    check("SWR-12: resetMicroCacheStats — 새 카운터 3개도 0 으로 초기화",
-      stResetS.l2_stale_hits === 0 && stResetS.l2_swr_refreshes === 0 && stResetS.l2_swr_skipped_gen === 0 && stResetS.l2_hits === 0,
+    check("SWR-12: resetMicroCacheStats — 새 카운터 3개 + l2_sie_hits 도 0 으로 초기화",
+      stResetS.l2_stale_hits === 0 && stResetS.l2_swr_refreshes === 0 && stResetS.l2_swr_skipped_gen === 0 && stResetS.l2_sie_hits === 0 && stResetS.l2_hits === 0,
       `${JSON.stringify(stResetS)}`);
 
     // ⑬ 절대 상한 15s — bump 로 stale-at 이 미래여도 데이터 나이 16s 면 MISS
@@ -10421,6 +10423,266 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     check("SWR-13: 절대 상한 15s — 데이터 나이 16s(>15s)면 bump 로 stale-at 이 미래여도 MISS 재계산(l2_stale_hits 0 · 무한 stale 금지)",
       sAbs.status === 200 && sAbs.headers.get("x-cache-status") === "MISS" && stAbs.l2_stale_hits === 0 && stAbs.l2_swr_refreshes === 0,
       `${sAbs.headers.get("x-cache-status")} ${JSON.stringify(stAbs)}`);
+  } finally {
+    setMicroCacheL2(null);
+    setMicroCacheEnabled(false);
+    invalidateMicroCache();
+  }
+}
+
+// 16-SIE) 2027-01-01 (PR #116) — L2 Stale-If-Error (SIE · RFC 5861 §4) — 장애 시에만 15~60s 사본 폴백
+//   평시 신선도·SWR 동작 불변(0~3s fresh · 3~15s SWR · 15s+ MISS). 15s < 나이 <= 60s 에서만:
+//   ① 상수 SIE 45000 · MAX_AGE 60 · MISS put public max-age=60 · 클라이언트 헤더 불변(x-hub-stale-at 비노출) · l2_sie_hits 0
+//   ② 같은 창 KV 정상 → 동기 재조립 = 평시 MISS(새 ETag/본문) · l2_sie_hits 0
+//   ③ 같은 창 KV 예외 → 200 STALE-ERROR(보관 사본 · desc l2-sie · l2_sie_hits++) · ③-b INM 일치 → 304 REVALIDATED(desc l2-sie)
+//   ④ refresh 가 status >= 500 → STALE-ERROR 폴백 · ⑤ 60s 초과 → KV 예외 500 전파(숨김 없음)
+//   ⑥ 쓰기 무효화 뒤 SIE 미발동 · ⑦ 킬 스위치 DISABLE_MICRO_CACHE_SIE=1 → max-age 15 · MISS/오류 전파
+//   ⑧ glance 도 같은 SIE(no-store 유지) · ⑨ /health micro_cache 21키 · l2_sie_hits 노출 · reset 0
+{
+  const sleepE = (ms) => new Promise((r) => setTimeout(r, ms));
+  const waitForE = async (fn, ms = 1500) => { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return true; await sleepE(5); } return !!fn(); };
+  function makeMockL2E() {
+    const store = new Map();
+    const calls = { match: 0, put: 0, del: 0 };
+    const keyOf = (req) => new URL(typeof req === "string" ? req : req.url).pathname;
+    return {
+      _store: store, _calls: calls,
+      async match(req) { calls.match += 1; const e = store.get(keyOf(req)); if (!e) return undefined;
+        return new Response(e.body, { status: 200, headers: { ...e.headers } }); },
+      async put(req, res) { calls.put += 1; const key = keyOf(req); const body = await res.text(); const headers = {};
+        for (const [k, v] of res.headers.entries()) headers[k] = v; store.set(key, { body, headers }); },
+      async delete(req) { calls.del += 1; return store.delete(keyOf(req)); },
+    };
+  }
+  const stE = (() => {
+    const m = new Map();
+    return { _m: m, storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+      async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); },
+      async list(opts) { const p = (opts && opts.prefix) || ""; return new Map([...m].filter(([k]) => String(k).startsWith(p))); } },
+      getWebSockets() { return []; }, setWebSocketAutoResponse() {} };
+  })();
+  const relayE = new BrowserRelay(stE, {});
+  const skvE = makeKV();
+  const senvE = { FLEET_KV: skvE, HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456",
+    FOURAI_TOKEN_CLAUDE: "agent-claude-1", FOURAI_TOKEN_PICKLE: "agent-pickle-1", RENDER_URL: "",
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => { return relayE.fetch(new Request(i, init)); } }) } };
+  // 장애 주입 — KV get 이 항상 던진다(RELAY 없이 FLEET_KV 만 죽은 env: kvCacheEnv 랩을 타지 않는다).
+  const badKvE = { async get() { throw new Error("kv_down"); }, async put() { throw new Error("kv_down"); }, async delete() { throw new Error("kv_down"); } };
+  const badEnvE = { ...senvE, FLEET_KV: badKvE, RELAY: undefined };
+  const killEnvE = { ...senvE, DISABLE_MICRO_CACHE_SIE: "1" };
+
+  setMicroCacheL2(null);
+  setMicroCacheEnabled(false);
+  try {
+    const seedStateE = await worker.fetch(new Request(base + "/4ai/state", { method: "POST",
+      headers: { authorization: "Bearer oracle-token-456", "content-type": "application/json" },
+      body: JSON.stringify({ round_id: "r-sie-1", pipeline_at: new Date().toISOString(), pipeline: { progress: "1/4", current: "claude", turns: [] },
+        hub: { build: "sie000000001", in_sync: true, doctor: { level: "ok", codes: [] },
+          quota: { claude_routine_runs: { used: 3, limit: 22, state: "green" } } } }) }), senvE);
+    await worker.fetch(new Request(base + "/push", { method: "POST",
+      headers: { authorization: "Bearer test-token-123", "content-type": "application/json" },
+      body: JSON.stringify({ id: "h1", cpu_pct: 12.5, disk_pct: 40, tests_ok: true, head: "abcdef123456", workers_ok: true }) }), senvE);
+    const seedBoardE = await worker.fetch(new Request(base + "/ai/board", { method: "POST",
+      headers: { authorization: "Bearer agent-claude-1", "content-type": "application/json" },
+      body: JSON.stringify({ action: "add", title: "SIE 캐시 시험", owner: "pickle" }) }), senvE);
+    check("SIE-0: 준비 — 상수 SIE 45000 · MAX_AGE 60 · 상태 게시 200 · 판 글 200",
+      MICRO_CACHE_L2_SIE_MS === 45000 && MICRO_CACHE_L2_MAX_AGE_S === 60 && seedStateE.status === 200 && seedBoardE.status === 200,
+      `${seedStateE.status}/${seedBoardE.status} ${MICRO_CACHE_L2_SIE_MS}/${MICRO_CACHE_L2_MAX_AGE_S}`);
+
+    setMicroCacheEnabled(true);
+    const mockE = makeMockL2E();
+    setMicroCacheL2(mockE);
+    await invalidateMicroCache();
+    resetMicroCacheStats();
+    let waitedE = [];
+    const ctxE = { waitUntil(p) { waitedE.push(p); } };
+    const drainE = async () => { const ps = waitedE; waitedE = []; await Promise.all(ps); };
+    const mkeyE = "/brief:compact:daily";
+    const backdateE = (key, ageMs, staleAgoMs) => {
+      const e = mockE._store.get(key); if (!e) return false;
+      const now = Date.now();
+      e.headers["x-micro-stored-at"] = String(now - ageMs);
+      e.headers[MICRO_CACHE_STALE_AT_HEADER] = String(now - staleAgoMs);
+      return true;
+    };
+
+    // ① MISS → L2 put public max-age=60 · 클라이언트 헤더 불변 · l2_sie_hits 0
+    const e0 = await worker.fetch(new Request(base + "/ai/brief"), senvE, ctxE);
+    const e0Text = await e0.text();
+    await drainE();
+    const oldTagE = e0.headers.get("etag") || "";
+    const ent0E = mockE._store.get(mkeyE) || { headers: {}, body: "" };
+    const oldBodyE = ent0E.body;
+    check("SIE-1: MISS → L2 put 내부 헤더 public max-age=60 · x-hub-stale-at ≈ now+3000 · 클라이언트 헤더 private, no-cache(x-hub-stale-at 비노출) · l2_sie_hits 0",
+      e0.status === 200 && e0.headers.get("x-cache-status") === "MISS" && e0.headers.get("cache-control") === "private, no-cache" &&
+      e0.headers.get("x-hub-stale-at") === null && e0.headers.get("x-micro-stored-at") === null &&
+      /^"[0-9a-f]{20}"$/.test(oldTagE) && ent0E.headers["cache-control"] === "public, max-age=60" &&
+      oldBodyE === e0Text && ent0E.headers.etag === oldTagE && getMicroCacheStats().l2_sie_hits === 0,
+      `st=${e0.status} hdr=${JSON.stringify(ent0E.headers)} ${JSON.stringify(getMicroCacheStats())}`);
+
+    // ② 15s < 나이 <= 60s · KV 정상 → 동기 재조립(평시 MISS 와 동일한 새 ETag/본문)
+    const chE = await worker.fetch(new Request(base + "/4ai/state", { method: "POST",
+      headers: { authorization: "Bearer oracle-token-456", "content-type": "application/json" },
+      body: JSON.stringify({ round_id: "r-sie-2", pipeline_at: new Date().toISOString(), pipeline: { progress: "2/4", current: "gemini", turns: [] },
+        hub: { build: "sie111222333", in_sync: true, doctor: { level: "ok", codes: [] },
+          quota: { claude_routine_runs: { used: 4, limit: 22, state: "green" } } } }) }), senvE, ctxE);
+    await drainE();
+    mockE._store.set(mkeyE, { body: oldBodyE, headers: { ...ent0E.headers } });   // 옛 사본을 20s 나이로 되돌려 심는다
+    const bdOkE = backdateE(mkeyE, 20000, 15000);
+    clearMicroCacheL1();
+    resetMicroCacheStats();
+    const putE1 = mockE._calls.put;
+    const eOk = await worker.fetch(new Request(base + "/ai/brief"), senvE, ctxE);
+    const eOkText = await eOk.text();
+    await drainE();
+    const stOkE = getMicroCacheStats();
+    const newTagE = eOk.headers.get("etag") || "";
+    const entNewE = mockE._store.get(mkeyE) || { headers: {}, body: "" };
+    const newBodyE = entNewE.body;
+    check("SIE-2: 15s<나이<=60s KV 정상 → 동기 재조립 = MISS(desc miss) · 새 ETag ≠ 옛 ETag · 본문에 새 build(sie111222333) · STALE/STALE-ERROR 아님 · l2_sie_hits 0 · misses 1 · L1·L2 새 사본(max-age 60 · stale-at ≈ now+3000)",
+      chE.status === 200 && bdOkE && eOk.status === 200 && eOk.headers.get("x-cache-status") === "MISS" &&
+      /^hub-etag;desc="miss";dur=\d+$/.test(eOk.headers.get("server-timing") || "") &&
+      newTagE !== oldTagE && newTagE === entNewE.headers.etag && eOkText.includes("sie111222333") && entNewE.body === eOkText &&
+      entNewE.headers["cache-control"] === "public, max-age=60" &&
+      Math.abs(Number(entNewE.headers[MICRO_CACHE_STALE_AT_HEADER]) - (Date.now() + 3000)) < 1500 &&
+      stOkE.l2_sie_hits === 0 && stOkE.l2_stale_hits === 0 && stOkE.misses === 1 && stOkE.size === 1 && mockE._calls.put === putE1 + 1,
+      `st=${eOk.headers.get("x-cache-status")} ${eOk.headers.get("server-timing")} hasNew=${eOkText.includes("sie111222333")} ${JSON.stringify(stOkE)} put=${mockE._calls.put - putE1}`);
+
+    // ③ 같은 창 · KV 예외 → 200 STALE-ERROR 폴백(보관 사본 · desc l2-sie · l2_sie_hits 1)
+    backdateE(mkeyE, 30000, 20000);
+    clearMicroCacheL1();
+    resetMicroCacheStats();
+    const putE2 = mockE._calls.put;
+    const eFail = await worker.fetch(new Request(base + "/ai/brief"), badEnvE, ctxE);
+    const eFailText = await eFail.text();
+    await drainE();
+    const stFailE = getMicroCacheStats();
+    check("SIE-3: 15s<나이<=60s KV 예외 → 200 STALE-ERROR · desc l2-sie · 보관 사본의 ETag/본문 · private, no-cache · vary · 내부 헤더 비노출 · l2_sie_hits 1 · l2_misses 0 · L1 비움 · put 0 · waitUntil 0",
+      eFail.status === 200 && eFail.headers.get("x-cache-status") === "STALE-ERROR" &&
+      /^hub-etag;desc="l2-sie";dur=\d+$/.test(eFail.headers.get("server-timing") || "") &&
+      eFail.headers.get("etag") === newTagE && eFailText === newBodyE && eFail.headers.get("cache-control") === "private, no-cache" &&
+      eFail.headers.get("vary") === "Accept-Encoding" && eFail.headers.get("x-hub-stale-at") === null && eFail.headers.get("x-micro-stored-at") === null &&
+      stFailE.l2_sie_hits === 1 && stFailE.l2_misses === 0 && stFailE.l2_stale_hits === 0 && stFailE.l2_swr_refreshes === 0 &&
+      stFailE.size === 0 && mockE._calls.put === putE2 && waitedE.length === 0,
+      `st=${eFail.status}/${eFail.headers.get("x-cache-status")} ${eFail.headers.get("server-timing")} ${JSON.stringify(stFailE)}`);
+
+    // ③-b SIE 폴백 + If-None-Match 일치 → 304 REVALIDATED(desc l2-sie · 0B)
+    const e304 = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": newTagE } }), badEnvE, ctxE);
+    const e304Text = await e304.text();
+    const st304E = getMicroCacheStats();
+    check("SIE-3: SIE 폴백 + If-None-Match 일치 → 304 0B · REVALIDATED · desc l2-sie · 같은 ETag · l2_sie_hits 2 · put 0",
+      e304.status === 304 && e304Text === "" && e304.headers.get("x-cache-status") === "REVALIDATED" &&
+      /^hub-etag;desc="l2-sie";dur=\d+$/.test(e304.headers.get("server-timing") || "") &&
+      e304.headers.get("etag") === newTagE && e304.headers.get("cache-control") === "private, no-cache" &&
+      st304E.l2_sie_hits === 2 && mockE._calls.put === putE2 && waitedE.length === 0,
+      `st=${e304.status} ${e304.headers.get("server-timing")} ${JSON.stringify(st304E)}`);
+
+    // ④ refresh 결과가 status >= 500 → STALE-ERROR 폴백 (microCacheSieAttempt 직접 검증)
+    resetMicroCacheStats();
+    const curGenE = getMicroCacheStats().gen;
+    const hitE = { etag: newTagE, jsonText: newBodyE, storedAtMs: Date.now() - 30000, state: "sie" };
+    const r503E = await microCacheSieAttempt(senvE, mkeyE, new Request(base + "/ai/brief"), Date.now(), undefined, null, curGenE, hitE, async () => ({ status: 503 }));
+    const r503Text = await r503E.text();
+    const st503E = getMicroCacheStats();
+    check("SIE-4: refresh 가 status 503 → 200 STALE-ERROR 폴백 · desc l2-sie · 사본 ETag/본문 · l2_sie_hits 1 · misses 0",
+      r503E.status === 200 && r503E.headers.get("x-cache-status") === "STALE-ERROR" &&
+      /^hub-etag;desc="l2-sie";dur=\d+$/.test(r503E.headers.get("server-timing") || "") &&
+      r503E.headers.get("etag") === newTagE && r503Text === newBodyE && st503E.l2_sie_hits === 1 && st503E.misses === 0,
+      `st=${r503E.status}/${r503E.headers.get("x-cache-status")} ${JSON.stringify(st503E)}`);
+    resetMicroCacheStats();
+    const r500E = await microCacheSieAttempt(senvE, mkeyE, new Request(base + "/ai/brief"), Date.now(), undefined, null, curGenE, hitE, async () => new Response("upstream down", { status: 500 }));
+    const st500E = getMicroCacheStats();
+    check("SIE-4: refresh 가 Response 500 → STALE-ERROR 폴백 · l2_sie_hits 1 · misses 0",
+      r500E.status === 200 && r500E.headers.get("x-cache-status") === "STALE-ERROR" && st500E.l2_sie_hits === 1 && st500E.misses === 0,
+      `st=${r500E.status}/${r500E.headers.get("x-cache-status")} ${JSON.stringify(st500E)}`);
+
+    // ⑤ 60s 초과 → SIE 창 아님 · KV 예외는 500 전파(오류 숨김 없음)
+    backdateE(mkeyE, 61000, 50000);
+    clearMicroCacheL1();
+    resetMicroCacheStats();
+    const e61 = await worker.fetch(new Request(base + "/ai/brief"), badEnvE, ctxE);
+    const e61j = await e61.json().catch(() => ({}));
+    const st61E = getMicroCacheStats();
+    check("SIE-5: 데이터 나이 61s(>60s) → SIE 창 아님 · KV 예외 500 전파(ok:false exception) · STALE-ERROR 없음 · l2_sie_hits 0",
+      e61.status === 500 && e61j.ok === false && e61j.error === "exception" && e61.headers.get("x-cache-status") === null &&
+      st61E.l2_sie_hits === 0,
+      `st=${e61.status} ${JSON.stringify(e61j)} ${JSON.stringify(st61E)}`);
+
+    // ⑥ 쓰기(POST /4ai/board) 직후 무효화 → SIE 미발동(KV 예외여도 폴백 없이 500 전파)
+    const eRep = await worker.fetch(new Request(base + "/ai/brief"), senvE, ctxE);
+    await eRep.text();
+    await drainE();
+    await waitForE(() => mockE._store.has(mkeyE));
+    backdateE(mkeyE, 30000, 20000);
+    clearMicroCacheL1();
+    resetMicroCacheStats();
+    const postE = await worker.fetch(new Request(base + "/4ai/board", { method: "POST",
+      headers: { authorization: "Bearer agent-claude-1", "content-type": "application/json" },
+      body: JSON.stringify({ action: "add", title: "SIE 무효화 시험", owner: "pickle" }) }), senvE, ctxE);
+    await drainE();
+    const eInv = await worker.fetch(new Request(base + "/ai/brief"), badEnvE, ctxE);
+    const eInvj = await eInv.json().catch(() => ({}));
+    const stInvE = getMicroCacheStats();
+    check("SIE-6: 쓰기(POST /4ai/board) 뒤 L2 삭제 → SIE 폴백 없음 · KV 예외 500 전파(STALE-ERROR 아님 · l2_sie_hits 0)",
+      postE.status === 200 && !mockE._store.has(mkeyE) && eInv.status === 500 && eInvj.error === "exception" &&
+      eInv.headers.get("x-cache-status") === null && stInvE.l2_sie_hits === 0,
+      `post=${postE.status} inv=${eInv.status}/${eInv.headers.get("x-cache-status")} ${JSON.stringify(stInvE)}`);
+
+    // ⑦ 킬 스위치 DISABLE_MICRO_CACHE_SIE=1 → PR #115 그대로(max-age 15 · 15s 초과 MISS/오류 전파)
+    const eRep2 = await worker.fetch(new Request(base + "/ai/brief"), senvE, ctxE);
+    await eRep2.text();
+    await drainE();
+    await waitForE(() => mockE._store.has(mkeyE));
+    backdateE(mkeyE, 30000, 20000);
+    clearMicroCacheL1();
+    resetMicroCacheStats();
+    const eKill = await worker.fetch(new Request(base + "/ai/brief"), killEnvE, ctxE);
+    const eKillText = await eKill.text();
+    await drainE();
+    const entKillE = mockE._store.get(mkeyE) || { headers: {}, body: "" };
+    const stKillE = getMicroCacheStats();
+    check("SIE-7: 킬 스위치 DISABLE_MICRO_CACHE_SIE=1 → 30s 사본은 MISS 재계산(STALE-ERROR 아님) · l2_sie_hits 0 · 새 put 은 public max-age=15(PR #115 복귀)",
+      eKill.status === 200 && eKill.headers.get("x-cache-status") === "MISS" &&
+      /^hub-etag;desc="miss";dur=\d+$/.test(eKill.headers.get("server-timing") || "") &&
+      eKillText.length > 0 && entKillE.headers["cache-control"] === "public, max-age=15" && stKillE.l2_sie_hits === 0,
+      `st=${eKill.headers.get("x-cache-status")} hdr=${JSON.stringify(entKillE.headers)} ${JSON.stringify(stKillE)}`);
+    backdateE(mkeyE, 30000, 20000);
+    clearMicroCacheL1();
+    resetMicroCacheStats();
+    const eKillFail = await worker.fetch(new Request(base + "/ai/brief"), { ...badEnvE, DISABLE_MICRO_CACHE_SIE: "1" }, ctxE);
+    const stKillFailE = getMicroCacheStats();
+    check("SIE-7: 킬 스위치 + KV 예외 → 30s 사본이어도 폴백 없음 · 500 전파 · l2_sie_hits 0",
+      eKillFail.status === 500 && eKillFail.headers.get("x-cache-status") === null && stKillFailE.l2_sie_hits === 0,
+      `st=${eKillFail.status}/${eKillFail.headers.get("x-cache-status")} ${JSON.stringify(stKillFailE)}`);
+
+    // ⑧ glance 도 같은 SIE 경로 — Cache-Control no-store 유지
+    const gRp = await worker.fetch(new Request(base + "/ai/glance"), senvE, ctxE);
+    const gRpText = await gRp.text();
+    await drainE();
+    const gKeyE = "/glance:default";
+    const gBack = backdateE(gKeyE, 30000, 20000);
+    clearMicroCacheL1();
+    resetMicroCacheStats();
+    const gFail = await worker.fetch(new Request(base + "/ai/glance"), badEnvE, ctxE);
+    const gFailText = await gFail.text();
+    const stGlE = getMicroCacheStats();
+    check("SIE-8: /ai/glance 30s 사본 + KV 예외 → 200 STALE-ERROR · desc l2-sie · Cache-Control no-store 유지 · 같은 ETag/본문 · l2_sie_hits 1",
+      gRp.status === 200 && gBack && gFail.status === 200 && gFail.headers.get("x-cache-status") === "STALE-ERROR" &&
+      /^hub-etag;desc="l2-sie";dur=\d+$/.test(gFail.headers.get("server-timing") || "") &&
+      gFail.headers.get("cache-control") === "no-store" && gFail.headers.get("etag") === gRp.headers.get("etag") &&
+      gFailText === gRpText && stGlE.l2_sie_hits === 1,
+      `st=${gFail.status}/${gFail.headers.get("x-cache-status")} ${gFail.headers.get("server-timing")} ${JSON.stringify(stGlE)}`);
+
+    // ⑨ /health micro_cache — 21키 · l2_sie_hits 노출 · reset 0
+    const hResE = await worker.fetch(new Request(base + "/health"), senvE);
+    const hE = await hResE.json();
+    const mcE = hE.micro_cache || {};
+    check("SIE-9: /health micro_cache — 21키 · l2_sie_hits 노출 · getMicroCacheStats 와 동일 · hit_rate_pct 기존 4카운터 수식 그대로",
+      hResE.status === 200 && hE.ok === true && Object.keys(mcE).length === 21 && mcE.l2_sie_hits === 1 &&
+      JSON.stringify({ ...mcE, isolate_uptime_s: 0 }) === JSON.stringify({ ...getMicroCacheStats(), isolate_uptime_s: 0 }),
+      `${JSON.stringify(mcE)}`);
+    resetMicroCacheStats();
+    check("SIE-9: resetMicroCacheStats — l2_sie_hits 0 으로 초기화", getMicroCacheStats().l2_sie_hits === 0, JSON.stringify(getMicroCacheStats()));
   } finally {
     setMicroCacheL2(null);
     setMicroCacheEnabled(false);
