@@ -1,4 +1,4 @@
-# In-isolate 마이크로 캐시 + 304 fast-path (PR #110, 2027-01-01 · PR #111 확장)
+# In-isolate 마이크로 캐시 + 304 fast-path (PR #110, 2027-01-01 · PR #111 · PR #112 L2 확장)
 
 `/ai/brief` · `/ai/board`(+ 별칭 `/4ai/*`)의 ETag 재검증이 **매번** `buildBrief` / `buildBoard` 로
 KV · DO 를 다시 읽고 JSON 을 다시 조립해 `dur=88~109ms` 가 걸렸다(Muse `T645` 실측).
@@ -82,3 +82,37 @@ KV · DO 를 다시 읽고 JSON 을 다시 조립해 `dur=88~109ms` 가 걸렸�
 3. 받은 `ETag` 로 `If-None-Match` → `304`, `x-cache-status: REVALIDATED`, `server-timing: hub-etag;desc="revalidated-fast";dur=…`, 0B
 4. `/ai/board` 도 같은 순서로 확인한다.
 5. `/ai/glance` 도 같은 순서(MISS → HIT `dur=0` → `revalidated-fast` `dur=0` 304)로 확인하고, `GET /health` 에서 `micro_cache` 9필드 · `hit_rate_pct` 를 확인한다.
+
+## PoP 공유 L2 `caches.default` 계층 (PR #112, 2027-01-01)
+
+뮤즈 `T647` 실측 — Cloudflare Workers 는 같은 PoP(데이터센터) 안에서도 여러 isolate 로 요청을 나눠 보내
+L1 `Map` 이 비면 연속 6회 중 hit 이 1회뿐이고 나머지는 `103~131ms` 재계산이었다.
+그래서 같은 PoP 의 isolate 들이 함께 쓰는 Cloudflare Cache API(`caches.default`)를 **짧은 TTL 의 L2 사본**으로 둔다.
+
+- **합성 캐시 키 URL** — `https://micro-cache.internal/<canonicalKey>` (예: `brief:compact:daily`, `board:default`, `glance:default`).
+  클라이언트의 `?` 쿼리 · 인증 헤더 · `If-None-Match` 가 키에 섞이지 않는다. canonical 키 6종:
+  `brief:<full|compact>:<daily|nodaily>` 네 가지 · `board:default` · `glance:default`.
+- **L2 엔트리 헤더**(내부에만 저장, 클라이언트에는 안 나간다) — `Cache-Control: public, max-age=<ttl 초>`(기본 3),
+  `ETag`, `Content-Type: application/json; charset=utf-8`, `x-micro-stored-at`(ms · 조회 때 TTL 재확인용).
+  **클라이언트 응답 헤더는 종전과 100% 같다** — `brief`/`board` 는 `private, no-cache`, `glance` 는 `no-store`,
+  `vary: Accept-Encoding`, `etag`, CORS 노출 4종은 L1 · MISS 경로가 만들던 그대로다.
+- **조회 순서** — L1 `Map` HIT(`hit` / `revalidated-fast`) → L2 `caches.default.match` HIT
+  (`x-cache-status: HIT` + `server-timing: hub-etag;desc="l2-hit";dur=…` 또는 304 `REVALIDATED` + `desc="l2-revalidated-fast"`,
+  이 isolate L1 에 워밍업) → 기존 `build*` 조립(`MISS` / `REVALIDATED`) → L1 저장 + L2 `put`(비동기).
+- **쓰기 무효화** — `invalidateMicroCache(ctx)` 가 L1 `clear()` + `microCacheGen += 1` 과 함께
+  알려진 canonical 키 6종을 `caches.default.delete()` 로 지운다(다른 isolate 가 채운 사본까지 · fail-open).
+  `ctx.waitUntil` 이 있으면 그 안에서, 없으면 best-effort. 조립 · `put` 중에 무효화가 끼면 세대(gen)가 달라 저장하지 않는다.
+- **안전 · 롤백** — `DISABLE_MICRO_CACHE=1` 은 L1 · L2 모두 끄고, `DISABLE_MICRO_CACHE_L2=1` 은 L2 만 끈다(L1 은 그대로).
+  `caches.default` 미정의(로컬 시험 · Node) 또는 `match` · `put` · `delete` 예외 시 **항상 fail-open**(기존 L1/MISS 경로 · `l2_errors` 만 증가).
+  `MICRO_CACHE_TTL_MS < 1000` 이면 L2 를 쓰지 않는다(초 단위 max-age 와 어긋나지 않게).
+  인증 · 라우팅 경계는 종전 그대로 — 캐시에 닿는 요청은 기존 핸들러에 도달한 canonical GET/HEAD 뿐이다.
+- **관측성** — `getMicroCacheStats(env)` 에 `l2_enabled`, `l2_hits`, `l2_fast304`, `l2_misses`, `l2_errors` 추가.
+  `hit_rate_pct = (hits + fast304 + l2_hits + l2_fast304) / (hits + fast304 + l2_hits + l2_fast304 + misses) * 100`(소수 첫째 자리).
+  `GET /health` 의 `micro_cache` 가 이 값들을 그대로 노출한다. 추가 KV/DO 쓰기 0 · 타이머 0.
+- **함수(export)** — `setMicroCacheL2(cache)`(시험 주입 · `null` 이면 전역 `caches.default`), `clearMicroCacheL1()`(시험 · 다른 isolate 시뮬레이션),
+  `invalidateMicroCache(ctx)`(ctx 선택), `MICRO_CACHE_L2_ORIGIN`, `MICRO_CACHE_L2_KEYS`.
+- **시험 `16-L2C`** (`worker/test/local.test.mjs`) — 인메모리 mock `Cache` 를 `setMicroCacheL2(mock)` 로 주입해
+  ① MISS → `ctx.waitUntil` put(합성 키 · 헤더) ② L1 clear(다른 isolate) → `l2-hit` · 저장소 호출 0 · L1 워밍업 → 다음 요청 L1 `hit`
+  ③ 304 `l2-revalidated-fast` · HEAD ④ `board` · `glance` 도 L2 공유(glance 는 `no-store`) ⑤ `POST /4ai/board` · `/4ai/state` → 6종 `delete`
+  ⑥ `match` · `put` · `delete` 예외 → fail-open + `l2_errors` ⑦ `DISABLE_MICRO_CACHE_L2=1` · `DISABLE_MICRO_CACHE=1` 킬 스위치
+  ⑧ `/health` 새 5필드 · 통제 4요청 `hit_rate_pct = 75.0` · L2 호출 0.

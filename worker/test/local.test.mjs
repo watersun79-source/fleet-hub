@@ -11,8 +11,8 @@ import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelo
   createDurableNonceStore, DURABLE_NONCE_MAX, DURABLE_NONCE_KEY,
   MAX_WS_TOPICS, normalizeWsTopic, parseWsTopics, wsTopicsFromQuery, topicMatches, eventKindOf, socketTopicsAllow,
   ifNoneMatchHit, etagStatusHeaders, mergeVary, withVaryAcceptEncoding, VARY_ACCEPT_ENCODING,
-  setMicroCacheEnabled, invalidateMicroCache, getMicroCacheStats, resetMicroCacheStats,
-  MICRO_CACHE_TTL_MS, MICRO_CACHE_TTL_MAX_MS, MICRO_CACHE_MAX_ENTRIES } from "../src/index.js";
+  setMicroCacheEnabled, setMicroCacheL2, clearMicroCacheL1, invalidateMicroCache, getMicroCacheStats, resetMicroCacheStats,
+  MICRO_CACHE_TTL_MS, MICRO_CACHE_TTL_MAX_MS, MICRO_CACHE_MAX_ENTRIES, MICRO_CACHE_L2_KEYS, MICRO_CACHE_L2_ORIGIN } from "../src/index.js";
 
 // 2027-01-01 (PR #110): isolate 마이크로 캐시는 프로덕션 기본 켜짐이다. 기존 시험들은 KV 를 직접
 // 바꿔 즉시 반영을 기대하거나, 연속 호출에서 매번 MISS/REVALIDATED 를 확인하므로 여기서는 끄고
@@ -9304,6 +9304,304 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
       getMicroCacheStats().size === 0,
       `${pG.status} size=${getMicroCacheStats().size}`);
   } finally {
+    setMicroCacheEnabled(false);
+    invalidateMicroCache();
+  }
+}
+
+// 16-L2C) 2027-01-01 (PR #112) — PoP 공유 L2(caches.default) 마이크로 캐시
+//   T647: 같은 PoP 라도 isolate 가 나뉘면 L1 Map 이 비어 연속 6회 중 hit 1회뿐(103~131ms 재계산).
+//   ① MISS → L2 put(합성 키 URL · public max-age=3 · etag · x-micro-stored-at · 클라이언트 헤더는 종전 그대로)
+//   ② 다른 isolate(L1 clear) → l2-hit 200 · 저장소 호출 0 · L1 워밍업(size 1) → 다음 요청은 L1 hit
+//   ③ L2 revalidated-fast 304(0B · l2_fast304) · ④ board · glance 도 L2 공유(glance 는 no-store)
+//   ⑤ POST /4ai/board · /4ai/state 쓰기 → 알려진 canonical 키 6종 L2 delete
+//   ⑥ L2 예외(match · put · delete) → fail-open + l2_errors · ⑦ DISABLE_MICRO_CACHE_L2=1 킬 스위치
+//   ⑧ /health micro_cache 새 필드(l2_enabled · l2_hits · l2_fast304 · l2_misses · l2_errors) · hit_rate_pct 수식
+{
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  function makeMockL2() {
+    const store = new Map();
+    const calls = { match: 0, put: 0, putKeys: [], deleteKeys: [], deleted: 0, failMatch: false, failPut: false, failDelete: false };
+    const keyOf = (req) => new URL(typeof req === "string" ? req : req.url).pathname;
+    return {
+      _store: store, _calls: calls,
+      async match(req) {
+        calls.match += 1;
+        if (calls.failMatch) throw new Error("mock l2 match fail");
+        const e = store.get(keyOf(req));
+        if (!e) return undefined;
+        return new Response(e.body, { status: 200, headers: { ...e.headers } });
+      },
+      async put(req, res) {
+        calls.put += 1;
+        if (calls.failPut) throw new Error("mock l2 put fail");
+        const key = keyOf(req);
+        const body = await res.text();
+        const headers = {};
+        for (const [k, v] of res.headers.entries()) headers[k] = v;
+        store.set(key, { body, headers });
+        calls.putKeys.push(key);
+      },
+      async delete(req) {
+        const key = keyOf(req);
+        calls.deleteKeys.push(key);
+        if (calls.failDelete) throw new Error("mock l2 delete fail");
+        const had = store.delete(key);
+        if (had) calls.deleted += 1;
+        return had;
+      },
+    };
+  }
+  const stL = (() => {
+    const m = new Map();
+    return { _m: m, storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+      async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); },
+      async list(opts) { const p = (opts && opts.prefix) || ""; return new Map([...m].filter(([k]) => String(k).startsWith(p))); } },
+      getWebSockets() { return []; }, setWebSocketAutoResponse() {} };
+  })();
+  const relayL = new BrowserRelay(stL, {});
+  const lkv = makeKV();
+  let kvGetsL = 0, relayCallsL = 0;
+  const lkvGet = lkv.get.bind(lkv);
+  lkv.get = async (k) => { kvGetsL += 1; return lkvGet(k); };
+  const lenv = { FLEET_KV: lkv, HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456",
+    FOURAI_TOKEN_CLAUDE: "agent-claude-1", FOURAI_TOKEN_PICKLE: "agent-pickle-1", RENDER_URL: "",
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => { relayCallsL += 1; return relayL.fetch(new Request(i, init)); } }) } };
+
+  setMicroCacheEnabled(true);
+  setMicroCacheL2(null);
+  try {
+    // 0) 준비 — L2 없이 씨드
+    const seedStateL = await worker.fetch(new Request(base + "/4ai/state", { method: "POST",
+      headers: { authorization: "Bearer oracle-token-456", "content-type": "application/json" },
+      body: JSON.stringify({ round_id: "r-l2c-1", pipeline_at: new Date().toISOString(), pipeline: { progress: "1/4", current: "claude", turns: [] },
+        hub: { build: "l2c000111222", in_sync: true, doctor: { level: "ok", codes: [] },
+          quota: { claude_routine_runs: { used: 3, limit: 22, state: "green" } } } }) }), lenv);
+    await worker.fetch(new Request(base + "/push", { method: "POST",
+      headers: { authorization: "Bearer test-token-123", "content-type": "application/json" },
+      body: JSON.stringify({ id: "h1", cpu_pct: 12.5, disk_pct: 40, tests_ok: true, head: "abcdef123456", workers_ok: true }) }), lenv);
+    const seedBoardL = await worker.fetch(new Request(base + "/ai/board", { method: "POST",
+      headers: { authorization: "Bearer agent-claude-1", "content-type": "application/json" },
+      body: JSON.stringify({ action: "add", title: "L2C 캐시 시험", owner: "pickle" }) }), lenv);
+    check("L2C-0: 준비 — 상태 게시 200 · 판 글 200 · L2 없음(l2_enabled false)",
+      seedStateL.status === 200 && seedBoardL.status === 200 && getMicroCacheStats().l2_enabled === false,
+      `${seedStateL.status}/${seedBoardL.status} ${JSON.stringify(getMicroCacheStats())}`);
+    check("L2C-0: L2 canonical 키 6종 · 합성 origin",
+      MICRO_CACHE_L2_KEYS.length === 6 && MICRO_CACHE_L2_ORIGIN === "https://micro-cache.internal" &&
+      ["brief:full:daily", "brief:full:nodaily", "brief:compact:daily", "brief:compact:nodaily", "board:default", "glance:default"].every((k) => MICRO_CACHE_L2_KEYS.includes(k)),
+      JSON.stringify(MICRO_CACHE_L2_KEYS));
+
+    // 1) L2 주입 · 첫 MISS → 비동기 put (ctx.waitUntil 로 감싸는지도 확인)
+    const mockL2 = makeMockL2();
+    setMicroCacheL2(mockL2);
+    invalidateMicroCache();
+    await sleep(5);
+    mockL2._calls.deleteKeys.length = 0; mockL2._calls.match = 0; mockL2._calls.put = 0; mockL2._calls.putKeys.length = 0;
+    resetMicroCacheStats();
+    check("L2C-1: setMicroCacheL2 주입 뒤 l2_enabled true · l2 통계 0 에서 시작",
+      getMicroCacheStats().l2_enabled === true && getMicroCacheStats().l2_hits === 0 && getMicroCacheStats().l2_fast304 === 0 &&
+      getMicroCacheStats().l2_misses === 0 && getMicroCacheStats().l2_errors === 0, JSON.stringify(getMicroCacheStats()));
+
+    const waited = [];
+    const ctxL = { waitUntil(p) { waited.push(p); } };
+    const s0 = await worker.fetch(new Request(base + "/ai/brief"), lenv, ctxL);
+    const s0Text = await s0.text();
+    const l2Tag = s0.headers.get("etag") || "";
+    await Promise.all(waited);
+    const storedBrief = mockL2._store.get("/brief:compact:daily");
+    check("L2C-1: 첫 GET /ai/brief MISS 200 — miss/dur · 클라이언트 헤더 종전 그대로(private, no-cache · vary · etag · 내부 헤더 없음)",
+      s0.status === 200 && s0.headers.get("x-cache-status") === "MISS" && /^hub-etag;desc="miss";dur=\d+$/.test(s0.headers.get("server-timing") || "") &&
+      /^"[0-9a-f]{20}"$/.test(l2Tag) && s0.headers.get("cache-control") === "private, no-cache" &&
+      s0.headers.get("vary") === "Accept-Encoding" && s0.headers.get("x-micro-stored-at") === null &&
+      JSON.parse(s0Text).ok === true, `${s0.status} ${s0.headers.get("server-timing")} cc=${s0.headers.get("cache-control")}`);
+    check("L2C-1: ctx.waitUntil 로 put 1건 · 합성 키 /brief:compact:daily · 내부 헤더 public max-age=3 · etag · json · stored-at",
+      waited.length === 1 && mockL2._calls.put === 1 && !!storedBrief && storedBrief.headers["cache-control"] === "public, max-age=3" &&
+      storedBrief.headers.etag === l2Tag && (storedBrief.headers["content-type"] || "").startsWith("application/json; charset=utf-8") &&
+      Number(storedBrief.headers["x-micro-stored-at"]) > 0 && storedBrief.body === s0Text,
+      `waited=${waited.length} keys=${JSON.stringify(mockL2._calls.putKeys)} hdr=${JSON.stringify(storedBrief && storedBrief.headers)}`);
+
+    // 2) 다른 isolate 시뮬레이션 — L1 clear 뒤 L2 l2-hit · 저장소 호출 0 · L1 워밍업
+    clearMicroCacheL1();
+    const kvL1 = kvGetsL, rlL1 = relayCallsL;
+    const s1 = await worker.fetch(new Request(base + "/ai/brief"), lenv);
+    const s1Text = await s1.text();
+    const st1 = getMicroCacheStats();
+    check("L2C-2: 다른 isolate(L1 clear) → 200 l2-hit · 같은 ETag · 같은 본문 · 저장소 호출 0 · l2_hits 1 · misses 1",
+      s1.status === 200 && s1.headers.get("x-cache-status") === "HIT" && /^hub-etag;desc="l2-hit";dur=\d+$/.test(s1.headers.get("server-timing") || "") &&
+      s1.headers.get("etag") === l2Tag && s1Text === s0Text && kvGetsL === kvL1 && relayCallsL === rlL1 &&
+      st1.l2_hits === 1 && st1.hits === 0 && st1.misses === 1 && s1.headers.get("cache-control") === "private, no-cache" &&
+      s1.headers.get("vary") === "Accept-Encoding", `${s1.status} ${s1.headers.get("server-timing")} ${JSON.stringify(st1)} +kv=${kvGetsL - kvL1} +relay=${relayCallsL - rlL1}`);
+    check("L2C-2: L2 hit 이 이 isolate L1 을 워밍업한다(size 1)", getMicroCacheStats().size === 1, JSON.stringify(getMicroCacheStats()));
+    const s1b = await worker.fetch(new Request(base + "/ai/brief"), lenv);
+    check("L2C-2: 다음 GET 은 L1 hit(hit/dur) · l2_hits 그대로 1 · hits 1 · 저장소 호출 0",
+      s1b.headers.get("x-cache-status") === "HIT" && /^hub-etag;desc="hit";dur=\d+$/.test(s1b.headers.get("server-timing") || "") &&
+      s1b.headers.get("etag") === l2Tag && getMicroCacheStats().l2_hits === 1 && getMicroCacheStats().hits === 1 &&
+      kvGetsL === kvL1 && relayCallsL === rlL1, `${s1b.headers.get("server-timing")} ${JSON.stringify(getMicroCacheStats())}`);
+
+    // 3) L2 revalidated-fast 304 — L1 이 비어도 If-None-Match 즉답 · 0B · l2_fast304
+    clearMicroCacheL1();
+    const s304 = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": l2Tag } }), lenv);
+    const s304Text = await s304.text();
+    check("L2C-3: L1 clear 뒤 If-None-Match → 304 · l2-revalidated-fast · 0B · 같은 ETag · REVALIDATED · l2_fast304 1 · 저장소 호출 0",
+      s304.status === 304 && s304Text === "" && s304.headers.get("x-cache-status") === "REVALIDATED" &&
+      /^hub-etag;desc="l2-revalidated-fast";dur=\d+$/.test(s304.headers.get("server-timing") || "") && s304.headers.get("etag") === l2Tag &&
+      s304.headers.get("cache-control") === "private, no-cache" && s304.headers.get("vary") === "Accept-Encoding" &&
+      getMicroCacheStats().l2_fast304 === 1 && getMicroCacheStats().size === 1 && kvGetsL === kvL1 && relayCallsL === rlL1,
+      `${s304.status} ${s304.headers.get("server-timing")} ${JSON.stringify(getMicroCacheStats())}`);
+    clearMicroCacheL1();
+    const h304L = await worker.fetch(new Request(base + "/ai/brief", { method: "HEAD", headers: { "if-none-match": l2Tag } }), lenv);
+    check("L2C-3: HEAD + If-None-Match(L1 clear) → 304 l2-revalidated-fast · 빈 본문 · l2_fast304 2",
+      h304L.status === 304 && (await h304L.text()) === "" && h304L.headers.get("x-cache-status") === "REVALIDATED" &&
+      /^hub-etag;desc="l2-revalidated-fast";dur=\d+$/.test(h304L.headers.get("server-timing") || "") && getMicroCacheStats().l2_fast304 === 2,
+      `${h304L.status} ${h304L.headers.get("server-timing")}`);
+
+    // 4) board · glance 도 PoP 공유 L2 — 키 board:default · glance:default(no-store)
+    clearMicroCacheL1();
+    const bd0 = await worker.fetch(new Request(base + "/ai/board"), lenv);
+    const bd0Text = await bd0.text();
+    const bdTag = bd0.headers.get("etag") || "";
+    await sleep(5);
+    check("L2C-4: /ai/board MISS → L2 put(/board:default) · public max-age=3",
+      bd0.status === 200 && bd0.headers.get("x-cache-status") === "MISS" && mockL2._store.has("/board:default") &&
+      mockL2._store.get("/board:default").headers["cache-control"] === "public, max-age=3" &&
+      mockL2._store.get("/board:default").headers.etag === bdTag, `store=${[...mockL2._store.keys()].join(",")}`);
+    clearMicroCacheL1();
+    const bd1 = await worker.fetch(new Request(base + "/ai/board"), lenv);
+    check("L2C-4: /ai/board L1 clear → l2-hit · 같은 ETag · 같은 본문",
+      bd1.status === 200 && bd1.headers.get("x-cache-status") === "HIT" && /^hub-etag;desc="l2-hit";dur=\d+$/.test(bd1.headers.get("server-timing") || "") &&
+      bd1.headers.get("etag") === bdTag && (await bd1.text()) === bd0Text, `${bd1.headers.get("server-timing")}`);
+    clearMicroCacheL1();
+    const gl0 = await worker.fetch(new Request(base + "/ai/glance"), lenv);
+    const gl0Text = await gl0.text();
+    const glTag = gl0.headers.get("etag") || "";
+    await sleep(5);
+    clearMicroCacheL1();
+    const gl1 = await worker.fetch(new Request(base + "/ai/glance"), lenv);
+    const gl1Text = await gl1.text();
+    check("L2C-4: /ai/glance MISS → L2 put(/glance:default) · L1 clear → l2-hit · 응답은 종전 그대로 no-store · 같은 W/ETag · 같은 본문",
+      gl0.status === 200 && gl0.headers.get("x-cache-status") === "MISS" && mockL2._store.has("/glance:default") &&
+      gl1.status === 200 && gl1.headers.get("x-cache-status") === "HIT" && /^hub-etag;desc="l2-hit";dur=\d+$/.test(gl1.headers.get("server-timing") || "") &&
+      gl1.headers.get("etag") === glTag && gl1Text === gl0Text && gl1.headers.get("cache-control") === "no-store" &&
+      gl1.headers.get("vary") === "Accept-Encoding", `${gl1.status} ${gl1.headers.get("server-timing")} cc=${gl1.headers.get("cache-control")}`);
+
+    // 5) 쓰기 무효화 — POST /4ai/board · /4ai/state → 알려진 canonical 키 6종 L2 delete
+    const delBefore = mockL2._calls.deleteKeys.length;
+    const postB = await worker.fetch(new Request(base + "/4ai/board", { method: "POST",
+      headers: { authorization: "Bearer agent-claude-1", "content-type": "application/json" },
+      body: JSON.stringify({ action: "add", title: "L2C 무효화 시험", owner: "pickle" }) }), lenv);
+    await sleep(20);
+    const delBoard = mockL2._calls.deleteKeys.slice(delBefore);
+    const sixPaths = MICRO_CACHE_L2_KEYS.map((k) => "/" + k);
+    check("L2C-5: POST /4ai/board → L1 size 0 · L2 알려진 키 6종 delete 호출 · L2 저장소 비워짐",
+      postB.status === 200 && getMicroCacheStats().size === 0 && sixPaths.every((p) => delBoard.includes(p)) && delBoard.length === 6 &&
+      mockL2._store.size === 0, `${postB.status} size=${getMicroCacheStats().size} del=${JSON.stringify(delBoard)} store=${[...mockL2._store.keys()].join(",")}`);
+    const afterBoard = await worker.fetch(new Request(base + "/ai/brief"), lenv);
+    const afterBoardTag = afterBoard.headers.get("etag") || "";
+    await sleep(5);
+    check("L2C-5: 그다음 GET /ai/brief → L2 도 비어 MISS · 새 판 반영(새 ETag · tasks 2) · 다시 L2 put",
+      afterBoard.status === 200 && afterBoard.headers.get("x-cache-status") === "MISS" &&
+      /^hub-etag;desc="miss";dur=\d+$/.test(afterBoard.headers.get("server-timing") || "") && afterBoardTag !== l2Tag &&
+      JSON.parse(await afterBoard.text()).ok === true && mockL2._store.has("/brief:compact:daily") &&
+      mockL2._store.get("/brief:compact:daily").headers.etag === afterBoardTag,
+      `${afterBoard.headers.get("x-cache-status")} ${l2Tag} -> ${afterBoardTag}`);
+    const delBefore2 = mockL2._calls.deleteKeys.length;
+    const postS = await worker.fetch(new Request(base + "/4ai/state", { method: "POST",
+      headers: { authorization: "Bearer oracle-token-456", "content-type": "application/json" },
+      body: JSON.stringify({ round_id: "r-l2c-2", pipeline_at: new Date().toISOString(), pipeline: { progress: "2/4", current: "gemini", turns: [] },
+        hub: { build: "l2c999888777", in_sync: true, doctor: { level: "warn", codes: ["dep_stale"] },
+          quota: { claude_routine_runs: { used: 3, limit: 22, state: "green" } } } }) }), lenv);
+    await sleep(20);
+    const delState = mockL2._calls.deleteKeys.slice(delBefore2);
+    check("L2C-5: POST /4ai/state(kvPut) 도 L2 키 6종 delete · L2 저장소 비워짐",
+      postS.status === 200 && getMicroCacheStats().size === 0 && delState.length >= 6 && delState.length % 6 === 0 && sixPaths.every((p) => delState.includes(p)) &&
+      mockL2._store.size === 0, `${postS.status} del=${JSON.stringify(delState)}`);
+
+    // 6) L2 예외 → fail-open + l2_errors (match · put · delete)
+    const mockFail = makeMockL2();
+    mockFail._calls.failMatch = true; mockFail._calls.failPut = true; mockFail._calls.failDelete = true;
+    setMicroCacheL2(mockFail);
+    invalidateMicroCache();
+    await sleep(5);
+    resetMicroCacheStats();
+    const f0 = await worker.fetch(new Request(base + "/ai/brief"), lenv);
+    const f0Text = await f0.text();
+    await sleep(10);
+    const stF1 = getMicroCacheStats();
+    check("L2C-6: L2 match 예외에도 200 MISS 정상 응답(fail-open) · l2_errors ≥ 1 · misses 1",
+      f0.status === 200 && f0.headers.get("x-cache-status") === "MISS" && /^hub-etag;desc="miss";dur=\d+$/.test(f0.headers.get("server-timing") || "") &&
+      JSON.parse(f0Text).ok === true && stF1.l2_errors >= 1 && stF1.misses === 1, `${f0.status} ${JSON.stringify(stF1)}`);
+    const errAfterPut = stF1.l2_errors;
+    check("L2C-6: L2 put 예외도 l2_errors 만 올린다(응답 영향 0 · match 1 + put 1 회 이상)",
+      errAfterPut >= 2 && mockFail._calls.put >= 1, `errors=${errAfterPut} put=${mockFail._calls.put}`);
+    const f0b = await worker.fetch(new Request(base + "/ai/brief"), lenv);
+    const delRet = await invalidateMicroCache();
+    const stF2 = getMicroCacheStats();
+    check("L2C-6: L2 가 계속 예외여도 L1 은 살아 있다(두 번째 요청 HIT) · delete 예외 6건도 삼키고 l2_errors 증가 · 반환값 0",
+      f0b.status === 200 && f0b.headers.get("x-cache-status") === "HIT" && delRet === 0 && stF2.l2_errors >= errAfterPut + 6 && stF2.l2_enabled === true,
+      `${f0b.headers.get("x-cache-status")} delRet=${delRet} errors=${stF2.l2_errors}`);
+
+    // 7) 킬 스위치 — DISABLE_MICRO_CACHE_L2=1 은 L2 만 끄고 L1 은 그대로 · DISABLE_MICRO_CACHE=1 은 둘 다 끈다
+    const mockK = makeMockL2();
+    setMicroCacheL2(mockK);
+    invalidateMicroCache();
+    await sleep(5);
+    mockK._calls.deleteKeys.length = 0; mockK._calls.match = 0; mockK._calls.put = 0;
+    resetMicroCacheStats();
+    const killEnv = { ...lenv, DISABLE_MICRO_CACHE_L2: "1" };
+    const k1 = await worker.fetch(new Request(base + "/ai/brief"), killEnv);
+    await sleep(10);
+    const k2 = await worker.fetch(new Request(base + "/ai/brief"), killEnv);
+    const stK = getMicroCacheStats(killEnv);
+    check("L2C-7: DISABLE_MICRO_CACHE_L2=1 → L2 match·put 0 · L1 은 그대로(MISS → HIT hit/dur) · l2_enabled false",
+      k1.status === 200 && k1.headers.get("x-cache-status") === "MISS" && k2.headers.get("x-cache-status") === "HIT" &&
+      /^hub-etag;desc="hit";dur=\d+$/.test(k2.headers.get("server-timing") || "") && mockK._calls.match === 0 && mockK._calls.put === 0 &&
+      stK.l2_enabled === false && stK.l2_hits === 0 && stK.l2_misses === 0 && getMicroCacheStats().l2_enabled === true,
+      `m=${mockK._calls.match} p=${mockK._calls.put} ${JSON.stringify(stK)}`);
+    clearMicroCacheL1();
+    const killAllEnv = { ...lenv, DISABLE_MICRO_CACHE: "1" };
+    const ka1 = await worker.fetch(new Request(base + "/ai/brief"), killAllEnv);
+    const ka2 = await worker.fetch(new Request(base + "/ai/brief"), killAllEnv);
+    await sleep(10);
+    check("L2C-7: DISABLE_MICRO_CACHE=1 → L1·L2 모두 끔(연속 MISS · L2 match·put 0 · l2_enabled false)",
+      ka1.headers.get("x-cache-status") === "MISS" && ka2.headers.get("x-cache-status") === "MISS" && mockK._calls.match === 0 && mockK._calls.put === 0 &&
+      getMicroCacheStats(killAllEnv).l2_enabled === false && getMicroCacheStats().size === 0,
+      `${ka1.headers.get("x-cache-status")}/${ka2.headers.get("x-cache-status")} m=${mockK._calls.match} p=${mockK._calls.put}`);
+
+    // 8) /health micro_cache — 새 필드 5개 노출 · hit_rate_pct = (hits+fast304+l2_hits+l2_fast304)/(그 합+misses)
+    const mockH = makeMockL2();
+    setMicroCacheL2(mockH);
+    await invalidateMicroCache();
+    resetMicroCacheStats();
+    mockH._calls.match = 0; mockH._calls.put = 0;
+    const u1 = await worker.fetch(new Request(base + "/ai/brief"), lenv);          // MISS (L1 miss · L2 miss)
+    const uTag = u1.headers.get("etag") || "";
+    await sleep(10);                                                               // L2 put 완료
+    const u2 = await worker.fetch(new Request(base + "/ai/brief"), lenv);          // L1 HIT
+    clearMicroCacheL1();
+    const u3 = await worker.fetch(new Request(base + "/ai/brief"), lenv);          // L2 HIT + L1 워밍업
+    clearMicroCacheL1();
+    const u4 = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": uTag } }), lenv);   // L2 304
+    const stU = getMicroCacheStats();
+    const mBefore = mockH._calls.match, pBefore = mockH._calls.put;
+    const hResL = await worker.fetch(new Request(base + "/health"), lenv);
+    const hL = await hResL.json();
+    const L2_KEYS = ["l2_enabled", "l2_hits", "l2_fast304", "l2_misses", "l2_errors"];
+    check("L2C-8: 통제 4요청 MISS 1 · L1 HIT 1 · L2 HIT 1 · L2 304 1 → hit_rate_pct 75.0 · /health 에 l2 필드 5개 · /health 는 L2 호출 0",
+      u1.headers.get("x-cache-status") === "MISS" && u2.headers.get("x-cache-status") === "HIT" && u3.headers.get("x-cache-status") === "HIT" && u4.status === 304 &&
+      stU.hits === 1 && stU.fast304 === 0 && stU.l2_hits === 1 && stU.l2_fast304 === 1 && stU.misses === 1 && stU.l2_misses === 1 && stU.l2_errors === 0 &&
+      stU.hit_rate_pct === 75 && stU.hit_rate_pct === Math.round(((stU.hits + stU.fast304 + stU.l2_hits + stU.l2_fast304) / (stU.hits + stU.fast304 + stU.l2_hits + stU.l2_fast304 + stU.misses)) * 1000) / 10 &&
+      hResL.status === 200 && hL.ok === true && L2_KEYS.every((k) => k in hL.micro_cache) && hL.micro_cache.l2_enabled === true &&
+      hL.micro_cache.l2_hits === 1 && hL.micro_cache.l2_fast304 === 1 && hL.micro_cache.l2_misses === 1 && hL.micro_cache.l2_errors === 0 &&
+      hL.micro_cache.hit_rate_pct === 75 && JSON.stringify(hL.micro_cache) === JSON.stringify(getMicroCacheStats()) &&
+      mockH._calls.match === mBefore && mockH._calls.put === pBefore,
+      `${JSON.stringify(stU)} health=${JSON.stringify(hL.micro_cache)}`);
+    check("L2C-8: l2-hit 응답도 server-timing·x-cache-status 외 헤더는 MISS 경로와 같다(vary · cache-control · etag · CORS 노출 4종)",
+      (u3.headers.get("vary") || "") === "Accept-Encoding" && (u3.headers.get("cache-control") || "") === "private, no-cache" &&
+      (u3.headers.get("etag") || "") === uTag && u3.headers.get("access-control-expose-headers") === "traceparent, etag, server-timing, x-cache-status" &&
+      u3.headers.get("content-type") === "application/json; charset=utf-8",
+      JSON.stringify(Object.fromEntries(u3.headers.entries())));
+  } finally {
+    setMicroCacheL2(null);
     setMicroCacheEnabled(false);
     invalidateMicroCache();
   }

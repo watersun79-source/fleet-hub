@@ -321,20 +321,20 @@ async function doPin(env, key, value, opts) {
 
 async function kvWrite(env, op, key, value, opts) {
   const val = op === "delete" ? null : value;
-  if (doPrimaryKey(key) && await doPin(env, key, val, opts)) { bustGlanceRev(); invalidateMicroCache(); return; }
+  if (doPrimaryKey(key) && await doPin(env, key, val, opts)) { bustGlanceRev(); invalidateMicroCache(microCacheCtxOfEnv.get(env)); return; }
   try {
     if (op === "delete") await env.FLEET_KV.delete(key);
     else if (opts) await env.FLEET_KV.put(key, value, opts);
     else await env.FLEET_KV.put(key, value);
     bustGlanceRev();   // 뜻이 바뀔 수 있는 쓰기 — 이 인스턴스의 rev 사본은 버린다(다음 폴링이 새로 계산)
-    invalidateMicroCache();   // PR #110 — 같은 isolate 의 brief · board 사본도 그 자리에서 버린다(낡은 값 금지)
+    invalidateMicroCache(microCacheCtxOfEnv.get(env));   // PR #110 — 같은 isolate 의 brief · board 사본도 그 자리에서 버린다(낡은 값 금지) · PR #112 L2 도 비운다
     // T228 — 오늘 KV 쓰기 수를 DO SQLite 에 센다(절약 모드 판단용). 계수 실패가 쓰기를 막지는 않는다.
     try { if (env && env.RELAY) await relayCall(env, "/kvw/bump", {}); } catch (_) { /* 계수 실패 무시 */ }
   } catch (e) {
     const detail = scrubText(String((e && e.message) || e)).slice(0, 200);
     lastKvError = { ts: nowSec(), op, key: String(key).split(":")[0], detail, quota: kvQuotaError(detail) };
     // T327 ② — 한도 초과면 DO 에 대신 적고 성공으로 돌려준다(호기 push 가 503 으로 끊기지 않게).
-    if (lastKvError.quota && await doPin(env, key, val, opts)) { lastKvError.overflow = true; bustGlanceRev(); invalidateMicroCache(); return; }
+    if (lastKvError.quota && await doPin(env, key, val, opts)) { lastKvError.overflow = true; bustGlanceRev(); invalidateMicroCache(microCacheCtxOfEnv.get(env)); return; }
     throw new KvWriteError(lastKvError);
   }
 }
@@ -6205,10 +6205,20 @@ async function briefEtagResponse(brief, request, t0) {
 export const MICRO_CACHE_TTL_MS = 3000;
 export const MICRO_CACHE_TTL_MAX_MS = 10000;
 export const MICRO_CACHE_MAX_ENTRIES = 8;
+// 2027-01-01 (PR #112): PoP(데이터센터) 공유 L2 — caches.default 마이크로 캐시.
+//  같은 PoP 안에서도 isolate 가 여러 개라 L1 Map 은 다른 isolate 에서 MISS(103~131ms 재계산)가 났다(T647 실측).
+//  합성 키 URL(https://micro-cache.internal/<canonicalKey>)로 클라이언트 query · auth 헤더와 격리하고,
+//  내부 엔트리에만 `Cache-Control: public, max-age=<ttl 초>` 를 붙인다(클라이언트 응답 헤더는 종전 그대로).
+//  caches.default 미정의(로컬 시험 · Node) · 예외 시 항상 fail-open — 기존 L1/MISS 경로로 폴백.
+export const MICRO_CACHE_L2_ORIGIN = "https://micro-cache.internal";
+export const MICRO_CACHE_L2_KEYS = ["brief:full:daily", "brief:full:nodaily", "brief:compact:daily", "brief:compact:nodaily", "board:default", "glance:default"];
 const microCache = new Map();     // key -> { etag, jsonText, storedAtMs }
 let microCacheGen = 0;            // 무효화 세대 — 조립을 시작한 뒤 쓰기가 끼면 그 결과는 저장하지 않는다
 let microCacheEnabled = true;     // 시험 · 운영 킬 스위치(기본 켜짐 · 프로덕션 기본 ON)
 let microCacheHits = 0, microCacheFast304 = 0, microCacheMisses = 0;
+let microCacheL2Override = null;  // 시험용 주입 Cache (null 이면 전역 caches.default)
+let microCacheL2Hits = 0, microCacheL2Fast304 = 0, microCacheL2Misses = 0, microCacheL2Errors = 0;
+const microCacheCtxOfEnv = new WeakMap();   // 요청 env(프록시) → ctx — kvWrite 처럼 ctx 인자가 없는 무효화에서 waitUntil 을 쓰려고
 
 export function setMicroCacheEnabled(on) {
   const prev = microCacheEnabled;
@@ -6216,17 +6226,94 @@ export function setMicroCacheEnabled(on) {
   if (!microCacheEnabled) invalidateMicroCache();
   return prev;
 }
-export function invalidateMicroCache() { microCache.clear(); microCacheGen += 1; }
-export function getMicroCacheStats() {
-  // 2027-01-01 (PR #111): hit_rate_pct = (hits + fast304) / (hits + fast304 + misses) * 100, 소수 첫째 자리.
-  const total = microCacheHits + microCacheFast304 + microCacheMisses;
-  const hitRatePct = total > 0 ? Math.round(((microCacheHits + microCacheFast304) / total) * 1000) / 10 : 0;
+// 시험 · 주입용 — Cache 모양({ match, put, delete })을 L2 로 쓴다. null 을 넘기면 전역 caches.default 로 되돌린다.
+export function setMicroCacheL2(cache) { const prev = microCacheL2Override; microCacheL2Override = cache || null; return prev; }
+// 시험 전용 — 다른 isolate 를 흉내 낼 때 L1 Map 만 비운다(L2 · 무효화 세대는 그대로).
+export function clearMicroCacheL1() { microCache.clear(); }
+function microCacheL2Cache() {
+  if (microCacheL2Override) return microCacheL2Override;
+  try {
+    const c = (typeof caches !== "undefined" && caches) ? caches.default : null;
+    return (c && typeof c.match === "function" && typeof c.put === "function" && typeof c.delete === "function") ? c : null;
+  } catch (_) { return null; }
+}
+function microCacheL2Allowed(env) {
+  if (!microCacheEnabled) return false;
+  if (env && env.DISABLE_MICRO_CACHE === "1") return false;
+  if (env && env.DISABLE_MICRO_CACHE_L2 === "1") return false;
+  if (microCacheTtl(env) < 1000) return false;   // max-age 는 초 단위 — 1초 미만 TTL 이면 L2 를 쓰지 않는다
+  return !!microCacheL2Cache();
+}
+function microCacheL2Request(key) {
+  return new Request(`${MICRO_CACHE_L2_ORIGIN}/${key}`, { method: "GET" });
+}
+// L2 조회 — 없거나 · TTL 이 지났거나 · 예외면 null(fail-open · 호출자가 기존 MISS 경로).
+async function microCacheL2Lookup(env, key, gen) {
+  const c = microCacheL2Cache();
+  if (!c) return null;
+  try {
+    const res = await c.match(microCacheL2Request(key));
+    if (!res) { microCacheL2Misses += 1; return null; }
+    const etag = res.headers.get("etag") || "";
+    const jsonText = await res.text();
+    const storedAt = Number(res.headers.get("x-micro-stored-at")) || 0;
+    if (!etag || !jsonText || (storedAt > 0 && Date.now() - storedAt >= microCacheTtl(env))) { microCacheL2Misses += 1; return null; }
+    if (gen !== microCacheGen) return null;   // 조회 중에 같은 isolate 쓰기(무효화)가 끼었다 — 낡은 값 금지
+    return { etag, jsonText, storedAtMs: storedAt };
+  } catch (_) { microCacheL2Errors += 1; return null; }
+}
+// L2 저장 — 응답은 막지 않는다(ctx.waitUntil · 없으면 best-effort). 예외는 l2_errors 만 올린다.
+function microCacheL2Put(env, ctx, key, etag, jsonText, gen) {
+  if (!microCacheL2Allowed(env)) return null;
+  const c = microCacheL2Cache();
+  if (!c) return null;
+  const maxAge = Math.max(1, Math.floor(microCacheTtl(env) / 1000));
+  const run = (async () => {
+    try {
+      if (gen !== microCacheGen) return;   // 조립 중 무효화가 있었다 — 낡은 결과는 저장하지 않는다
+      const res = new Response(jsonText, { status: 200, headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": `public, max-age=${maxAge}`,
+        etag, "x-micro-stored-at": String(Date.now()) } });
+      await c.put(microCacheL2Request(key), res);
+    } catch (_) { microCacheL2Errors += 1; }
+  })();
+  if (ctx && typeof ctx.waitUntil === "function") { try { ctx.waitUntil(run); } catch (_) { /* 무시 */ } }
+  return run;
+}
+export function invalidateMicroCache(ctx) {
+  microCache.clear();
+  microCacheGen += 1;
+  const c = microCacheL2Cache();
+  if (!c) return Promise.resolve(0);
+  // 알려진 canonical 키 6종을 PoP 공유 L2 에서도 비운다(다른 isolate 가 채운 사본까지 · 비동기 · fail-open).
+  const run = (async () => {
+    let n = 0;
+    for (const key of MICRO_CACHE_L2_KEYS) {
+      try { if (await c.delete(microCacheL2Request(key))) n += 1; }
+      catch (_) { microCacheL2Errors += 1; }
+    }
+    return n;
+  })();
+  if (ctx && typeof ctx.waitUntil === "function") { try { ctx.waitUntil(run); } catch (_) { /* 무시 */ } }
+  return run;
+}
+export function getMicroCacheStats(env) {
+  // 2027-01-01 (PR #112): hit_rate_pct = (hits + fast304 + l2_hits + l2_fast304) / (그 합 + misses) * 100, 소수 첫째 자리.
+  const good = microCacheHits + microCacheFast304 + microCacheL2Hits + microCacheL2Fast304;
+  const total = good + microCacheMisses;
+  const hitRatePct = total > 0 ? Math.round((good / total) * 1000) / 10 : 0;
   return { enabled: microCacheEnabled, size: microCache.size, gen: microCacheGen,
     hits: microCacheHits, fast304: microCacheFast304, misses: microCacheMisses,
     hit_rate_pct: hitRatePct,
-    ttl_ms: MICRO_CACHE_TTL_MS, max_entries: MICRO_CACHE_MAX_ENTRIES };
+    ttl_ms: MICRO_CACHE_TTL_MS, max_entries: MICRO_CACHE_MAX_ENTRIES,
+    l2_enabled: microCacheL2Allowed(env),
+    l2_hits: microCacheL2Hits, l2_fast304: microCacheL2Fast304, l2_misses: microCacheL2Misses, l2_errors: microCacheL2Errors };
 }
-export function resetMicroCacheStats() { microCacheHits = 0; microCacheFast304 = 0; microCacheMisses = 0; }
+export function resetMicroCacheStats() {
+  microCacheHits = 0; microCacheFast304 = 0; microCacheMisses = 0;
+  microCacheL2Hits = 0; microCacheL2Fast304 = 0; microCacheL2Misses = 0; microCacheL2Errors = 0;
+}
 
 function microCacheTtl(env) {
   const raw = env && env.MICRO_CACHE_TTL_MS;
@@ -6257,24 +6344,36 @@ function microCacheFastHeaders(desc, cacheStatus, t0) {
   const dur = Number.isFinite(t0) ? `;dur=${Math.max(0, Math.round(Date.now() - t0))}` : "";
   return { "server-timing": `hub-etag;desc="${desc}"${dur}`, "x-cache-status": cacheStatus };
 }
-function microCacheResponse(entry, request, t0, cacheControl) {
+function microCacheResponse(entry, request, t0, cacheControl, layer) {
   // cacheControl — 기본은 brief · board 규약(private, no-cache). glance 는 기존 no-store 를 그대로 넘긴다(PR #111).
+  // layer — "l2" 면 PoP 공유 L2 에서 온 사본(server-timing desc l2-hit / l2-revalidated-fast · 카운터도 l2_*).
+  const l2 = layer === "l2";
   const headers = withVaryAcceptEncoding({ etag: entry.etag, "cache-control": cacheControl || "private, no-cache" });
   if (ifNoneMatchHit(request, entry.etag)) {
-    microCacheFast304 += 1;
-    return new Response(null, { status: 304, headers: { ...headers, ...microCacheFastHeaders("revalidated-fast", "REVALIDATED", t0) } });
+    if (l2) microCacheL2Fast304 += 1; else microCacheFast304 += 1;
+    return new Response(null, { status: 304, headers: { ...headers, ...microCacheFastHeaders(l2 ? "l2-revalidated-fast" : "revalidated-fast", "REVALIDATED", t0) } });
   }
-  microCacheHits += 1;
-  const h = { ...headers, ...microCacheFastHeaders("hit", "HIT", t0) };
+  if (l2) microCacheL2Hits += 1; else microCacheHits += 1;
+  const h = { ...headers, ...microCacheFastHeaders(l2 ? "l2-hit" : "hit", "HIT", t0) };
   if (isHeadRequest(request)) return new Response(null, { status: 200, headers: { "content-type": "application/json; charset=utf-8", ...h } });
   return new Response(entry.jsonText, { status: 200, headers: { "content-type": "application/json; charset=utf-8", ...h } });
 }
-async function briefCachedResponse(request, env, t0, full, daily) {
+// L1 → L2 → 빌드 공통 흐름. L2 HIT 이면 L1 에 워밍업하고 l2-hit / l2-revalidated-fast 로 즉답한다.
+async function microCacheL2HitOrNull(env, key, request, t0, cacheControl) {
+  if (!microCacheL2Allowed(env)) return null;
+  const hit = await microCacheL2Lookup(env, key, microCacheGen);
+  if (!hit) return null;
+  microCacheStore(env, key, hit.etag, hit.jsonText, microCacheGen);   // 이 isolate L1 워밍업
+  return microCacheResponse(hit, request, t0, cacheControl, "l2");
+}
+async function briefCachedResponse(request, env, t0, full, daily, ctx) {
   const key = `brief:${full ? "full" : "compact"}:${daily ? "daily" : "nodaily"}`;
   const allowed = microCacheAllowed(env, request);
   if (allowed) {
     const hit = microCacheLookup(env, key, Date.now());
     if (hit) return microCacheResponse(hit, request, t0);
+    const l2res = await microCacheL2HitOrNull(env, key, request, t0);
+    if (l2res) return l2res;
     microCacheMisses += 1;
   }
   const gen = microCacheGen;
@@ -6282,34 +6381,44 @@ async function briefCachedResponse(request, env, t0, full, daily) {
   const obj = full ? b : compactBrief(b);
   const etag = await briefEtagOf(obj);
   const jsonText = JSON.stringify(obj);
-  if (allowed) microCacheStore(env, key, etag, jsonText, gen);
+  if (allowed) {
+    microCacheStore(env, key, etag, jsonText, gen);
+    microCacheL2Put(env, ctx, key, etag, jsonText, gen);
+  }
   return etagJsonTextResponse(etag, jsonText, request, t0);
 }
-async function boardCachedResponse(request, env, t0) {
+async function boardCachedResponse(request, env, t0, ctx) {
   const key = "board:default";
   const allowed = microCacheAllowed(env, request);
   if (allowed) {
     const hit = microCacheLookup(env, key, Date.now());
     if (hit) return microCacheResponse(hit, request, t0);
+    const l2res = await microCacheL2HitOrNull(env, key, request, t0);
+    if (l2res) return l2res;
     microCacheMisses += 1;
   }
   const gen = microCacheGen;
   const b = await buildBoard(env);
   const etag = await boardEtagOf(b);
   const jsonText = JSON.stringify(b);
-  if (allowed) microCacheStore(env, key, etag, jsonText, gen);
+  if (allowed) {
+    microCacheStore(env, key, etag, jsonText, gen);
+    microCacheL2Put(env, ctx, key, etag, jsonText, gen);
+  }
   return etagJsonTextResponse(etag, jsonText, request, t0);
 }
 // 2027-01-01 (PR #111): /4ai/glance(+ /ai/glance 별칭) 도 같은 3s 사본을 탄다 — canonical 키 glance:default 하나.
 //  · glance 의 ETag 는 예전 jsonEtag 그대로 `W/"<rev>"` · Cache-Control 도 예전 `no-store` 유지(응답 모양 불변).
 //  · GET · HEAD 만(비읽기 메서드는 예전 jsonEtag 경로 그대로 200 · 본문 · no-store) · TTL · 킬 스위치 · 세대 무효화 공용.
 //  · kvWrite · boardWrite 가 부르는 invalidateMicroCache() 가 이 사본까지 함께 버린다.
-async function glanceCachedResponse(request, env, t0) {
+async function glanceCachedResponse(request, env, t0, ctx) {
   const key = "glance:default";
   const allowed = microCacheAllowed(env, request);
   if (allowed) {
     const hit = microCacheLookup(env, key, Date.now());
     if (hit) return microCacheResponse(hit, request, t0, "no-store");
+    const l2res = await microCacheL2HitOrNull(env, key, request, t0, "no-store");
+    if (l2res) return l2res;
     microCacheMisses += 1;
   }
   const gen = microCacheGen;
@@ -6318,6 +6427,7 @@ async function glanceCachedResponse(request, env, t0) {
   const etag = `W/"${g.rev}"`;
   const jsonText = JSON.stringify(g);
   microCacheStore(env, key, etag, jsonText, gen);
+  microCacheL2Put(env, ctx, key, etag, jsonText, gen);
   return etagJsonTextResponse(etag, jsonText, request, t0, "no-store");
 }
 
@@ -8691,7 +8801,7 @@ async function boardWrite(request, env, args, ctx, traceparent) {
   const res = await relayCall(env, "/board/post", body);
   if (res && res.ok) {
     bustGlanceRev();   // 판이 바뀌면 rev 도 바뀐다 — 캐시를 즉시 버린다
-    invalidateMicroCache();   // PR #110 — 판 쓰기 직후 같은 isolate 의 사본을 즉시 버린다(다음 GET 은 MISS · 새 판)
+    invalidateMicroCache(ctx);   // PR #110 — 판 쓰기 직후 같은 isolate 의 사본을 즉시 버린다(다음 GET 은 MISS · 새 판) · PR #112 L2 삭제도 ctx.waitUntil
     if (env.__hubCache && typeof env.__hubCache.invalidateBoard === "function") env.__hubCache.invalidateBoard();
     // T29 — 판 쓰기를 기다리는 폴링 없이 바로 민다. 응답은 막지 않는다(ctx.waitUntil).
     const t = res.task && typeof res.task === "object" ? res.task : null;
@@ -9904,14 +10014,14 @@ async function route(request, env, ctx, traceparent) {
 
     if (path === "/") return text("pickle-fleet-hub ok\n");
     // 2027-01-01 (PR #111): micro_cache 관측 — 인메모리 사본 통계(쓰기 0 · 타이머 0 · 기존 필드 그대로).
-    if (path === "/health") return json({ ok: true, ts: nowSec(), kv_last_error: lastKvError, micro_cache: getMicroCacheStats() });
+    if (path === "/health") return json({ ok: true, ts: nowSec(), kv_last_error: lastKvError, micro_cache: getMicroCacheStats(env) });
     if (path === "/status") return json(await buildStatus(env));
     if (path === "/4ai/brief") {
       // 2027-01-01 (PR #108): Server-Timing dur 측정 시작점 — 응답 생성까지의 실제 ms.
       const t0 = Date.now();
       // 2027-01-01 (PR #105): Hash ETag + If-None-Match 304 — 뜻이 그대로면 2.7KB 본문 대신 0바이트.
       // 2027-01-01 (PR #110): 짧은 TTL isolate 사본 — 반복 읽기·재검증은 조립 0 으로 즉답(HIT · revalidated-fast).
-      return briefCachedResponse(request, env, t0, url.searchParams.get("full") === "1", url.searchParams.get("daily") !== "0");
+      return briefCachedResponse(request, env, t0, url.searchParams.get("full") === "1", url.searchParams.get("daily") !== "0", ctx);
     }
     if (path === "/4ai/monitor") {
       if (request.method !== "GET") return json({ ok: false, error: "use GET" }, 405);
@@ -9921,7 +10031,7 @@ async function route(request, env, ctx, traceparent) {
       const t0 = Date.now();
       // 2027-01-01 (PR #111): canonical(쿼리 없음) GET·HEAD 은 3s isolate 사본 — 반복 읽기·재검증 즉답.
       //   `?` 쿼리 변형은 예전 경로 그대로(캐시 bypass).
-      if (url.search.length <= 1) return glanceCachedResponse(request, env, t0);
+      if (url.search.length <= 1) return glanceCachedResponse(request, env, t0, ctx);
       const g = await buildGlance(env);
       return jsonEtag(g, request, g.rev, t0);
     }
@@ -9972,7 +10082,7 @@ async function route(request, env, ctx, traceparent) {
           "access-control-allow-origin": "*" } });
       }
       // 2027-01-01 (PR #110): 짧은 TTL isolate 사본 — 반복 읽기·재검증은 조립 0 으로 즉답(HIT · revalidated-fast).
-      return boardCachedResponse(request, env, t0);
+      return boardCachedResponse(request, env, t0, ctx);
     }
     if (path === "/usage/report" || path === "/4ai/usage/report") {
       if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
@@ -10292,7 +10402,9 @@ export default {
     // 모든 응답에 traceparent 머리글을 돌려준다(본문·기존 머리글은 그대로).
     const outTp = responseTraceparent(traceparentOf(request));
     try {
-      const res = await route(request, kvCacheEnv(env), ctx, outTp);
+      const wrapped = kvCacheEnv(env);
+      if (wrapped && wrapped !== env) { try { microCacheCtxOfEnv.set(wrapped, ctx); } catch (_) { /* 무시 */ } }
+      const res = await route(request, wrapped, ctx, outTp);
       // 2027-01-01 (PR #109): HEAD 도 GET 과 같은 CORS 노출 머리글을 받는다(본문만 없다).
       if (request.method === "GET" || request.method === "HEAD") {
         let path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
