@@ -8,7 +8,8 @@ import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelo
   validateHlc, hlcCompare, hlcMerge, canonicalJson, sha256HexSync, MAX_HLC_FUTURE_SKEW_MS, WS_BACKPRESSURE_HIGH_WATER,
   WS_BACKPRESSURE_CLOSE_WATER, WS_CAPABILITIES, WS_MAX_BUFFERED_BYTES, WS_FANOUT_SAMPLE_CAP,
   tokenBucketTake, EVENTS_RATE_PER_SEC, EVENTS_RATE_BURST, EVENTS_RECENT_TTL_MS,
-  createDurableNonceStore, DURABLE_NONCE_MAX, DURABLE_NONCE_KEY } from "../src/index.js";
+  createDurableNonceStore, DURABLE_NONCE_MAX, DURABLE_NONCE_KEY,
+  MAX_WS_TOPICS, normalizeWsTopic, parseWsTopics, wsTopicsFromQuery, topicMatches, eventKindOf, socketTopicsAllow } from "../src/index.js";
 
 function makeKV() {
   const m = new Map();
@@ -8190,6 +8191,285 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   } finally {
     globalThis.Response = RealResponseB;
     if (hadPairB) globalThis.WebSocketPair = RealPairB; else delete globalThis.WebSocketPair;
+  }
+}
+
+// 16-WTM) 2027-01-01 (PR #106) — Per-Socket Topic Subscription Multiplexing
+//   A) 정규화 · topicMatches · eventKindOf · socketTopicsAllow · wsTopicsFromQuery 단위
+//   B) FleetEventHub: ?topics= · 기본 ["*"] · subscribe/unsubscribe · 16 캡 · 와일드카드 · ws_topic_filtered · Serialize-Once 유지 · 디바운스
+//   C) 워커 경유(?topics= 전달 · /ai/events?stats=1 의 ws_topic_filtered)
+{
+  // ── A) 단위 ───────────────────────────────────────────────────────────────────
+  check("WTM-A: normalizeWsTopic — 소문자·앞뒤 공백 제거 · 허용 문자 [a-z0-9_.*:-] 유지",
+    normalizeWsTopic("  Board ") === "board" && normalizeWsTopic("NODE:PING") === "node:ping" &&
+    normalizeWsTopic("board:*") === "board:*" && normalizeWsTopic("a.b_c-d0") === "a.b_c-d0",
+    `${normalizeWsTopic("  Board ")} ${normalizeWsTopic("NODE:PING")}`);
+  check("WTM-A: normalizeWsTopic — 허용 밖 문자(공백·슬래시·한글 등) · 빈 값 · 비문자열은 빈 문자열로 버림",
+    normalizeWsTopic("bad topic") === "" && normalizeWsTopic("board/") === "" && normalizeWsTopic("보드") === "" &&
+    normalizeWsTopic("  ") === "" && normalizeWsTopic(null) === "" && normalizeWsTopic(42) === "",
+    JSON.stringify([normalizeWsTopic("bad topic"), normalizeWsTopic("board/"), normalizeWsTopic("보드")]));
+  check("WTM-A: normalizeWsTopic — 32자 캡 · MAX_WS_TOPICS = 16",
+    normalizeWsTopic("a".repeat(50)).length === 32 && normalizeWsTopic("a".repeat(50)) === "a".repeat(32) && MAX_WS_TOPICS === 16);
+  check("WTM-A: parseWsTopics — 쉼표 문자열/배열 · 잘못된 값 제거 · 중복 제거 · 16개 캡",
+    parseWsTopics("board, node ,BAD TOPIC!,board,,").join(",") === "board,node" &&
+    parseWsTopics(["Board", "node", "board", 7, null]).join(",") === "board,node" &&
+    parseWsTopics(Array.from({ length: 30 }, (_, i) => "t" + i)).length === 16,
+    parseWsTopics("board, node ,BAD TOPIC!,board,,").join(","));
+  check("WTM-A: topicMatches — topics 없음/빈 배열/'*' 는 전부 true",
+    topicMatches(undefined, "board") === true && topicMatches(null, "pipe") === true &&
+    topicMatches([], "anything") === true && topicMatches(["*"], "gh") === true);
+  check("WTM-A: topicMatches — 정확 일치 · 접두 와일드카드 :* 와 .*",
+    topicMatches(["board", "node"], "board") === true && topicMatches(["board"], "node") === false &&
+    topicMatches(["board:*"], "board:update") === true && topicMatches(["board:*"], "node:ping") === false &&
+    topicMatches(["board:*"], "board") === false && topicMatches(["board.*"], "board.update") === true &&
+    topicMatches(["board.*"], "board:update") === false);
+  check("WTM-A: eventKindOf — type 우선 · kind · topic · 없으면 event",
+    eventKindOf({ type: "board", kind: "note" }) === "board" && eventKindOf({ kind: "Pipe" }) === "pipe" &&
+    eventKindOf({ topic: "node:ping" }) === "node:ping" && eventKindOf({}) === "event" && eventKindOf(null) === "event");
+  check("WTM-A: socketTopicsAllow — 첨부에 topics 없으면(옛 소켓) 전부 · 빈 배열은 아무것도 안 받음('*' 로 안 넓힘)",
+    socketTopicsAllow({ slot: "x" }, "board") === true && socketTopicsAllow(null, "board") === true &&
+    socketTopicsAllow({ topics: [] }, "board") === false && socketTopicsAllow({ topics: ["board"] }, "pipe") === false &&
+    socketTopicsAllow({ topics: ["board"] }, "board") === true);
+  check("WTM-A: wsTopicsFromQuery — 없음·빈 값은 ['*'] · 값이 있으면 정규화 목록(유효한 게 없으면 [])",
+    wsTopicsFromQuery(null).join(",") === "*" && wsTopicsFromQuery("  ").join(",") === "*" &&
+    wsTopicsFromQuery("board, node").join(",") === "board,node" && wsTopicsFromQuery("no way!").length === 0);
+
+  // ── B) FleetEventHub 토픽 멀티플렉싱 ──────────────────────────────────────────
+  class WsWtm {
+    constructor() { this.att = null; this.sent = []; this.closed = false; this.readyState = 1; this.serCount = 0; }
+    serializeAttachment(a) { this.serCount++; this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att ? JSON.parse(JSON.stringify(this.att)) : null; }
+    send(s) { if (this.closed || this.readyState !== 1) throw new Error("closed"); this.sent.push(s); }
+    close(code, reason) { this.closed = true; this.closeCode = code; this.closeReason = reason; this.readyState = 2; }
+  }
+  function wsStateW() {
+    const m = new Map(); const sockets = [];
+    return {
+      _m: m, _sockets: sockets,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+      },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); },
+      getWebSockets() { return sockets.slice(); },
+      setWebSocketAutoResponse(p) { this._auto = p; },
+      waitUntil(p) { (this._waits = this._waits || []).push(p); },
+    };
+  }
+  const RealResponseW = globalThis.Response;
+  const hadPairW = Object.prototype.hasOwnProperty.call(globalThis, "WebSocketPair");
+  const RealPairW = globalThis.WebSocketPair;
+  class NodeResponse101W extends RealResponseW {
+    constructor(body, init) {
+      if (init && Number(init.status) === 101) { super(null, { headers: init.headers || {} }); this._wsStatus = 101; this.webSocket = init.webSocket || null; }
+      else super(body, init);
+    }
+    get status() { return this._wsStatus || super.status; }
+  }
+  globalThis.Response = NodeResponse101W;
+  globalThis.WebSocketPair = class { constructor() { this[0] = { side: "client" }; this[1] = new WsWtm(); this[1].side = "server"; } };
+  const connW = async (hub, st, qs) => {
+    await hub.fetch(new Request("https://events/ws?" + qs, { headers: { upgrade: "websocket" } }));
+    return st._sockets[st._sockets.length - 1];
+  };
+  const statsW = async (hub) => (await hub.fetch(new Request("https://events/stats"))).json();
+  const sendW = (hub, ws, obj) => hub.webSocketMessage(ws, JSON.stringify(obj));
+  const lastJsonW = (ws) => JSON.parse(ws.sent[ws.sent.length - 1] || "null");
+  const hasKindW = (ws, kind) => ws.sent.some((s) => s.includes(`"type":"${kind}"`));
+  const framesOfW = (ws, kind) => ws.sent.filter((s) => s.includes(`"type":"${kind}"`)).length;
+  try {
+    const stW = wsStateW();
+    const hubW = new FleetEventHub(stW, { EVENTS_PING_MS: "60000", EVENTS_RATE_ENABLED: "0" });
+    const sW0 = await statsW(hubW);
+    check("WTM-B: 새 허브 /stats ws_topic_filtered = 0", sW0.ws_topic_filtered === 0, String(sW0.ws_topic_filtered));
+
+    // B1) 기본 소켓(no ?topics=) 은 ["*"] · ?topics=board,node 는 그 둘만
+    const def = await connW(hubW, stW, "slot=wtm-def");
+    const flt = await connW(hubW, stW, "slot=wtm-f&topics=board,node");
+    check("WTM-B: ?topics= 없음 → 첨부 topics [\"*\"] · ?topics=board,node → [\"board\",\"node\"]",
+      def.att.topics.join(",") === "*" && flt.att.topics.join(",") === "board,node",
+      JSON.stringify({ d: def.att.topics, f: flt.att.topics }));
+    const pb = await hubW.publish({ type: "board", action: "update", id: "T1", at: "2027-01-01T07:00:01.000Z" });
+    const pn = await hubW.publish({ type: "node", node: "h1", ok: true, at: "2027-01-01T07:00:02.000Z" });
+    const pp = await hubW.publish({ type: "pipe", step: 1, at: "2027-01-01T07:00:03.000Z" });
+    check("WTM-B: 기본 소켓은 board · node · pipe 세 kind 모두 받는다(예전과 100% 같다)",
+      def.sent.length === 3 && framesOfW(def, "board") === 1 && framesOfW(def, "node") === 1 && framesOfW(def, "pipe") === 1 &&
+      def.sent[0].includes(`id: ${pb.id}\nevent: update\ndata: `), JSON.stringify(def.sent.length));
+    check("WTM-B: ?topics=board,node 소켓은 board · node 만 받고 pipe 는 건너뛴다",
+      flt.sent.length === 2 && framesOfW(flt, "board") === 1 && framesOfW(flt, "node") === 1 && framesOfW(flt, "pipe") === 0 &&
+      flt.sent[1].includes(`id: ${pn.id}\n`), JSON.stringify(flt.sent.length));
+    const sW1 = await statsW(hubW);
+    check("WTM-B: ws_topic_filtered 가 pipe 1건마다 1 증가(=1) · Serialize-Once 는 그대로 kind 마다 1회(=3)",
+      sW1.ws_topic_filtered === 1 && sW1.ws_fanout_serialized === 3, JSON.stringify({ f: sW1.ws_topic_filtered, ser: sW1.ws_fanout_serialized }));
+
+    // B2) wake 소켓도 토픽을 따른다 — 기본 wake 는 예전처럼 전부 · 토픽 wake 는 맞는 kind 만
+    const wDef = await connW(hubW, stW, "slot=wtm-wdef&mode=wake&debounce=0");
+    const wNode = await connW(hubW, stW, "slot=wtm-wnode&mode=wake&debounce=0&topics=node");
+    await hubW.publish({ type: "board", action: "update", id: "T2", at: "2027-01-01T07:00:04.000Z" });
+    await hubW.publish({ type: "node", node: "h1", ok: true, at: "2027-01-01T07:00:05.000Z" });
+    const sW2 = await statsW(hubW);
+    check("WTM-B: wake 기본 소켓은 board · node 둘 다 · topics=node wake 소켓은 node 만(보드 1건은 filtered)",
+      wDef.sent.length === 2 && JSON.parse(wDef.sent[0]).kind === "board" && JSON.parse(wDef.sent[1]).kind === "node" &&
+      wNode.sent.length === 1 && JSON.parse(wNode.sent[0]).kind === "node" && sW2.ws_topic_filtered === 2,
+      JSON.stringify({ d: wDef.sent.length, n: wNode.sent.length, f: sW2.ws_topic_filtered }));
+
+    // B3) 동적 subscribe — 합집합 · 바뀔 때만 첨부 재기록 · 잘못된 문자는 버림 · 응답 subscribed
+    const serBefore = flt.serCount;
+    await sendW(hubW, flt, { type: "subscribe", topics: ["pipe", "BAD TOPIC!"] });
+    const sub1 = lastJsonW(flt);
+    check("WTM-B: subscribe [pipe, BAD TOPIC!] → topics [board,node,pipe] · subscribed 응답 · 첨부 1회 재기록",
+      sub1.type === "subscribed" && sub1.topics.join(",") === "board,node,pipe" &&
+      flt.att.topics.join(",") === "board,node,pipe" && flt.serCount === serBefore + 1,
+      JSON.stringify({ r: sub1, ser: flt.serCount - serBefore }));
+    await sendW(hubW, flt, { type: "subscribe", topics: ["pipe"] });
+    const sub2 = lastJsonW(flt);
+    check("WTM-B: 이미 있는 주제만 다시 subscribe → 변화 없음 · 첨부 재기록 0 · 같은 subscribed 응답",
+      sub2.type === "subscribed" && sub2.topics.join(",") === "board,node,pipe" && flt.serCount === serBefore + 1,
+      JSON.stringify({ r: sub2, ser: flt.serCount - serBefore }));
+    await hubW.publish({ type: "pipe", step: 2, at: "2027-01-01T07:00:06.000Z" });
+    await hubW.publish({ type: "gh", event: "push", repo: "r", at: "2027-01-01T07:00:07.000Z" });
+    check("WTM-B: subscribe 뒤 pipe 는 받고 · 구독 밖 gh 는 여전히 건너뛴다",
+      framesOfW(flt, "pipe") === 1 && framesOfW(flt, "gh") === 0, JSON.stringify({ p: framesOfW(flt, "pipe"), g: framesOfW(flt, "gh") }));
+
+    // B4) unsubscribe — 제거 · 응답 subscribed · 바뀔 때만 첨부 재기록
+    const serBefore2 = flt.serCount;
+    await sendW(hubW, flt, { type: "unsubscribe", topics: ["node"] });
+    const un1 = lastJsonW(flt);
+    check("WTM-B: unsubscribe [node] → topics [board,pipe] · subscribed 응답 · 첨부 1회 재기록",
+      un1.type === "subscribed" && un1.topics.join(",") === "board,pipe" && flt.att.topics.join(",") === "board,pipe" &&
+      flt.serCount === serBefore2 + 1, JSON.stringify({ r: un1, ser: flt.serCount - serBefore2 }));
+    await sendW(hubW, flt, { type: "unsubscribe", topics: ["node"] });
+    check("WTM-B: 없는 주제 unsubscribe → 변화 없음 · 첨부 재기록 0",
+      lastJsonW(flt).topics.join(",") === "board,pipe" && flt.serCount === serBefore2 + 1);
+    const nodeBefore = framesOfW(flt, "node");
+    await hubW.publish({ type: "node", node: "h2", ok: true, at: "2027-01-01T07:00:08.000Z" });
+    check("WTM-B: unsubscribe 한 node 는 더 이상 안 받는다(기본 소켓은 받는다)",
+      framesOfW(flt, "node") === nodeBefore && framesOfW(def, "node") === 3, JSON.stringify({ f: framesOfW(flt, "node"), d: framesOfW(def, "node") }));
+
+    // B5) 모두 해제 → [] (아무것도 안 받음 · "*" 로 되넓히지 않는다) · 다시 "*" 구독하면 전부
+    await sendW(hubW, flt, { type: "unsubscribe", topics: ["board", "pipe"] });
+    const un2 = lastJsonW(flt);
+    const sEmpty0 = await statsW(hubW);
+    const fltBeforeEmpty = flt.sent.length;
+    await hubW.publish({ type: "board", action: "update", id: "T3", at: "2027-01-01T07:00:09.000Z" });
+    const sEmpty1 = await statsW(hubW);
+    check("WTM-B: 전부 unsubscribe → topics [] · board 를 보내도 안 받는다('*' 로 안 넓힘) · ws_topic_filtered 증가(빈 flt + topics=node wake 소켓)",
+      un2.type === "subscribed" && Array.isArray(un2.topics) && un2.topics.length === 0 && flt.att.topics.length === 0 &&
+      flt.sent.length === fltBeforeEmpty && sEmpty1.ws_topic_filtered === sEmpty0.ws_topic_filtered + 2,
+      JSON.stringify({ t: un2.topics, s: flt.sent.length - fltBeforeEmpty, f: sEmpty1.ws_topic_filtered - sEmpty0.ws_topic_filtered }));
+    await sendW(hubW, flt, { type: "subscribe", topics: ["*"] });
+    const starRep = lastJsonW(flt);
+    await hubW.publish({ type: "state", round_id: "r-wtm", at: "2027-01-01T07:00:10.000Z" });
+    check("WTM-B: 빈 소켓에 subscribe [*] → 다시 전부 받는다(state 수신)",
+      starRep.type === "subscribed" && starRep.topics.join(",") === "*" && framesOfW(flt, "state") === 1,
+      JSON.stringify(starRep));
+
+    // B6) 16개 캡 · 와일드카드 · 잘못된 초기 ?topics=
+    const capWs = await connW(hubW, stW, "slot=wtm-cap&topics=t0");
+    const many = Array.from({ length: 20 }, (_, i) => "t" + (i + 1));
+    await sendW(hubW, capWs, { type: "subscribe", topics: many });
+    const capRep = lastJsonW(capWs);
+    check("WTM-B: subscribe 20개 추가 → 16개 캡(t0..t15 · 넘친 t16..t20 버림) · 응답 topics 도 16개",
+      capRep.topics.length === 16 && capRep.topics[0] === "t0" && capRep.topics[15] === "t15" &&
+      capWs.att.topics.length === 16 && !capRep.topics.includes("t16"), JSON.stringify(capRep.topics));
+    await sendW(hubW, capWs, { type: "subscribe", topics: ["extra1", "*", "t99"] });
+    check("WTM-B: 가득 찬 뒤 추가 subscribe 는 무시(16 유지 · * 도 못 넣는다)",
+      lastJsonW(capWs).topics.length === 16 && !lastJsonW(capWs).topics.includes("*"), JSON.stringify(lastJsonW(capWs).topics));
+    const q20 = await connW(hubW, stW, "slot=wtm-q20&topics=" + Array.from({ length: 24 }, (_, i) => "k" + i).join(","));
+    check("WTM-B: ?topics= 에 24개 → 첨부 topics 16개 캡", q20.att.topics.length === 16 && q20.att.topics[0] === "k0");
+    const qBad = await connW(hubW, stW, "slot=wtm-qbad&topics=board,%20bad%20topic!,%20,board,BOARD");
+    check("WTM-B: ?topics= 잘못된 문자·중복·빈 항목은 조용히 버리고 유효한 것만 [board]",
+      qBad.att.topics.length === 1 && qBad.att.topics[0] === "board", JSON.stringify(qBad.att.topics));
+    const qEmpty = await connW(hubW, stW, "slot=wtm-qempty&topics=");
+    check("WTM-B: ?topics= (빈 값) → [\"*\"] (예전과 같다)", qEmpty.att.topics.join(",") === "*", JSON.stringify(qEmpty.att.topics));
+    const qNone = await connW(hubW, stW, "slot=wtm-qnone&topics=no%20way!");
+    await hubW.publish({ type: "board", action: "update", id: "T4", at: "2027-01-01T07:00:11.000Z" });
+    check("WTM-B: ?topics= 에 유효한 주제가 하나도 없으면 [] — 전부로 넓히지 않고 아무것도 안 받는다",
+      Array.isArray(qNone.att.topics) && qNone.att.topics.length === 0 && qNone.sent.length === 0, JSON.stringify(qNone.att.topics));
+
+    // B7) 와일드카드 board:* · board.*
+    const WC = await connW(hubW, stW, "slot=wtm-wc&topics=board:*");
+    const WD = await connW(hubW, stW, "slot=wtm-wd&topics=board.*");
+    await hubW.publish({ type: "board:update", id: "T5", at: "2027-01-01T07:00:12.000Z" });
+    await hubW.publish({ type: "node:ping", node: "h1", at: "2027-01-01T07:00:13.000Z" });
+    await hubW.publish({ type: "board.update", id: "T6", at: "2027-01-01T07:00:14.000Z" });
+    check("WTM-B: board:* 는 board:update 만(보드: update 1 · node:ping 0) · board.* 는 board.update 만",
+      framesOfW(WC, "board:update") === 1 && framesOfW(WC, "node:ping") === 0 && framesOfW(WC, "board.update") === 0 &&
+      framesOfW(WD, "board.update") === 1 && framesOfW(WD, "board:update") === 0 && framesOfW(WD, "node:ping") === 0,
+      JSON.stringify({ c: WC.sent.length, d: WD.sent.length }));
+
+    // B8) 옛 소켓(첨부에 topics 키 없음 — 배포 전 hibernation)은 예전처럼 전부 받는다(하위 호환 100%)
+    const legacy = await connW(hubW, stW, "slot=wtm-legacy");
+    const legacyAtt = { ...legacy.att }; delete legacyAtt.topics;
+    legacy.att = legacyAtt;
+    const legacyBefore = legacy.sent.length;
+    await hubW.publish({ type: "node", node: "h1", ok: true, at: "2027-01-01T07:00:15.000Z" });
+    check("WTM-B: 첨부에 topics 없는 옛 소켓은 kind 와 무관하게 전부 받는다",
+      legacy.sent.length === legacyBefore + 1 && hasKindW(legacy, "node"), JSON.stringify(legacy.sent.length));
+  } finally {
+    globalThis.Response = RealResponseW;
+    if (hadPairW) globalThis.WebSocketPair = RealPairW; else delete globalThis.WebSocketPair;
+  }
+
+  // B9) Serialize-Once 유지(혼합 토픽 필터) + 디바운스 토픽 일관성 — 별도 허브
+  try {
+    globalThis.Response = NodeResponse101W;
+    globalThis.WebSocketPair = class { constructor() { this[0] = { side: "client" }; this[1] = new WsWtm(); this[1].side = "server"; } };
+    const stX = wsStateW();
+    const hubX = new FleetEventHub(stX, { EVENTS_PING_MS: "60000", EVENTS_RATE_ENABLED: "0" });
+    const f1 = await connW(hubX, stX, "slot=wtm-mf1");
+    const f2 = await connW(hubX, stX, "slot=wtm-mf2&topics=board");
+    const w1 = await connW(hubX, stX, "slot=wtm-mw1&mode=wake&debounce=0");
+    const w2 = await connW(hubX, stX, "slot=wtm-mw2&mode=wake&debounce=0&topics=node");
+    const px = await hubX.publish({ type: "board", action: "update", id: "T7", at: "2027-01-01T07:01:01.000Z" });
+    const sX1 = await statsW(hubX);
+    check("WTM-B: 혼합 필터 — board publish 시 full 2개가 한 문자열 · wake 기본 1줄 · 토픽 밖 wake 1개는 filtered(serialized 정확히 2)",
+      sX1.ws_fanout_serialized === 2 && sX1.ws_topic_filtered === 1 && f1.sent.length === 1 && f2.sent.length === 1 &&
+      f1.sent[0] === f2.sent[0] && w1.sent.length === 1 && w2.sent.length === 0 && f1.sent[0].includes(`id: ${px.id}\n`),
+      JSON.stringify({ ser: sX1.ws_fanout_serialized, flt: sX1.ws_topic_filtered, f: [f1.sent.length, f2.sent.length], w: [w1.sent.length, w2.sent.length] }));
+    const py = await hubX.publish({ type: "node", node: "h1", ok: true, at: "2027-01-01T07:01:02.000Z" });
+    const sX2 = await statsW(hubX);
+    check("WTM-B: node publish 시 full 기본 1 · wake 기본+wake node 1줄 공유 · 토픽 밖 full 1개 filtered(serialized +2)",
+      sX2.ws_fanout_serialized === 4 && sX2.ws_topic_filtered === 2 && f1.sent.length === 2 && f2.sent.length === 1 &&
+      w1.sent.length === 2 && w2.sent.length === 1 && w1.sent[1] === w2.sent[0] && JSON.parse(w2.sent[0]).seq === py.id,
+      JSON.stringify({ ser: sX2.ws_fanout_serialized, flt: sX2.ws_topic_filtered }));
+
+    // 디바운스 — 토픽 wake 는 맞는 이벤트만 묶이고, 묶인 사이 unsubscribe 로 비우면 flush 가 안 보낸다
+    const stD = wsStateW();
+    const hubD = new FleetEventHub(stD, { EVENTS_PING_MS: "60000", EVENTS_RATE_ENABLED: "0", EVENTS_WAKE_DEBOUNCE_MS: "5000", EVENTS_WAKE_MAXWAIT_MS: "5000" });
+    const d1 = await connW(hubD, stD, "slot=wtm-d1&mode=wake");
+    const d2 = await connW(hubD, stD, "slot=wtm-d2&mode=wake&topics=board");
+    await hubD.publish({ type: "board", action: "update", id: "T8", at: "2027-01-01T07:01:03.000Z" });
+    const sD0 = await statsW(hubD);
+    check("WTM-B: 디바운스 — board 는 두 wake 소켓 모두 보류(2) · 직렬화 0 · 남은 node 는 토픽 밖 d2 를 깨우지 않는다",
+      sD0.ws_debounce_pending === 2 && sD0.ws_fanout_serialized === 0, JSON.stringify({ p: sD0.ws_debounce_pending, ser: sD0.ws_fanout_serialized }));
+    await sendW(hubD, d2, { type: "unsubscribe", topics: ["board"] });
+    hubD.flushWake(d1);
+    hubD.flushWake(d2);
+    const sD1 = await statsW(hubD);
+    check("WTM-B: flush — 기본 wake 는 1줄 받고 · 묶인 사이 unsubscribe 로 비운 소켓은 안 받는다(디바운스도 토픽 일관)",
+      d1.sent.length === 1 && JSON.parse(d1.sent[0]).kind === "board" && d2.sent.filter((s) => s.includes('"kind":"board"')).length === 0 &&
+      sD1.ws_debounce_pending === 0, JSON.stringify({ d1: d1.sent.length, d2: d2.sent.length }));
+
+    // ── C) 워커 경유 — ?topics= 전달 · /ai/events?stats=1 의 ws_topic_filtered ─────
+    const senvW = { ...fenv, FLEET_KV: makeKV(),
+      EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hubX.fetch(new Request(i, init)) }) } };
+    const wr0 = await worker.fetch(new Request(base + "/ai/events/ws?slot=wtm-route&topics=board,node", { headers: { upgrade: "websocket" } }), senvW, {});
+    const routeSock = stX._sockets[stX._sockets.length - 1];
+    check("WTM-C: 워커 /ai/events/ws?topics=board,node → 101 · DO 소켓 첨부 topics [board,node]",
+      wr0.status === 101 && routeSock.att.slot === "wtm-route" && routeSock.att.topics.join(",") === "board,node",
+      JSON.stringify({ s: wr0.status, t: routeSock && routeSock.att && routeSock.att.topics }));
+    const wr1 = await worker.fetch(new Request(base + "/ai/events?stats=1"), senvW, {});
+    const wj1 = await wr1.json();
+    check("WTM-C: GET /ai/events?stats=1 → ws_topic_filtered 노출(숫자) · ws_clients · ws_unsynced · ws_fanout_serialized 유지",
+      wr1.status === 200 && wj1.ok === true && wj1.ws_topic_filtered === 2 && typeof wj1.ws_clients === "number" &&
+      wj1.ws_clients >= 4 && wj1.ws_unsynced === 0 && wj1.ws_fanout_serialized === 4,
+      JSON.stringify({ s: wr1.status, f: wj1.ws_topic_filtered, c: wj1.ws_clients, ser: wj1.ws_fanout_serialized }));
+  } finally {
+    globalThis.Response = RealResponseW;
+    if (hadPairW) globalThis.WebSocketPair = RealPairW; else delete globalThis.WebSocketPair;
   }
 }
 
