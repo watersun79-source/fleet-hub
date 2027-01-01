@@ -6612,6 +6612,10 @@ export class FleetEventHub {
     this.wsCloseFlushCount = 0;        // 2027-01-01 (PR #98): 이번 인스턴스에서 ws_close_stats 를 쓴 횟수(ws_close_flushes)
     this.wsCloseAlarmPending = false;  // 2027-01-01 (PR #98): close 알람 무장 중복 방지(동시 close 가 setAlarm 을 두 번 쓰지 않게)
     this.wsAttachmentErrors = 0;       // 2027-01-01 (PR #99): serializeAttachment 실패(16KiB 초과·런타임 오류) 횟수(ws_attachment_errors)
+    this.wsAlarmTotal = 0;             // 2027-01-01 (PR #100): 이번 isolate 에서 alarm() 이 불린 누적 횟수(ws_alarm_total)
+    this.wsAlarmRetries = 0;           // 2027-01-01 (PR #100): alarmInfo.isRetry === true 로 재시도된 횟수(ws_alarm_retries)
+    this.wsAlarmLastRetryCount = 0;    // 2027-01-01 (PR #100): 마지막 alarm 의 alarmInfo.retryCount(없거나 0 이하면 0 · ws_alarm_last_retry_count)
+    this.wsAlarmLastError = null;      // 2027-01-01 (PR #100): 마지막으로 포착한 alarm 예외(scrubText · 120자 캡 · ws_alarm_last_error)
     this.loadPromise = null;           // 2026-12-30: ensureLoaded() singleflight 공유 Promise
     try {
       if (typeof WebSocketRequestResponsePair !== "undefined" && state && typeof state.setWebSocketAutoResponse === "function") {
@@ -6695,6 +6699,10 @@ export class FleetEventHub {
           ws_close_flushes: this.wsCloseFlushCount || 0,
           ws_attachment_errors: this.wsAttachmentErrors || 0,
           ws_last_pong_age_s: this.wsLastPongAges(ws),
+          ws_alarm_total: this.wsAlarmTotal || 0,
+          ws_alarm_retries: this.wsAlarmRetries || 0,
+          ws_alarm_last_retry_count: this.wsAlarmLastRetryCount || 0,
+          ws_alarm_last_error: this.wsAlarmLastError || null,
           ws_wake: ws.filter((x) => x.wake).length, ws_unsynced: ws.filter((x) => x.synced === false).length,
           ws_debounce_on: ws.filter((x) => x.wake && x.debounce).length,
           ws_debounce_pending: this.wakeBuf ? this.wakeBuf.size : 0,
@@ -7147,8 +7155,32 @@ export class FleetEventHub {
       return ws.length + (this.clients ? this.clients.size : 0);
     } catch (_) { return 0; }
   }
+  // 2027-01-01 (PR #100): alarm() 예외 메시지를 짧게 보관 — scrubText(PII 마스킹) · 공백 정리 · 120자 캡.
+  //  빈 메시지는 기록하지 않는다(직전 오류 유지).
+  recordAlarmError(e) {
+    const msg = scrubText(String((e && e.message) || e || "")).replace(/\s+/g, " ").trim();
+    if (msg) this.wsAlarmLastError = msg.slice(0, 120);
+    return msg ? msg.slice(0, 120) : null;
+  }
   // DO alarm() — Outbox 조건부 재시도. 돌려주는 요약은 시험용(런타임은 무시).
-  async alarm() {
+  //  2027-01-01 (PR #100): alarm(alarmInfo) 재시도 관측 — CF DO 는 alarm() 이 미포착 예외로 실패하면
+  //  2s 부터 지수 백오프(최대 6회)로 다시 부르며 { retryCount, isRetry } 를 넘긴다.
+  //  이번 isolate 의 총 호출(ws_alarm_total) · 재시도 횟수(ws_alarm_retries) · 마지막 retryCount · 마지막 오류를 세고,
+  //  예외는 그대로 다시 던져 CF 재시도 동작을 바꾸지 않는다(관측 전용 · 스토리지 쓰기 0).
+  async alarm(alarmInfo) {
+    this.wsAlarmTotal = (this.wsAlarmTotal || 0) + 1;
+    const info = alarmInfo && typeof alarmInfo === "object" ? alarmInfo : null;
+    if (info && info.isRetry === true) this.wsAlarmRetries = (this.wsAlarmRetries || 0) + 1;
+    const retryCount = info ? Number(info.retryCount) : 0;
+    this.wsAlarmLastRetryCount = Number.isFinite(retryCount) && retryCount > 0 ? Math.floor(retryCount) : 0;
+    try {
+      return await this.runAlarm();
+    } catch (e) {
+      this.recordAlarmError(e);
+      throw e;   // CF 가 백오프 재시도하도록 예외는 그대로 올린다
+    }
+  }
+  async runAlarm() {
     await this.ensureLoaded();
     this.outboxAlarmRuns = (this.outboxAlarmRuns || 0) + 1;
     // 2027-01-01 (PR #98): close 통계 배치 영속화 — dirty 면 같은 알람에 태워 ws_close_stats 1회만 쓴다(새 타이머 0개).
@@ -7177,7 +7209,7 @@ export class FleetEventHub {
     for (const x of this.outbox) { x.alarmTries = (Number(x.alarmTries) || 0) + 1; if (x.alarmTries > maxTries) maxTries = x.alarmTries; }
     this.outboxDirty = true;
     let threw = false;
-    try { await this.retryOutbox(); } catch (_) { threw = true; }
+    try { await this.retryOutbox(); } catch (e) { threw = true; this.recordAlarmError(e); }
     const pending = (this.outbox || []).length;
     if (pending > 0) {
       if (threw) { try { await this.saveOutbox(); } catch (_) { /* 저장 실패는 무시 */ } if (this.wsCloseDirty) { try { await this.armCloseStatsAlarm(); } catch (_) { /* 무시 */ } } return { ok: false, pending, action: "deadman_error" }; }   // 선알람(+30s)이 그대로 남는다 — 다음에 다시 시도
