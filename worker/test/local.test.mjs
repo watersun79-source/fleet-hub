@@ -4201,8 +4201,13 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   check("FENCE: 낡은 epoch 로 claim → 409 stale_lease · current_epoch=1", q.status === 409 && q.j.error === "stale_lease" && q.j.current_epoch === 1,
     JSON.stringify({ s: q.status, j: q.j }));
   q = await post("agent-gemini-1", { action: "claim", id: "T2", lease_epoch: 1 });
-  check("FENCE: 맞는 epoch 로 claim(인수) → owner=gemini · epoch 2", q.status === 200 && q.j.ok === true &&
-    q.j.task.owner === "gemini" && q.j.task.lease_epoch === 2, JSON.stringify(q.j));
+  check("FENCE: 맞는 epoch 라도 다른 주인(claude)의 살아 있는 임차는 409 already_claimed(owner · lease_until)", q.status === 409 &&
+    q.j.error === "already_claimed" && q.j.owner === "claude" && typeof q.j.lease_until === "number", JSON.stringify({ s: q.status, j: q.j }));
+  // PR #104 — 임차가 끝난 뒤(lease_until <= now)에는 같은 epoch 로 인수된다.
+  { const bt4 = st._m.get("bt"); const t2e = bt4.find((x) => x.id === "T2"); t2e.lease_until = Math.floor(Date.now() / 1000) - 5; st._m.set("bt", bt4); }
+  q = await post("agent-gemini-1", { action: "claim", id: "T2", lease_epoch: 1 });
+  check("FENCE: 임차 만료 뒤 맞는 epoch 로 claim(인수) → owner=gemini · epoch 2", q.status === 200 && q.j.ok === true &&
+    q.j.task.owner === "gemini" && q.j.task.lease_epoch === 2 && typeof q.j.task.lease_until === "number", JSON.stringify(q.j));
   q = await post("agent-claude-1", { action: "update", id: "T2", state: "done", lease_epoch: 1, note: "멈췄던 옛 워커" });
   check("FENCE: 새 담당 뒤 옛 워커 update 는 409 stale_lease · current_epoch=2 · 상태 보존", q.status === 409 &&
     q.j.error === "stale_lease" && q.j.current_epoch === 2 && st._m.get("bt").find((x) => x.id === "T2").state === "doing",
@@ -7754,6 +7759,133 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     globalThis.Response = RealResponseL;
     if (hadPairL) globalThis.WebSocketPair = RealPairL; else delete globalThis.WebSocketPair;
   }
+}
+
+// 16-BCL) 2027-01-01 (PR #104) — 보드 claim 배타성 · doing Lease TTL(lease_until · lease_expired) · 409 already_claimed · 만료 뒤 인수
+{
+  function makeDoStateBCL() {
+    const m = new Map();
+    const sockets = [];
+    return {
+      _m: m, _sockets: sockets,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+      },
+      acceptWebSocket(ws) { sockets.push(ws); },
+      getWebSockets() { return sockets.filter((w) => !w.closed); },
+      setWebSocketAutoResponse() {},
+    };
+  }
+  const stC = makeDoStateBCL();
+  const relayC = new BrowserRelay(stC, {});
+  const cenv = {
+    FLEET_KV: makeKV(), HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456",
+    FOURAI_TOKEN_CLAUDE: "agent-claude-1", FOURAI_TOKEN_GEMINI: "agent-gemini-1", FOURAI_TOKEN_PICKLE: "agent-pickle-1",
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (input, init) => relayC.fetch(new Request(input, init)) }) },
+  };
+  const postC = async (tok, body) => {
+    const res = await worker.fetch(new Request(base + "/ai/board", { method: "POST",
+      headers: { authorization: "Bearer " + tok, "content-type": "application/json" }, body: JSON.stringify(body) }), cenv);
+    let j = null; try { j = await res.json(); } catch (_) { j = null; }
+    return { status: res.status, j };
+  };
+  const getC = async (id) => {
+    const res = await worker.fetch(new Request(base + "/ai/board?id=" + id), cenv);
+    return { status: res.status, j: await res.json() };
+  };
+  const nowS = () => Math.floor(Date.now() / 1000);
+
+  // BCL-1) 주인 A(claude) 가 todo 일을 claim → doing · owner=claude · lease_epoch 1 · lease_until(≈now+1800)
+  let c = await postC("agent-claude-1", { action: "add", title: "임차 배타성 시험", owner: "me" });
+  const idA = c.j.id;
+  check("BCL-1: add 항목 todo · lease_until 없음", c.status === 200 && c.j.task.state === "todo" && !c.j.task.lease_until && c.j.task.lease_epoch === 0, JSON.stringify(c.j));
+  const tBefore = nowS();
+  c = await postC("agent-claude-1", { action: "claim", id: idA });
+  check("BCL-1: A claim → doing · owner=claude · lease_epoch 1 · lease_until 기본 1800초", c.status === 200 && c.j.ok === true &&
+    c.j.task.state === "doing" && c.j.task.owner === "claude" && c.j.task.lease_epoch === 1 &&
+    typeof c.j.task.lease_until === "number" && c.j.task.lease_until >= tBefore + 1800 && c.j.task.lease_until <= nowS() + 1801 &&
+    c.j.lease_until === c.j.task.lease_until, JSON.stringify(c.j));
+  const leaseA = c.j.task.lease_until;
+
+  // BCL-2) 주인 B(gemini) 가 살아 있는 A 의 임차를 claim → 409 already_claimed · 저장소 변화 없음
+  c = await postC("agent-gemini-1", { action: "claim", id: idA });
+  check("BCL-2: B claim → 409 already_claimed(owner=claude · lease_until)", c.status === 409 && c.j.ok === false &&
+    c.j.error === "already_claimed" && c.j.owner === "claude" && c.j.lease_until === leaseA, JSON.stringify({ s: c.status, j: c.j }));
+  const storedA = stC._m.get("bt").find((x) => x.id === idA);
+  check("BCL-2: 409 뒤 저장된 일은 그대로(owner=claude · epoch 1 · lease_until 그대로)", storedA.owner === "claude" &&
+    storedA.state === "doing" && storedA.lease_epoch === 1 && storedA.lease_until === leaseA, JSON.stringify(storedA));
+
+  // BCL-3) 주인 A 가 자기 임차 갱신 → 200 · lease_epoch 2 · lease_until 연장
+  const tRenew0 = nowS();
+  c = await postC("agent-claude-1", { action: "claim", id: idA, lease_ttl_s: 3600 });
+  check("BCL-3: A 갱신 claim → 200 · epoch 2 · owner=claude 유지 · lease_until 연장(≈now+3600)", c.status === 200 && c.j.ok === true &&
+    c.j.task.owner === "claude" && c.j.task.lease_epoch === 2 && c.j.task.lease_until >= tRenew0 + 3600 &&
+    c.j.task.lease_until > leaseA, JSON.stringify({ j: c.j, leaseA }));
+  const leaseA2 = c.j.task.lease_until;
+
+  // BCL-4) lease_expired 읽기 전용 노출(만료 false) · GET 은 저장소를 바꾸지 않는다
+  const snapBefore = JSON.stringify(stC._m.get("bt").find((x) => x.id === idA));
+  let g = await getC(idA);
+  check("BCL-4: GET ?id= → lease_until · lease_expired=false", g.status === 200 && g.j.found === true &&
+    g.j.task.lease_until === leaseA2 && g.j.task.lease_expired === false, JSON.stringify(g.j.task));
+  check("BCL-4: GET 은 저장소를 변경하지 않는다", JSON.stringify(stC._m.get("bt").find((x) => x.id === idA)) === snapBefore);
+
+  // BCL-5) A 임차 만료(lease_until <= now) → GET lease_expired=true · B claim 인수 → epoch 3 · owner=gemini
+  { const btC = stC._m.get("bt"); btC.find((x) => x.id === idA).lease_until = nowS() - 5; stC._m.set("bt", btC); }
+  const snapExp = JSON.stringify(stC._m.get("bt").find((x) => x.id === idA));
+  g = await getC(idA);
+  check("BCL-5: 만료된 임차 GET → lease_expired=true(읽기 전용 · 변화 없음)", g.status === 200 && g.j.task.lease_expired === true &&
+    g.j.task.lease_until === JSON.parse(snapExp).lease_until && JSON.stringify(stC._m.get("bt").find((x) => x.id === idA)) === snapExp,
+    JSON.stringify(g.j.task));
+  const tTake = nowS();
+  c = await postC("agent-gemini-1", { action: "claim", id: idA, lease_epoch: 2 });
+  check("BCL-5: 만료 뒤 B claim 인수 → 200 · owner=gemini · epoch 3 · 새 lease_until", c.status === 200 && c.j.ok === true &&
+    c.j.task.owner === "gemini" && c.j.task.lease_epoch === 3 && c.j.task.lease_until >= tTake + 1800, JSON.stringify(c.j));
+
+  // BCL-6) lease_ttl_s 클램프(60..86400)
+  c = await postC("agent-pickle-1", { action: "add", title: "임차 TTL 클램프 시험", owner: "me" });
+  const idB = c.j.id;
+  const tClamp = nowS();
+  c = await postC("agent-claude-1", { action: "claim", id: idB, lease_ttl_s: 5 });
+  check("BCL-6: lease_ttl_s=5 → 60초로 클램프", c.status === 200 && c.j.task.lease_until >= tClamp + 60 && c.j.task.lease_until <= nowS() + 61, JSON.stringify(c.j));
+  c = await postC("agent-claude-1", { action: "claim", id: idB, lease_ttl_s: 999999 });
+  check("BCL-6: lease_ttl_s=999999 → 86400초로 클램프", c.status === 200 && c.j.task.lease_until >= tClamp + 86400 &&
+    c.j.task.lease_until <= nowS() + 86401, JSON.stringify(c.j));
+
+  // BCL-7) done 전환 → lease_until null · lease_expired false
+  c = await postC("agent-gemini-1", { action: "update", id: idA, state: "done", lease_epoch: 3, note: "끝" });
+  check("BCL-7: done 전환 → lease_until null", c.status === 200 && c.j.ok === true && c.j.task.state === "done" &&
+    c.j.task.lease_until === null && c.j.lease_until === null, JSON.stringify(c.j));
+  g = await getC(idA);
+  check("BCL-7: 닫힌 일 GET → lease_until null · lease_expired=false", g.status === 200 && g.j.task.lease_until === null && g.j.task.lease_expired === false, JSON.stringify(g.j.task));
+  c = await postC("agent-claude-1", { action: "update", id: idB, state: "blocked", lease_epoch: 2, note: "막힘" });
+  check("BCL-7: blocked 전환도 lease_until null", c.status === 200 && c.j.ok === true && c.j.task.state === "blocked" && c.j.task.lease_until === null, JSON.stringify(c.j));
+
+  // BCL-8) lease_until 없던 옛 항목(doing) 도 읽기 · 인수 안전 · 새 claim 은 임차를 건다
+  const btLeg = stC._m.get("bt");
+  btLeg.push({ id: "T88", kind: "task", title: "옛 doing 항목", owner: "claude", state: "doing", by: "pickle", at: 1, up: 1,
+    lease_epoch: 1, note: null, log: [] });
+  stC._m.set("bt", btLeg);
+  g = await getC("T88");
+  check("BCL-8: lease_until 없는 옛 doing 도 읽힌다(lease_until null · lease_expired false)", g.status === 200 && g.j.found === true &&
+    g.j.task.state === "doing" && g.j.task.lease_until === null && g.j.task.lease_expired === false, JSON.stringify(g.j.task));
+  c = await postC("agent-gemini-1", { action: "claim", id: "T88", lease_epoch: 1 });
+  check("BCL-8: 옛 항목(임차 없음) claim 안전 인수 → owner=gemini · epoch 2 · lease_until 생성", c.status === 200 && c.j.ok === true &&
+    c.j.task.owner === "gemini" && c.j.task.lease_epoch === 2 && typeof c.j.task.lease_until === "number", JSON.stringify(c.j));
+
+  // BCL-9) update 로 doing 진입도 임차 · 배타성 적용
+  c = await postC("agent-pickle-1", { action: "add", title: "update doing 임차 시험", owner: "me" });
+  const idC = c.j.id;
+  const tUpd = nowS();
+  c = await postC("agent-claude-1", { action: "update", id: idC, state: "doing" });
+  check("BCL-9: update 로 doing 진입 → epoch 1 · lease_until 설정(≈1800초)", c.status === 200 && c.j.task.state === "doing" &&
+    c.j.task.owner === "pickle" && c.j.task.lease_epoch === 1 && c.j.task.lease_until >= tUpd + 1800, JSON.stringify(c.j));
+  c = await postC("agent-gemini-1", { action: "update", id: idC, state: "doing", owner: "me" });
+  check("BCL-9: 다른 주인으로 doing 덮어쓰기 → 409 already_claimed", c.status === 409 && c.j.error === "already_claimed" &&
+    c.j.owner === "pickle", JSON.stringify({ s: c.status, j: c.j }));
 }
 
 // 11) 없는 경로

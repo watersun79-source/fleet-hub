@@ -993,8 +993,9 @@ const MCP_TOOLS = [
       "action=add: 할 일을 올린다(title · detail · owner: me · chatgpt · claude · gemini · pickle · user · any). " +
       "kind=ask 면 4-AI 파이프라인이 다음 회차 질문으로 같이 풀고 결과를 note 로 단다. 사람이 할 일은 owner=user — 피클이 사용자에게 전한다. " +
       "action=update: id 의 state(todo · doing · blocked · done · dropped) · note(결과 · 막힌 이유) · owner(me 면 내가 맡음). " +
-      "action=claim: id 를 집는다(doing · owner=나 · 서버가 lease_epoch 를 하나 올려 돌려 준다). " +
+      "action=claim: id 를 집는다(doing · owner=나 · 서버가 lease_epoch 를 하나 올려 돌려 준다 · lease_until = 지금 + lease_ttl_s, 기본 1800초). " +
       "update · claim 에 lease_epoch 를 명시하면 지금 값과 같을 때만 반영하고 다르면 409 stale_lease 로 거부한다(생략하면 예전과 같다). " +
+      "다른 주인이 살아 있는 lease_until 을 쥔 doing 일은 claim 할 수 없고 409 already_claimed(owner · lease_until)로 거부한다 — 임차가 끝나면 인수된다. " +
       "개인정보 · 비밀값은 쓰지 않는다(치환된다). 인증: 슬롯 토큰.",
     inputSchema: {
       type: "object",
@@ -1009,6 +1010,7 @@ const MCP_TOOLS = [
         id: { type: "string", description: "update · claim: 할 일 번호(T12)" },
         note: { type: "string", maxLength: 400, description: "update: 결과 · 막힌 이유 · 넘기는 말" },
         lease_epoch: { type: "integer", minimum: 0, description: "선택: 읽은 lease_epoch — 다르면 409 stale_lease(current_epoch)" },
+        lease_ttl_s: { type: "integer", minimum: 60, maximum: 86400, description: "선택: claim · doing 전환 때 임차(lease_until) 길이 초 — 기본 1800 · 60..86400 로 자른다" },
         as: { type: "string", enum: ["chatgpt", "claude", "gemini", "pickle"], description: "공유 토큰을 쓸 때만" },
         token: { type: "string", description: "슬롯 토큰(헤더를 못 쓸 때만)" },
       },
@@ -4724,16 +4726,23 @@ export class BrowserRelay {
       const note = boardText(body.note, BOARD_NOTE);
       const own = body.owner !== undefined ? owner(body.owner, null) : null;
       const nextOwner = own || (agent === "oracle" && !BOARD_WRITERS.includes(task.owner) ? task.owner : agent);
+      // PR #104 — 배타적 임차: 다른 주인이 살아 있는 lease_until 을 쥔 doing 일은 빼앗지 못한다(409 already_claimed).
+      //  같은 주인의 갱신(renew) · 임차가 끝난 뒤(lease_until <= now) 인수만 허용한다.
+      if (task.state === "doing" && task.owner && task.owner !== nextOwner && boardLeaseActive(task, t)) {
+        return { ok: false, error: "already_claimed", id, owner: task.owner, lease_until: leaseUntilOf(task) };
+      }
+      const ttl = boardLeaseTtl(body.lease_ttl_s);
       task.state = "doing";
       task.owner = nextOwner;
       task.lease_epoch = curEpoch + 1;
+      task.lease_until = t + ttl;
       task.up = t;
       if (note) task.note = note;
       task.log = [...(task.log || []), { at: t, by: agent, state: "doing", owner: nextOwner, epoch: task.lease_epoch,
         ...(note ? { note: clip(note, 80) } : {}) }].slice(-BOARD_LOG);
       tasks = boardPrune(tasks, t);
       await this.state.storage.put("bt", tasks);
-      return { ok: true, id, task, lease_epoch: task.lease_epoch, claimed: true };
+      return { ok: true, id, task, lease_epoch: task.lease_epoch, lease_until: task.lease_until, claimed: true };
     }
     if (action === "update") {
       const id = String(body.id || "").toUpperCase().slice(0, 12);
@@ -4753,9 +4762,19 @@ export class BrowserRelay {
       }
       if (!next && !note && !own) return { ok: false, error: "nothing_to_update" };
       const prevState = task.state;
+      const prevOwner = task.owner;
+      const effOwner = own || task.owner;
+      // PR #104 — 다른 주인이 살아 있는 임차를 쥔 doing 일의 주인을 다른 주인으로 바꾸지 못한다(409 already_claimed).
+      if (prevState === "doing" && task.owner && effOwner !== task.owner && boardLeaseActive(task, t)) {
+        return { ok: false, error: "already_claimed", id, owner: task.owner, lease_until: leaseUntilOf(task) };
+      }
       if (next) task.state = next;
       if (note) task.note = note;
       if (own) task.owner = own;
+      // PR #104 — doing 을 벗어나면 임차를 지우고, 새로 doing 이 되면 임차를 건다.
+      if (next && next !== "doing" && prevState === "doing") task.lease_until = null;
+      else if (next === "doing" && prevState !== "doing") task.lease_until = t + boardLeaseTtl(body.lease_ttl_s);
+      else if (next === "doing" && own && own !== prevOwner) task.lease_until = t + boardLeaseTtl(body.lease_ttl_s);
       // doing 으로 전환할 때마다 펜싱 epoch 를 하나 올린다(옛 워커의 늦은 update 는 409 stale_lease).
       let bumped = false;
       if (next === "doing" && prevState !== "doing") { task.lease_epoch = curEpoch + 1; bumped = true; }
@@ -4765,7 +4784,7 @@ export class BrowserRelay {
         ...(bumped ? { epoch: task.lease_epoch } : {}), ...(note ? { note: clip(note, 80) } : {}) }].slice(-BOARD_LOG);
       tasks = boardPrune(tasks, t);
       await this.state.storage.put("bt", tasks);
-      return { ok: true, id, task, lease_epoch: leaseEpochOf(task) };
+      return { ok: true, id, task, lease_epoch: leaseEpochOf(task), lease_until: leaseUntilOf(task) };
     }
     return { ok: false, error: "bad_action" };
   }
@@ -5399,6 +5418,10 @@ const BOARD_TITLE = 120;
 const BOARD_DETAIL = 400;
 const BOARD_NOTE = 400;
 const BOARD_DOING = 120;
+// 2027-01-01 PR #104 — doing 임차(lease) TTL. 기본 30분 · 요청 lease_ttl_s 는 60..86400 로 자른다.
+const BOARD_DOING_LEASE_TTL_S = 1800;
+const BOARD_LEASE_TTL_MIN_S = 60;
+const BOARD_LEASE_TTL_MAX_S = 86400;
 const BOARD_LOG = 5;
 const BOARD_NOTES = 3;
 const BOARD_DONE_SHOW_S = 24 * 3600;
@@ -5423,6 +5446,27 @@ function boardGivenEpoch(v) {
   if (typeof v === "boolean") return NaN;
   const n = Number(v);
   return Number.isInteger(n) && n >= 0 ? n : NaN;
+}
+// 2027-01-01 PR #104 — doing 임차(lease_until, 초). 생략·잘못된 값은 기본 1800초, 60..86400 로 자른다.
+function boardLeaseTtl(v) {
+  if (v === undefined || v === null || v === "") return BOARD_DOING_LEASE_TTL_S;
+  const n = Math.floor(Number(v));
+  if (!Number.isFinite(n)) return BOARD_DOING_LEASE_TTL_S;
+  return Math.max(BOARD_LEASE_TTL_MIN_S, Math.min(BOARD_LEASE_TTL_MAX_S, n));
+}
+// 옛 항목(lease_until 없음)은 null — 읽기 · 인수 모두 안전하게 허용된다.
+function leaseUntilOf(task) {
+  if (!task || task.lease_until === undefined || task.lease_until === null) return null;
+  const n = Number(task.lease_until);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+function boardLeaseActive(task, now) {
+  const u = leaseUntilOf(task);
+  return u !== null && u > now;
+}
+function boardLeaseExpired(task, now) {
+  const u = leaseUntilOf(task);
+  return !!(task && task.state === "doing" && u !== null && u <= now);
 }
 
 // 열린 일은 모두 두고, 닫힌 일은 7일 · 20개까지만(새것부터).
@@ -5536,7 +5580,7 @@ function boardAis(state, self, board, nowMs) {
 
 function slimTask(x, t) {
   return { id: x.id, kind: x.kind || "task", title: x.title, owner: x.owner, state: x.state, by: x.by,
-    lease_epoch: leaseEpochOf(x),
+    lease_epoch: leaseEpochOf(x), lease_until: leaseUntilOf(x), lease_expired: boardLeaseExpired(x, t),
     ago_s: t - (Number(x.up) || 0), ...(x.detail ? { detail: x.detail } : {}), ...(x.note ? { note: x.note } : {}) };
 }
 
@@ -5628,7 +5672,7 @@ function boardStamp(tasks, notes) {
 function taskRev(x) {
   let h = 0x811c9dc5;
   const mix = (s) => { for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; } };
-  mix(`${String(x && x.id || "")}|${Number(x && x.up) || 0}|${x && x.state || ""}|${x && x.owner || ""}|${leaseEpochOf(x)}|`
+  mix(`${String(x && x.id || "")}|${Number(x && x.up) || 0}|${x && x.state || ""}|${x && x.owner || ""}|${leaseEpochOf(x)}|${leaseUntilOf(x) ?? ""}|`
     + `${x && x.by || ""}|${x && x.kind || "task"}|${String(x && x.title || "")}|${String(x && x.note || "")}|${String(x && x.detail || "")}`);
   return (h >>> 0).toString(16).padStart(8, "0");
 }
@@ -8217,7 +8261,7 @@ async function boardWrite(request, env, args, ctx, traceparent) {
     return { status: 429, body: { ok: false, error: "rate_limited", max: rl.max, window_s: rl.window_s, retry_after_s: rl.retry_after_s } };
   }
   const body = { agent };
-  for (const k of ["action", "state", "doing", "title", "detail", "owner", "kind", "id", "note", "lease_epoch"]) {
+  for (const k of ["action", "state", "doing", "title", "detail", "owner", "kind", "id", "note", "lease_epoch", "lease_ttl_s"]) {
     if (args[k] !== undefined && args[k] !== null) body[k] = typeof args[k] === "string" ? args[k].slice(0, 2000) : args[k];
   }
   // T20 ② — 판 글에 주입 의심 문구가 있으면 ⚠주입의심 을 붙여 격리 표시(지우지 않는다).
@@ -8266,7 +8310,7 @@ async function boardWrite(request, env, args, ctx, traceparent) {
     detail: (res.ok ? (args.id ? String(args.id).slice(0, 12) : null) : String(res.error || "failed").slice(0, 60)) +
       (injectHit ? ` quarantine=${injectHit}:${injectFields.join(",")}` : "") });
   // 2026-12-29 펜싱 토큰: 옛 lease_epoch 로 덮어쓰려 하면 HTTP 409 Conflict (본문 error:"stale_lease", current_epoch).
-  const status = res.ok ? 200 : (res.error === "stale_lease" ? 409 : 400);
+  const status = res.ok ? 200 : (res.error === "stale_lease" || res.error === "already_claimed" ? 409 : 400);
   return { status, body: res };
 }
 
