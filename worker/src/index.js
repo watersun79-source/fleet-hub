@@ -6221,6 +6221,14 @@ export const MICRO_CACHE_L2_FRESH_MS = 3000;
 export const MICRO_CACHE_L2_SWR_MS = 12000;
 export const MICRO_CACHE_SWR_GRACE_MS = 10000;
 export const MICRO_CACHE_STALE_AT_HEADER = "x-hub-stale-at";
+// 2027-01-01 (PR #116): L2 Stale-If-Error (SIE · RFC 5861 §4) — 장애 시에만 15s < 나이 <= 60s 사본으로 폴백.
+//  · 평시 동작 불변: 0~3s fresh(l2-hit) · 3~15s SWR(l2-stale) · 15s+ 는 데이터를 동기 재조립(MISS)한다.
+//  · 15s < 데이터 나이 <= 60s(3s + 12s + 45s)에서 ① 먼저 refresh() 를 동기 시도하고
+//    ② 예외를 던지거나 status >= 500 일 때만 보관된 L2 사본으로 폴백한다(x-cache-status: STALE-ERROR · desc l2-sie).
+//  · L2 합성 키 Cache-Control 은 public, max-age=60 — Cache API 가 그때까지 사본을 들고 있는다.
+//  · 킬 스위치 env.DISABLE_MICRO_CACHE_SIE === "1" → PR #115 그대로(max-age 15 · 15s 초과 MISS/오류 전파).
+export const MICRO_CACHE_L2_SIE_MS = 45000;
+export const MICRO_CACHE_L2_MAX_AGE_S = 60;
 const microCache = new Map();     // key -> { etag, jsonText, storedAtMs }
 let microCacheGen = 0;            // 무효화 세대 — 조립을 시작한 뒤 쓰기가 끼면 그 결과는 저장하지 않는다
 let microCacheEnabled = true;     // 시험 · 운영 킬 스위치(기본 켜짐 · 프로덕션 기본 ON)
@@ -6228,6 +6236,7 @@ let microCacheHits = 0, microCacheFast304 = 0, microCacheMisses = 0;
 let microCacheL2Override = null;  // 시험용 주입 Cache (null 이면 전역 caches.default)
 let microCacheL2Hits = 0, microCacheL2Fast304 = 0, microCacheL2Misses = 0, microCacheL2Errors = 0;
 let microCacheL2StaleHits = 0, microCacheL2SwrRefreshes = 0, microCacheL2SwrSkippedGen = 0;
+let microCacheL2SieHits = 0;
 const microCacheCtxOfEnv = new WeakMap();   // 요청 env(프록시) → ctx — kvWrite 처럼 ctx 인자가 없는 무효화에서 waitUntil 을 쓰려고
 
 // 2027-01-01 (PR #113): isolate 정체성 관측 — 휘발성 isolate_id(8자) · isolate_uptime_s · x-hub-isolate 헤더.
@@ -6291,8 +6300,14 @@ function microCacheSwrAllowed(env) {
   if (env && env.DISABLE_MICRO_CACHE_SWR === "1") return false;   // 킬 스위치 — 3s 하드 만료로 복귀
   return true;
 }
+// 2027-01-01 (PR #116): SIE 는 SWR 위에서만 동작한다 — SWR 킬 스위치가 켜지면 3s 하드 만료 그대로.
+function microCacheSieAllowed(env) {
+  if (!microCacheSwrAllowed(env)) return false;
+  if (env && env.DISABLE_MICRO_CACHE_SIE === "1") return false;   // 킬 스위치 — PR #115(max-age 15 · 15s 초과 MISS)로 복귀
+  return true;
+}
 // L2 내부 엔트리(합성 키 전용) — 클라이언트 응답 헤더에는 절대 섞이지 않는다.
-//  · Cache-Control 은 `public, max-age=<15>` — Cloudflare Cache API 는 `private` 응답을 저장하지 않는다(cache.put 413 · workers-sdk miniflare test).
+//  · Cache-Control 은 `public, max-age=<60>`(SIE 켜짐) / `15`(SIE 킬) / `3`(SWR 킬) — Cloudflare Cache API 는 `private` 응답을 저장하지 않는다(cache.put 413 · workers-sdk miniflare test).
 //    합성 origin(micro-cache.internal)은 워커만 읽으므로 public 이 안전하다.
 //  · x-hub-stale-at — 이 사본이 신선한 마지막 시각(ms). 그 뒤 MICRO_CACHE_L2_SWR_MS 안이면 stale 서빙 + 배경 갱신.
 function microCacheL2StoredResponse(etag, jsonText, storedAtMs, staleAtMs, maxAgeSec) {
@@ -6303,12 +6318,14 @@ function microCacheL2StoredResponse(etag, jsonText, storedAtMs, staleAtMs, maxAg
 }
 function microCacheL2MaxAge(env) {
   const ttlMs = microCacheTtl(env);
+  if (microCacheSieAllowed(env)) return MICRO_CACHE_L2_MAX_AGE_S;    // 기본(SIE): 60초
   return microCacheSwrAllowed(env)
-    ? Math.max(1, Math.ceil((ttlMs + MICRO_CACHE_L2_SWR_MS) / 1000))   // 기본: (3000+12000)/1000 = 15초
-    : Math.max(1, Math.floor(ttlMs / 1000));                          // 킬 스위치: 예전 3초
+    ? Math.max(1, Math.ceil((ttlMs + MICRO_CACHE_L2_SWR_MS) / 1000))   // SWR 만(SIE 킬): (3000+12000)/1000 = 15초
+    : Math.max(1, Math.floor(ttlMs / 1000));                          // SWR 킬: 예전 3초
 }
 // L2 조회 — 없거나 · 만료됐거나 · 예외면 null(fail-open · 호출자가 기존 MISS 경로).
-//  반환: { etag, jsonText, storedAtMs, state: "fresh" | "stale" }
+//  반환: { etag, jsonText, storedAtMs, state: "fresh" | "stale" | "sie" }
+//   · "sie" — 15s < 데이터 나이 <= 60s(SIE 창). 평시엔 서빙 금지 — 호출자가 갱신을 먼저 시도하고 실패 때만 폴백한다.
 async function microCacheL2Lookup(env, key, gen) {
   const c = microCacheL2Cache();
   if (!c) return null;
@@ -6326,13 +6343,20 @@ async function microCacheL2Lookup(env, key, gen) {
       // 킬 스위치 — PR #112 그대로 3s 하드 만료(x-hub-stale-at 무시)
       if (storedAt > 0 && now - storedAt >= ttlMs) { microCacheL2Misses += 1; return null; }
     } else {
-      // 절대 상한 — 데이터 나이 15s(FRESH+SWR) 를 넘으면 bump 로 stale-at 이 미래여도 받지 않는다(무한 stale 금지)
-      if (storedAt > 0 && now - storedAt > ttlMs + MICRO_CACHE_L2_SWR_MS) { microCacheL2Misses += 1; return null; }
-      const staleAtHdr = Number(res.headers.get(MICRO_CACHE_STALE_AT_HEADER)) || 0;
-      const freshUntil = staleAtHdr > 0 ? staleAtHdr : (storedAt > 0 ? storedAt + ttlMs : 0);
-      if (freshUntil > 0 && now > freshUntil) {
-        if (now <= freshUntil + MICRO_CACHE_L2_SWR_MS) state = "stale";
+      const swrCapMs = ttlMs + MICRO_CACHE_L2_SWR_MS;   // 기본 15s — SWR 절대 상한
+      const ageMs = storedAt > 0 ? now - storedAt : 0;
+      if (storedAt > 0 && ageMs > swrCapMs) {
+        // 절대 상한(15s) 초과 — bump 로 stale-at 이 미래여도 받지 않는다(무한 stale 금지).
+        //  SIE 창(<= 60s)이면 state "sie" 로 넘겨 호출자가 동기 갱신 → 실패 때만 폴백하게 한다.
+        if (microCacheSieAllowed(env) && ageMs <= swrCapMs + MICRO_CACHE_L2_SIE_MS) state = "sie";
         else { microCacheL2Misses += 1; return null; }
+      } else {
+        const staleAtHdr = Number(res.headers.get(MICRO_CACHE_STALE_AT_HEADER)) || 0;
+        const freshUntil = staleAtHdr > 0 ? staleAtHdr : (storedAt > 0 ? storedAt + ttlMs : 0);
+        if (freshUntil > 0 && now > freshUntil) {
+          if (now <= freshUntil + MICRO_CACHE_L2_SWR_MS) state = "stale";
+          else { microCacheL2Misses += 1; return null; }
+        }
       }
     }
     if (gen !== microCacheGen) return null;   // 조회 중에 같은 isolate 쓰기(무효화)가 끼었다 — 낡은 값 금지
@@ -6401,6 +6425,33 @@ function microCacheScheduleSwrRefresh(env, ctx, key, gen, stale, refresh) {
   if (ctx && typeof ctx.waitUntil === "function") { try { ctx.waitUntil(run); } catch (_) { /* 무시 */ } }
   return run;
 }
+// 2027-01-01 (PR #116): L2 Stale-If-Error (SIE · RFC 5861 §4) — 15s < 데이터 나이 <= 60s 사본은 평시엔 쓰지 않는다.
+//  ① 먼저 refresh()(buildBrief / buildBoard / buildGlance)를 동기 시도한다.
+//  ② 예외를 던지거나 status >= 500 이면 보관된 L2 사본으로 폴백 — x-cache-status: STALE-ERROR ·
+//     server-timing: hub-etag;desc="l2-sie";dur=<ms> · l2_sie_hits++ (200 · 304 모두).
+//  ③ 정상이면 L1·L2 를 새 데이터로 덮고 평시 MISS 와 같은 응답(x-cache-status: MISS · misses++).
+//  · 폴백은 같은 세대(gen === microCacheGen)일 때만 — 조회 뒤 쓰기 무효화가 끼면 낡은 사본을 내주지 않는다(호출자가 MISS 경로).
+//  · 시험용 export — 5xx(status >= 500) 폴백 경로를 refresh 결과로 직접 검증한다.
+export async function microCacheSieAttempt(env, key, request, t0, cacheControl, ctx, gen, hit, refresh) {
+  let fresh = null;
+  try {
+    if (typeof refresh !== "function") throw new Error("no_refresh");
+    const r = await refresh();
+    const status = r && typeof r.status === "number" ? r.status : 0;
+    if (status >= 500) fresh = null;   // 업스트림 5xx — 동기 갱신 실패로 보고 캐시본으로 폴백한다
+    else if (r && r.etag && typeof r.jsonText === "string" && r.jsonText.length > 0) fresh = r;
+  } catch (_) { fresh = null; }
+  if (!fresh) {
+    if (gen !== microCacheGen) return null;   // 무효화 뒤 — 폴백 금지(호출자가 MISS 경로로 다시 간다)
+    return microCacheResponse(hit, request, t0, cacheControl, "l2-sie");
+  }
+  if (gen === microCacheGen) {
+    microCacheStore(env, key, fresh.etag, fresh.jsonText, gen);
+    microCacheL2Put(env, ctx, key, fresh.etag, fresh.jsonText, gen);
+  }
+  microCacheMisses += 1;   // 만료 뒤 정상 재조립 — 평시 MISS 와 같은 집계
+  return etagJsonTextResponse(fresh.etag, fresh.jsonText, request, t0, cacheControl);
+}
 export function invalidateMicroCache(ctx) {
   microCache.clear();
   microCacheGen += 1;
@@ -6432,6 +6483,7 @@ export function getMicroCacheStats(env) {
     l2_enabled: microCacheL2Allowed(env),
     l2_hits: microCacheL2Hits, l2_fast304: microCacheL2Fast304, l2_misses: microCacheL2Misses, l2_errors: microCacheL2Errors,
     l2_stale_hits: microCacheL2StaleHits, l2_swr_refreshes: microCacheL2SwrRefreshes, l2_swr_skipped_gen: microCacheL2SwrSkippedGen,
+    l2_sie_hits: microCacheL2SieHits,
     scope: MICRO_CACHE_SCOPE,
     isolate_id: iso.isolate_id,
     isolate_uptime_s: iso.isolate_uptime_s };
@@ -6440,6 +6492,7 @@ export function resetMicroCacheStats() {
   microCacheHits = 0; microCacheFast304 = 0; microCacheMisses = 0;
   microCacheL2Hits = 0; microCacheL2Fast304 = 0; microCacheL2Misses = 0; microCacheL2Errors = 0;
   microCacheL2StaleHits = 0; microCacheL2SwrRefreshes = 0; microCacheL2SwrSkippedGen = 0;
+  microCacheL2SieHits = 0;
 }
 
 function microCacheTtl(env) {
@@ -6474,20 +6527,26 @@ function microCacheFastHeaders(desc, cacheStatus, t0) {
 function microCacheResponse(entry, request, t0, cacheControl, layer) {
   // cacheControl — 기본은 brief · board 규약(private, no-cache). glance 는 기존 no-store 를 그대로 넘긴다(PR #111).
   // layer — "l2" 면 PoP 공유 L2 사본(l2-hit / l2-revalidated-fast · 카운터 l2_hits/l2_fast304),
-  //         "l2-stale" 면 SWR 낡은 사본 즉답(desc l2-stale · 200 STALE / 304 REVALIDATED · 카운터 l2_stale_hits).
+  //         "l2-stale" 면 SWR 낡은 사본 즉답(desc l2-stale · 200 STALE / 304 REVALIDATED · 카운터 l2_stale_hits),
+  //         "l2-sie" 면 SIE 장애 폴백(desc l2-sie · 200 STALE-ERROR / 304 REVALIDATED · 카운터 l2_sie_hits).
+  const sie = layer === "l2-sie";
   const stale = layer === "l2-stale";
-  const l2 = layer === "l2" || stale;
+  const l2 = layer === "l2" || stale || sie;
+  const desc = sie ? "l2-sie" : stale ? "l2-stale" : l2 ? "l2-revalidated-fast" : "revalidated-fast";
   const headers = withVaryAcceptEncoding({ etag: entry.etag, "cache-control": cacheControl || "private, no-cache" });
   if (ifNoneMatchHit(request, entry.etag)) {
-    if (stale) microCacheL2StaleHits += 1;
+    if (sie) microCacheL2SieHits += 1;
+    else if (stale) microCacheL2StaleHits += 1;
     else if (l2) microCacheL2Fast304 += 1;
     else microCacheFast304 += 1;
-    return new Response(null, { status: 304, headers: { ...headers, ...microCacheFastHeaders(stale ? "l2-stale" : (l2 ? "l2-revalidated-fast" : "revalidated-fast"), "REVALIDATED", t0) } });
+    return new Response(null, { status: 304, headers: { ...headers, ...microCacheFastHeaders(desc, "REVALIDATED", t0) } });
   }
-  if (stale) microCacheL2StaleHits += 1;
+  if (sie) microCacheL2SieHits += 1;
+  else if (stale) microCacheL2StaleHits += 1;
   else if (l2) microCacheL2Hits += 1;
   else microCacheHits += 1;
-  const h = { ...headers, ...microCacheFastHeaders(stale ? "l2-stale" : (l2 ? "l2-hit" : "hit"), stale ? "STALE" : "HIT", t0) };
+  const hitDesc = sie ? "l2-sie" : stale ? "l2-stale" : l2 ? "l2-hit" : "hit";
+  const h = { ...headers, ...microCacheFastHeaders(hitDesc, sie ? "STALE-ERROR" : stale ? "STALE" : "HIT", t0) };
   if (isHeadRequest(request)) return new Response(null, { status: 200, headers: { "content-type": "application/json; charset=utf-8", ...h } });
   return new Response(entry.jsonText, { status: 200, headers: { "content-type": "application/json; charset=utf-8", ...h } });
 }
@@ -6498,6 +6557,10 @@ async function microCacheL2HitOrNull(env, key, request, t0, cacheControl, ctx, r
   const gen = microCacheGen;
   const hit = await microCacheL2Lookup(env, key, gen);
   if (!hit) return null;
+  if (hit.state === "sie") {
+    // PR #116 — 15s < 나이 <= 60s: 먼저 동기 갱신을 시도하고, 실패(예외 · 5xx) 때만 캐시본으로 폴백한다.
+    return microCacheSieAttempt(env, key, request, t0, cacheControl, ctx, gen, hit, refresh);
+  }
   if (hit.state === "stale") {
     microCacheScheduleSwrRefresh(env, ctx, key, gen, hit, refresh);
     return microCacheResponse(hit, request, t0, cacheControl, "l2-stale");
