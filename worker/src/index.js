@@ -7494,6 +7494,7 @@ export class FleetEventHub {
           ws_close_dirty: !!this.wsCloseDirty,
           ws_close_persisted: this.wsCloseLoaded === true && !this.wsCloseDirty,
           ws_close_flushes: this.wsCloseFlushCount || 0,
+          ws_close_flush_ms: this.wsCloseFlushMs(),
           ws_attachment_errors: this.wsAttachmentErrors || 0,
           ws_auto_response_enabled: this.wsAutoResponseEnabled === true,
           ws_last_pong_age_s: pongAges,
@@ -8815,10 +8816,11 @@ export class FleetEventHub {
 
   // ── close 통계 배치 영속화 (2027-01-01 · PR #98) ─────────────────────────────────────────────
   //  · 스토리지 키 1개: ws_close_stats = { total, codes, last, at }.
-  //  · recordWsClose 는 wsCloseDirty 만 세우고, 5~10초(기본 8s) 묶음 alarm 에서 1회만 storage.put 한다.
+  //  · recordWsClose 는 wsCloseDirty 만 세우고, 묶음 alarm(기본 60s · PR #119) 에서 1회만 storage.put 한다.
   //  · 기존 outbox 알람이 이미 걸려 있으면 그 알람에 엶어 공유한다(setAlarm 다시 쓰지 않음 — outbox 스줌지지 불변).
   //  · 시작/첫 사용 시 storage.get("ws_close_stats") 로 복원하며, 복원 전에 들어온 close 는 합산해 덮어쓰지 않는다.
-  wsCloseFlushMs() { return clampInt(this.env && this.env.EVENTS_WS_CLOSE_FLUSH_MS, 10, 60000, 8000); }
+  // 2027-01-01 (PR #119): 기본 8s → 60s · 상한 60s → 300s(5분). 짧은 간격 알람 깨움을 피해 진단 통계는 60초 배치로 영속화한다(Cloudflare DO Rules 권장).
+  wsCloseFlushMs() { return clampInt(this.env && this.env.EVENTS_WS_CLOSE_FLUSH_MS, 10, 300000, 60000); }
   async loadWsCloseStats() {
     if (this.wsCloseLoaded) return;
     if (this.wsCloseLoadPromise) return this.wsCloseLoadPromise;
