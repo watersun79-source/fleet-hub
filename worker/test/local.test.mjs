@@ -6,7 +6,7 @@ import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelo
   WS_MAX_FRAME_CHARS, WS_MAX_RELAY_FRAME_CHARS, wsFrameTooLarge, wsSendableCloseCode, safeClosePeer,
   boardEtagOf, hmacKidOf, parseHmacSig,
   validateHlc, hlcCompare, hlcMerge, canonicalJson, sha256HexSync, MAX_HLC_FUTURE_SKEW_MS, WS_BACKPRESSURE_HIGH_WATER,
-  WS_BACKPRESSURE_CLOSE_WATER, WS_CAPABILITIES,
+  WS_BACKPRESSURE_CLOSE_WATER, WS_CAPABILITIES, WS_MAX_BUFFERED_BYTES,
   tokenBucketTake, EVENTS_RATE_PER_SEC, EVENTS_RATE_BURST, EVENTS_RECENT_TTL_MS,
   createDurableNonceStore, DURABLE_NONCE_MAX, DURABLE_NONCE_KEY } from "../src/index.js";
 
@@ -7489,6 +7489,148 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     typeof wjASE.ws_close_codes === "object" && typeof wjASE.ws_attachment_errors === "number" &&
     wjASE.ws_unsynced === 0 && typeof wjASE.ws_last_pong_age_s === "object",
     JSON.stringify({ st: wresASE.status, et: wjASE.ws_errors_total, le: wjASE.ws_last_error, ls: wjASE.ws_last_error_slot, u: wjASE.ws_unsynced }).slice(0, 400));
+}
+
+// 16-WSB) 2027-01-01 (PR #102) — WebSocket.bufferedAmount 256KiB 하드 캡(workerd#8479) · ws_epoch 토큰 · epoch_mismatch 감지(qwen-code#7458)
+{
+  class WsFakeB {
+    constructor() { this.att = null; this.sent = []; this.closed = false; this.readyState = 1; this.closeCalls = []; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att ? JSON.parse(JSON.stringify(this.att)) : null; }
+    send(s) { if (this.closed || this.readyState !== 1) throw new Error("closed"); this.sent.push(s); }
+    close(code, reason) { this.closed = true; this.closeCalls.push([code, reason]); this.closeCode = code; this.closeReason = reason; this.readyState = 2; }
+  }
+  function wsStateB() {
+    const m = new Map(); const sockets = [];
+    return {
+      _m: m, _sockets: sockets,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+      },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); },
+      getWebSockets() { return sockets.slice(); },
+      setWebSocketAutoResponse(p) { this._auto = p; },
+      waitUntil(p) { (this._waits = this._waits || []).push(p); },
+    };
+  }
+  const RealResponseB = globalThis.Response;
+  const hadPairB = Object.prototype.hasOwnProperty.call(globalThis, "WebSocketPair");
+  const RealPairB = globalThis.WebSocketPair;
+  class NodeResponse101b extends RealResponseB {
+    constructor(body, init) {
+      if (init && Number(init.status) === 101) { super(null, { headers: init.headers || {} }); this._wsStatus = 101; this.webSocket = init.webSocket || null; }
+      else super(body, init);
+    }
+    get status() { return this._wsStatus || super.status; }
+  }
+  globalThis.Response = NodeResponse101b;
+  globalThis.WebSocketPair = class { constructor() { this[0] = { side: "client" }; this[1] = new WsFakeB(); this[1].side = "server"; } };
+  const connB = async (hub, st, qs) => {
+    await hub.fetch(new Request("https://events/ws?" + qs, { headers: { upgrade: "websocket" } }));
+    return st._sockets[st._sockets.length - 1];
+  };
+  const statsB = async (hub) => (await hub.fetch(new Request("https://events/stats"))).json();
+  try {
+    // WSB-1) 상수 · 기본 /stats 4필드 + 기존 필드 유지
+    check("WSB: WS_MAX_BUFFERED_BYTES 기본 = 262144 (256 KiB)", WS_MAX_BUFFERED_BYTES === 262144, String(WS_MAX_BUFFERED_BYTES));
+    const st0 = wsStateB();
+    const hub0 = new FleetEventHub(st0, { EVENTS_PING_MS: "60000" });
+    const sj0 = await statsB(hub0);
+    check("WSB: 기본 /stats — ws_backpressure_drops 0 · ws_max_buffered_bytes 0 · ws_epoch 비어 있지 않은 문자열 · ws_epoch_mismatches 0",
+      sj0.ws_backpressure_drops === 0 && sj0.ws_max_buffered_bytes === 0 && typeof sj0.ws_epoch === "string" && sj0.ws_epoch.length > 0 &&
+      sj0.ws_epoch_mismatches === 0 && typeof sj0.ws_backpressure_deferred === "number" && typeof sj0.ws_unsynced === "number",
+      JSON.stringify({ d: sj0.ws_backpressure_drops, m: sj0.ws_max_buffered_bytes, e: sj0.ws_epoch, em: sj0.ws_epoch_mismatches }));
+    const hub0b = new FleetEventHub(wsStateB(), {});
+    check("WSB: wsEpoch 는 인스턴스마다 새로 발급(휘발성) · 12자 이하 비어 있지 않음 · 저장소 쓰기 0",
+      typeof hub0.wsEpoch === "string" && hub0.wsEpoch.length > 0 && hub0.wsEpoch.length <= 12 && hub0.wsEpoch !== hub0b.wsEpoch && st0._m.size === 0,
+      JSON.stringify({ a: hub0.wsEpoch, b: hub0b.wsEpoch, m: st0._m.size }));
+
+    // WSB-2) 정상 bufferedAmount(1024) → ws_max_buffered_bytes 갱신 · 정상 전송
+    const st1 = wsStateB();
+    const hub1 = new FleetEventHub(st1, { EVENTS_PING_MS: "60000" });
+    const ok1 = await connB(hub1, st1, "slot=wsb-ok&mode=wake&debounce=0");
+    ok1.bufferedAmount = 1024;
+    const pq1 = await hub1.publish({ type: "note", text: "wsb-normal", at: "2027-01-01T03:00:01.000Z" });
+    const sj1 = await statsB(hub1);
+    check("WSB: bufferedAmount 1024 → 정상 전송(sent 1) · ws_max_buffered_bytes 1024 · drops 0 · 소켓 생존",
+      ok1.sent.length === 1 && JSON.parse(ok1.sent[0]).seq === pq1.id && ok1.closed === false &&
+      sj1.ws_max_buffered_bytes === 1024 && sj1.ws_backpressure_drops === 0 && sj1.ws_slow_consumer_closed === 0,
+      JSON.stringify({ n: ok1.sent.length, m: sj1.ws_max_buffered_bytes, d: sj1.ws_backpressure_drops, c: ok1.closed }));
+
+    // WSB-3) 하드 캡 초과(bufferedAmount 300000 > 256KiB) → drops +1 · 4409 slow_consumer_buffered close · clearWake · 전송 생략
+    const st2 = wsStateB();
+    const hub2 = new FleetEventHub(st2, { EVENTS_PING_MS: "60000" });
+    const slow = await connB(hub2, st2, "slot=wsb-slow&mode=wake&debounce=0");
+    slow.bufferedAmount = 300000;
+    hub2.wakeBuf.set(slow, { first: { n: 1 }, last: { n: 1 }, count: 1, firstAt: Date.now(), timer: null, done: null });
+    await hub2.publish({ type: "note", text: "wsb-drop", at: "2027-01-01T03:00:02.000Z" });
+    const sj2 = await statsB(hub2);
+    check("WSB: bufferedAmount 300000 → drops 1 · 4409 slow_consumer_buffered close · 전송 생략(sent 0) · clearWake · ws_max_buffered_bytes 300000",
+      sj2.ws_backpressure_drops === 1 && slow.closed === true && slow.closeCode === 4409 && slow.closeReason === "slow_consumer_buffered" &&
+      slow.sent.length === 0 && !hub2.wakeBuf.has(slow) && sj2.ws_max_buffered_bytes === 300000 && sj2.ws_slow_consumer_closed === 0,
+      JSON.stringify({ d: sj2.ws_backpressure_drops, code: slow.closeCode, reason: slow.closeReason, n: slow.sent.length, wb: hub2.wakeBuf.has(slow), m: sj2.ws_max_buffered_bytes }));
+
+    // WSB-4) sync 에 현재 epoch 를 실으면 정상 replay · epoch_mismatch 없음
+    const st3 = wsStateB();
+    const hub3 = new FleetEventHub(st3, { EVENTS_PING_MS: "60000" });
+    const s1 = await connB(hub3, st3, "slot=wsb-sync1&mode=wake&sync=1&debounce=0");
+    const es1 = await hub3.publish({ type: "note", text: "wsb-e1", at: "2027-01-01T03:00:03.000Z" });
+    const es2 = await hub3.publish({ type: "note", text: "wsb-e2", at: "2027-01-01T03:00:04.000Z" });
+    const b1 = s1.sent.length;
+    await hub3.webSocketMessage(s1, JSON.stringify({ type: "sync", afterSeq: es1.id, epoch: hub3.wsEpoch }));
+    const f1 = s1.sent.slice(b1).map((s) => JSON.parse(s));
+    const syn1 = f1[f1.length - 1];
+    const sj3 = await statsB(hub3);
+    check("WSB: 일치하는 epoch 로 sync → 정상 replay(1건) · gap 없음 · synced.epoch === ws_epoch · epoch_mismatch false · mismatches 0",
+      f1.length === 2 && f1[0].type === "wake" && f1[0].seq === es2.id && !f1.some((m) => m.type === "gap") &&
+      syn1.type === "synced" && syn1.replayed === 1 && syn1.gap === false && syn1.epoch === hub3.wsEpoch && syn1.epoch_mismatch === false &&
+      sj3.ws_epoch_mismatches === 0 && sj3.ws_epoch === hub3.wsEpoch,
+      JSON.stringify({ f: f1, e: sj3.ws_epoch, em: sj3.ws_epoch_mismatches }).slice(0, 400));
+
+    // WSB-5) 오래된/틀린 epoch → mismatches +1 · gap(reason epoch_mismatch · epoch · latest) 먼저 · synced(epoch_mismatch:true · gap:true · replayed 0)
+    const s2 = await connB(hub3, st3, "slot=wsb-sync2&mode=wake&sync=1&debounce=0");
+    const b2 = s2.sent.length;
+    await hub3.webSocketMessage(s2, JSON.stringify({ type: "sync", afterSeq: es1.id, epoch: "stale-epoch-0" }));
+    const f2 = s2.sent.slice(b2).map((s) => JSON.parse(s));
+    const g2 = f2.find((m) => m.type === "gap");
+    const syn2 = f2[f2.length - 1];
+    const sj4 = await statsB(hub3);
+    check("WSB: 틀린 epoch 동기화 → ws_epoch_mismatches 1 · gap{reason:epoch_mismatch, epoch, latest} 먼저 · synced{epoch, epoch_mismatch:true, gap:true, replayed:0}",
+      f2.length === 2 && !!g2 && g2.reason === "epoch_mismatch" && g2.epoch === hub3.wsEpoch && g2.latest === es2.id &&
+      syn2.type === "synced" && syn2.epoch === hub3.wsEpoch && syn2.epoch_mismatch === true && syn2.gap === true && syn2.replayed === 0 &&
+      syn2.gap_first_skipped === true && !f2.some((m) => m.type === "wake") && sj4.ws_epoch_mismatches === 1,
+      JSON.stringify(f2).slice(0, 400));
+
+    // WSB-6) epoch 를 생략한 옛 클라이언트 → 예전과 100% 같다(replay 그대로 · gap 마커 없음 · mismatches 증가 없음)
+    const s3 = await connB(hub3, st3, "slot=wsb-sync3&mode=wake&sync=1&debounce=0");
+    const b3 = s3.sent.length;
+    await hub3.webSocketMessage(s3, JSON.stringify({ type: "sync", afterSeq: es1.id }));
+    const f3 = s3.sent.slice(b3).map((s) => JSON.parse(s));
+    const syn3 = f3[f3.length - 1];
+    const sj5 = await statsB(hub3);
+    check("WSB: epoch 생략한 옛 클라이언트 → 예전 그대로(replay 1 · gap 프레임 없음 · epoch_mismatch false · mismatches 1 유지)",
+      f3.length === 2 && f3[0].type === "wake" && f3[0].seq === es2.id && !f3.some((m) => m.type === "gap") &&
+      syn3.type === "synced" && syn3.replayed === 1 && syn3.epoch_mismatch === false && sj5.ws_epoch_mismatches === 1,
+      JSON.stringify(f3).slice(0, 300));
+
+    // WSB-7) 워커 경유 GET /ai/events?stats=1 → 새 4필드 + 기존 필드(ws_unsynced 등) 유지
+    const wenvB = { FLEET_KV: makeKV(), EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hub3.fetch(new Request(i, init)) }) } };
+    const wresB = await worker.fetch(new Request(base + "/ai/events?stats=1"), wenvB);
+    const wjB = await wresB.json();
+    check("WSB: 워커 경유 GET /ai/events?stats=1 → ws_backpressure_drops · ws_max_buffered_bytes · ws_epoch · ws_epoch_mismatches + 기존 필드 유지",
+      wresB.status === 200 && wjB.ok === true && wjB.ws_backpressure_drops === 0 && wjB.ws_max_buffered_bytes === 0 &&
+      typeof wjB.ws_epoch === "string" && wjB.ws_epoch === hub3.wsEpoch && wjB.ws_epoch_mismatches === 1 &&
+      typeof wjB.ws_unsynced === "number" && typeof wjB.ws_backpressure_deferred === "number" &&
+      typeof wjB.ws_slow_consumer_closed === "number" && typeof wjB.ws_errors_total === "number" && typeof wjB.ws_close_total === "number",
+      JSON.stringify({ st: wresB.status, d: wjB.ws_backpressure_drops, m: wjB.ws_max_buffered_bytes, e: wjB.ws_epoch, em: wjB.ws_epoch_mismatches }).slice(0, 300));
+    s1.closed = true; s2.closed = true; s3.closed = true; ok1.closed = true;
+  } finally {
+    globalThis.Response = RealResponseB;
+    if (hadPairB) globalThis.WebSocketPair = RealPairB; else delete globalThis.WebSocketPair;
+  }
 }
 
 // 11) 없는 경로
