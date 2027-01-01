@@ -7287,6 +7287,118 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     JSON.stringify({ n: Object.keys(savedC6.codes).length, c: savedC6.codes, t: savedC6.total }));
 }
 
+// 16-WCF) 2027-01-01 (PR #119) — wsCloseFlushMs() 기본 8000ms → 60000ms · 상한 60000ms → 300000ms(5분) · 환경변수 하위 호환
+{
+  class WsFakeF {
+    constructor(att) { this.att = att || null; this.sent = []; this.closed = false; this.readyState = 1; this.closeCalls = []; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att ? JSON.parse(JSON.stringify(this.att)) : null; }
+    send(s) { if (this.closed || this.readyState !== 1) throw new Error("closed"); this.sent.push(s); }
+    close(...args) { this.closed = true; this.closeCalls.push(args); this.readyState = 2; }
+  }
+  function wsStateF() {
+    const m = new Map(); const sockets = [];
+    const st = { _m: m, _sockets: sockets, _alarm: null, _setCalls: 0, _puts: [],
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { st._puts.push({ k, v: JSON.parse(JSON.stringify(v)) }); m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+        async getAlarm() { return st._alarm; },
+        async setAlarm(ts) { st._setCalls++; st._alarm = ts; },
+        async deleteAlarm() { st._alarm = null; },
+      },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); },
+      getWebSockets() { return sockets.slice(); },
+      setWebSocketAutoResponse() {},
+      waitUntil() {},
+    };
+    return st;
+  }
+  const statsF = async (hub) => (await hub.fetch(new Request("https://events/stats"))).json();
+  const sleepF = (ms) => new Promise((r) => setTimeout(r, ms));
+  const putF = (st) => st._puts.filter((x) => x.k === "ws_close_stats").length;
+
+  // WCF-1) 환경변수 없음 → 기본 60000ms · 상한 300000 · 하한 10
+  const dfltHubF = new FleetEventHub(wsStateF(), { EVENTS_PING_MS: "60000" });
+  check("WCF: EVENTS_WS_CLOSE_FLUSH_MS 미설정 → wsCloseFlushMs() 60000 (기본값 · PR #119)",
+    dfltHubF.wsCloseFlushMs() === 60000, String(dfltHubF.wsCloseFlushMs()));
+  const msCasesF = [
+    ["8000", 8000, "하위 호환 8s 그대로"],
+    ["10", 10, "하한 10"],
+    ["5", 10, "하한 미만 → 10"],
+    ["300000", 300000, "새 상한 300000 그대로"],
+    ["60000", 60000, "60s 그대로"],
+    ["999999", 300000, "상한 초과 → 300000 클램프"],
+    ["0", 10, "0 → 하한 10"],
+    ["-5000", 10, "음수 → 하한 10"],
+    ["60000.9", 60000, "소수 → floor 60000"],
+    ["abc", 60000, "비숫자 → 기본 60000"],
+    [undefined, 60000, "undefined → 기본 60000"],
+  ];
+  for (const [v, want, label] of msCasesF) {
+    const hF = new FleetEventHub(wsStateF(), v === undefined ? {} : { EVENTS_WS_CLOSE_FLUSH_MS: v });
+    check(`WCF: EVENTS_WS_CLOSE_FLUSH_MS=${String(v)} → ${want} (${label})`, hF.wsCloseFlushMs() === want, String(hF.wsCloseFlushMs()));
+  }
+
+  // WCF-2) 기본 env 로 close → alarm 1회 ≈60s 무장 · stats ws_close_flush_ms 60000 · alarm() 에 ws_close_stats 1회 put
+  const stF2 = wsStateF();
+  const hubF2 = new FleetEventHub(stF2, {});
+  for (let i = 0; i < 4; i++) await hubF2.webSocketClose(new WsFakeF({ slot: "wcf-" + i }), i === 3 ? 1006 : 1001, i === 3 ? "gone" : "sigterm_drain", i !== 3);
+  await sleepF(0);
+  const dF2 = stF2._alarm - Date.now();
+  const sjF2 = await statsF(hubF2);
+  check("WCF: 기본 env close 4건 → 즉시 put 0 · setAlarm 1회 · 알람 ≈60000ms(59000<d<=60050) · ws_close_flush_ms 60000 · ws_close_flushes 0",
+    putF(stF2) === 0 && stF2._setCalls === 1 && stF2._alarm !== null && dF2 > 59000 && dF2 <= 60050 &&
+    sjF2.ws_close_flush_ms === 60000 && sjF2.ws_close_flushes === 0 && sjF2.ws_close_dirty === true && sjF2.ws_close_total === 4,
+    JSON.stringify({ puts: putF(stF2), set: stF2._setCalls, d: dF2, ms: sjF2.ws_close_flush_ms, fl: sjF2.ws_close_flushes }));
+  stF2._alarm = null;
+  await hubF2.alarm();
+  const sjF2b = await statsF(hubF2);
+  const savedF2 = stF2._m.get("ws_close_stats");
+  check("WCF: alarm() → ws_close_stats 1회 put {total:4, codes:{1001:3,1006:1}} · dirty false · persisted true · ws_close_flushes 1",
+    putF(stF2) === 1 && savedF2 && savedF2.total === 4 && savedF2.codes["1001"] === 3 && savedF2.codes["1006"] === 1 && savedF2.last.code === 1006 &&
+    sjF2b.ws_close_dirty === false && sjF2b.ws_close_persisted === true && sjF2b.ws_close_flushes === 1,
+    JSON.stringify({ puts: putF(stF2), saved: savedF2, dirty: sjF2b.ws_close_dirty, fl: sjF2b.ws_close_flushes }));
+
+  // WCF-3) 환경변수 지정(8000·300000) 시 그 값으로 무장 · stats 에도 그 값 · 기본값과 무관하게 동작
+  const stF3a = wsStateF();
+  const hubF3a = new FleetEventHub(stF3a, { EVENTS_WS_CLOSE_FLUSH_MS: "8000" });
+  await hubF3a.webSocketClose(new WsFakeF(), 1001, "sigterm_drain", true);
+  await sleepF(0);
+  const dF3a = stF3a._alarm - Date.now();
+  const sjF3a = await statsF(hubF3a);
+  check("WCF: env 8000 → 알람 ≈8000ms(7000<d<=8050) · ws_close_flush_ms 8000 (하위 호환)",
+    dF3a > 7000 && dF3a <= 8050 && sjF3a.ws_close_flush_ms === 8000, JSON.stringify({ d: dF3a, ms: sjF3a.ws_close_flush_ms }));
+  const stF3b = wsStateF();
+  const hubF3b = new FleetEventHub(stF3b, { EVENTS_WS_CLOSE_FLUSH_MS: "300000" });
+  await hubF3b.webSocketClose(new WsFakeF(), 1001, "sigterm_drain", true);
+  await sleepF(0);
+  const dF3b = stF3b._alarm - Date.now();
+  const sjF3b = await statsF(hubF3b);
+  check("WCF: env 300000 → 알람 ≈300000ms(299000<d<=300050) · ws_close_flush_ms 300000 (새 상한)",
+    dF3b > 299000 && dF3b <= 300050 && sjF3b.ws_close_flush_ms === 300000, JSON.stringify({ d: dF3b, ms: sjF3b.ws_close_flush_ms }));
+
+  // WCF-4) 기본값에서도 기존 outbox 알람 공존 불변 — outbox 알람이 있으면 setAlarm 다시 안 쓰고 그 알람에 flush
+  const stF4 = wsStateF();
+  const hubF4 = new FleetEventHub(stF4, { EVENTS_OUTBOX_ALARM_MS: "40", EVENTS_OUTBOX_DEADMAN_MS: "60", EVENTS_OUTBOX_MAX_ATTEMPTS: "3" });
+  await hubF4.publish({ type: "note", text: "wcf-outbox", agent: "pickle", at: "2027-01-01T00:00:00.000Z" });
+  hubF4.outboxAdd(hubF4.recent[hubF4.recent.length - 1], "send_failed");
+  await sleepF(0);
+  const atF4 = stF4._alarm; const callsF4 = stF4._setCalls;
+  await hubF4.webSocketClose(new WsFakeF(), 1006, "gone", false);
+  await sleepF(0);
+  check("WCF: 기본 60s 여도 outbox 알람 있으면 close 가 setAlarm 다시 쓰지 않음(시각·횟수 그대로)",
+    stF4._setCalls === callsF4 && stF4._alarm === atF4 && atF4 !== null,
+    JSON.stringify({ calls: stF4._setCalls, before: callsF4 }));
+  stF4._alarm = null;
+  const aF4 = await hubF4.alarm();
+  const savedF4 = stF4._m.get("ws_close_stats");
+  check("WCF: 공존 alarm() → close 통계 flush 1회 + outbox rescheduled(pending 1)",
+    putF(stF4) === 1 && savedF4 && savedF4.total === 1 && aF4.pending === 1 && aF4.action === "rescheduled",
+    JSON.stringify({ puts: putF(stF4), a: aF4, saved: savedF4 && savedF4.total }));
+}
+
 // 16-WSA) 2027-01-01 (PR #99) — FleetEventHub serializeAttachment 안전 가드(ws_attachment_errors) + getWebSocketAutoResponseTimestamp 무비용 liveness 관측(ws_last_pong_age_s)
 {
   class WsFakeA {
