@@ -8063,6 +8063,159 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     c.j.owner === "pickle", JSON.stringify({ s: c.status, j: c.j }));
 }
 
+// 16-BOG) 2027-01-01 (PR #117) — 보드 update · done(update state=done) · claim(renew) 소유권 가드
+//   expected_lease_epoch 별칭 · expected_owner · 409 stale_lease/owner_mismatch 에 현재 lease_epoch/owner/lease_until/lease_expired
+//   update 주인 넘겨받기(임차 만료 뒤) 도 epoch +1 · 생략한 기존 호출자 100% 하위 호환
+{
+  function makeDoStateBOG() {
+    const m = new Map();
+    const sockets = [];
+    return {
+      _m: m, _sockets: sockets,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+      },
+      acceptWebSocket(ws) { sockets.push(ws); },
+      getWebSockets() { return sockets.filter((w) => !w.closed); },
+      setWebSocketAutoResponse() {},
+    };
+  }
+  const stG = makeDoStateBOG();
+  const relayG = new BrowserRelay(stG, {});
+  const genv = {
+    FLEET_KV: makeKV(), HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456",
+    FOURAI_TOKEN_CLAUDE: "agent-claude-1", FOURAI_TOKEN_GEMINI: "agent-gemini-1", FOURAI_TOKEN_PICKLE: "agent-pickle-1",
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (input, init) => relayG.fetch(new Request(input, init)) }) },
+  };
+  const postG = async (tok, body) => {
+    const res = await worker.fetch(new Request(base + "/ai/board", { method: "POST",
+      headers: { authorization: "Bearer " + tok, "content-type": "application/json" }, body: JSON.stringify(body) }), genv);
+    let j = null; try { j = await res.json(); } catch (_) { j = null; }
+    return { status: res.status, j };
+  };
+  const nowG = () => Math.floor(Date.now() / 1000);
+  const storedG = (id) => stG._m.get("bt").find((x) => x.id === id);
+
+  // BOG-1) 준비: pickle 이 올린 일(claude 소유) → claude claim → doing · epoch 1 · lease_until
+  let c = await postG("agent-pickle-1", { action: "add", title: "소유권 가드 시험", owner: "claude" });
+  const idG = c.j.id;
+  c = await postG("agent-claude-1", { action: "claim", id: idG });
+  const leaseG1 = c.j.lease_until;
+  check("BOG-1: claude claim → doing · owner=claude · epoch 1 · lease_until", c.status === 200 && c.j.ok === true &&
+    c.j.task.state === "doing" && c.j.task.owner === "claude" && c.j.task.lease_epoch === 1 && typeof leaseG1 === "number", JSON.stringify(c.j));
+
+  // BOG-2) 낡은 lease_epoch 로 update(state=done) → 409 stale_lease + 현재 lease_epoch/owner/lease_until/lease_expired 동봉
+  const snapG = JSON.stringify(storedG(idG));
+  c = await postG("agent-claude-1", { action: "update", id: idG, state: "done", lease_epoch: 0, note: "옛 워커" });
+  check("BOG-2: 낡은 lease_epoch update(done) → 409 stale_lease + 현재 스냅샷", c.status === 409 && c.j.ok === false &&
+    c.j.error === "stale_lease" && c.j.current_epoch === 1 && c.j.lease_epoch === 1 && c.j.owner === "claude" &&
+    c.j.lease_until === leaseG1 && c.j.lease_expired === false, JSON.stringify({ s: c.status, j: c.j }));
+  check("BOG-2: 거부 뒤 저장소 그대로", JSON.stringify(storedG(idG)) === snapG);
+
+  // BOG-3) expected_lease_epoch 별칭 — 틀리면 409 · 맞으면 200 · lease_epoch 와 서로 다르면 400
+  c = await postG("agent-claude-1", { action: "update", id: idG, state: "done", expected_lease_epoch: 0 });
+  check("BOG-3: expected_lease_epoch(0) 틀림 → 409 stale_lease(current_epoch 1 · owner claude)", c.status === 409 &&
+    c.j.error === "stale_lease" && c.j.current_epoch === 1 && c.j.lease_epoch === 1 && c.j.owner === "claude" && c.j.lease_until === leaseG1,
+    JSON.stringify({ s: c.status, j: c.j }));
+  c = await postG("agent-claude-1", { action: "update", id: idG, note: "별칭으로 맞춤", expected_lease_epoch: 1 });
+  check("BOG-3: expected_lease_epoch(1) 맞음 → 200 · note 반영 · epoch 유지 1", c.status === 200 && c.j.ok === true &&
+    storedG(idG).note === "별칭으로 맞춤" && storedG(idG).lease_epoch === 1, JSON.stringify(c.j));
+  c = await postG("agent-claude-1", { action: "update", id: idG, note: "서로 다름", lease_epoch: 1, expected_lease_epoch: 2 });
+  check("BOG-3: lease_epoch(1) 과 expected_lease_epoch(2) 가 다르면 400 bad_lease_epoch", c.status === 400 && c.j.error === "bad_lease_epoch", JSON.stringify(c.j));
+  c = await postG("agent-claude-1", { action: "update", id: idG, note: "x", expected_lease_epoch: "abc" });
+  check("BOG-3: 형식 나쁜 expected_lease_epoch → 400 bad_lease_epoch", c.status === 400 && c.j.error === "bad_lease_epoch", JSON.stringify(c.j));
+
+  // BOG-4) expected_owner 가드 — 다르면 409 owner_mismatch(현재 owner · lease_epoch · lease_until) · me 는 부른 AI
+  c = await postG("agent-claude-1", { action: "update", id: idG, state: "done", expected_owner: "gemini" });
+  check("BOG-4: expected_owner(gemini) 불일치 → 409 owner_mismatch + 스냅샷", c.status === 409 && c.j.ok === false &&
+    c.j.error === "owner_mismatch" && c.j.expected_owner === "gemini" && c.j.owner === "claude" && c.j.lease_epoch === 1 &&
+    c.j.lease_until === leaseG1 && c.j.lease_expired === false, JSON.stringify({ s: c.status, j: c.j }));
+  check("BOG-4: owner_mismatch 거부 뒤 상태 그대로(doing · note)", storedG(idG).state === "doing" && storedG(idG).note === "별칭으로 맞춤");
+  c = await postG("agent-claude-1", { action: "update", id: idG, note: "me 는 claude", expected_owner: "me" });
+  check("BOG-4: expected_owner=me 는 부른 AI(claude) — 일치 → 200 note 반영", c.status === 200 && c.j.ok === true &&
+    storedG(idG).note === "me 는 claude", JSON.stringify(c.j));
+  c = await postG("agent-claude-1", { action: "update", id: idG, note: "x", expected_owner: "bogus" });
+  check("BOG-4: expected_owner 형식 나쁨 → 400 bad_owner", c.status === 400 && c.j.error === "bad_owner", JSON.stringify(c.j));
+  c = await postG("agent-claude-1", { action: "update", id: idG, expected_owner: "claude", expected_lease_epoch: 1 });
+  check("BOG-4: 가드만 있고 바꿀 필드 없음 → 200 unchanged (낙관적 잠금)", c.status === 200 && c.j.ok === true &&
+    c.j.unchanged === true && c.j.lease_epoch === 1 && storedG(idG).state === "doing", JSON.stringify(c.j));
+
+  // BOG-5) claim(renew) 경로 — expected_owner 불일치 409 owner_mismatch · me 갱신 200 · 낡은 epoch 는 스냅샷 동봉 409
+  c = await postG("agent-gemini-1", { action: "claim", id: idG, expected_owner: "gemini" });
+  check("BOG-5: claim(renew) expected_owner 불일치(gemini≠claude) → 409 owner_mismatch(스냅샷 동봉)", c.status === 409 && c.j.ok === false &&
+    c.j.error === "owner_mismatch" && c.j.owner === "claude" && c.j.lease_epoch === 1 && c.j.lease_until === leaseG1,
+    JSON.stringify({ s: c.status, j: c.j }));
+  c = await postG("agent-claude-1", { action: "claim", id: idG, expected_owner: "me", expected_lease_epoch: 1, lease_ttl_s: 3600 });
+  const leaseG2 = c.j.lease_until;
+  check("BOG-5: 같은 주인 claim(renew) expected_owner=me · expected_lease_epoch=1 → 200 epoch 2 · lease 연장", c.status === 200 &&
+    c.j.ok === true && c.j.task.owner === "claude" && c.j.task.lease_epoch === 2 && leaseG2 > leaseG1, JSON.stringify(c.j));
+  c = await postG("agent-claude-1", { action: "claim", id: idG, lease_epoch: 1 });
+  check("BOG-5: 낡은 epoch claim → 409 stale_lease + 현재 owner/lease_epoch/lease_until", c.status === 409 && c.j.error === "stale_lease" &&
+    c.j.current_epoch === 2 && c.j.lease_epoch === 2 && c.j.owner === "claude" && c.j.lease_until === leaseG2, JSON.stringify({ s: c.status, j: c.j }));
+
+  // BOG-6) 임차 만료 뒤 update 로 주인 넘겨받기 → epoch +1(3) · 새 lease_until · 옛 주인 claude 는 409
+  { const btG = stG._m.get("bt"); btG.find((x) => x.id === idG).lease_until = nowG() - 5; stG._m.set("bt", btG); }
+  const tTakeG = nowG();
+  c = await postG("agent-gemini-1", { action: "update", id: idG, state: "doing", owner: "me" });
+  const leaseG3 = c.j.lease_until;
+  check("BOG-6: 만료 뒤 gemini update(doing · owner=me) → 200 owner=gemini · epoch 3 · 새 lease_until", c.status === 200 && c.j.ok === true &&
+    c.j.task.owner === "gemini" && c.j.task.lease_epoch === 3 && typeof leaseG3 === "number" && leaseG3 >= tTakeG + 1800 &&
+    c.j.lease_epoch === 3 && c.j.lease_until === leaseG3, JSON.stringify(c.j));
+  c = await postG("agent-claude-1", { action: "update", id: idG, state: "done", lease_epoch: 2, note: "옛 주인" });
+  check("BOG-6: 옛 주인 claude(epoch 2) update(done) → 409 stale_lease(current_epoch 3 · owner gemini)", c.status === 409 &&
+    c.j.error === "stale_lease" && c.j.current_epoch === 3 && c.j.lease_epoch === 3 && c.j.owner === "gemini" && c.j.lease_until === leaseG3,
+    JSON.stringify({ s: c.status, j: c.j }));
+  c = await postG("agent-claude-1", { action: "update", id: idG, state: "done", expected_lease_epoch: 3, expected_owner: "claude" });
+  check("BOG-6: epoch 3 이라도 expected_owner(claude) 불일치 → 409 owner_mismatch(owner gemini)", c.status === 409 &&
+    c.j.error === "owner_mismatch" && c.j.owner === "gemini" && c.j.lease_epoch === 3, JSON.stringify({ s: c.status, j: c.j }));
+  check("BOG-6: 옛 주인 거부 뒤에도 gemini 가 주인 · doing 유지", storedG(idG).owner === "gemini" && storedG(idG).state === "doing");
+
+  // BOG-7) 현재 주인 gemini 가 done → 200 lease_until null · 옛 주인은 409
+  c = await postG("agent-gemini-1", { action: "update", id: idG, state: "done", lease_epoch: 3, expected_owner: "me", note: "완료" });
+  check("BOG-7: 주인 gemini done(epoch 3 · expected_owner=me) → 200 · done · lease_until null", c.status === 200 && c.j.ok === true &&
+    c.j.task.state === "done" && c.j.task.lease_until === null && c.j.lease_epoch === 3, JSON.stringify(c.j));
+  c = await postG("agent-claude-1", { action: "update", id: idG, state: "dropped", lease_epoch: 2 });
+  check("BOG-7: 닫힌 뒤 옛 주인 update → 409 stale_lease", c.status === 409 && c.j.error === "stale_lease" && storedG(idG).state === "done", JSON.stringify({ s: c.status, j: c.j }));
+
+  // BOG-8) 하위 호환 — 가드 필드를 생략한 기존 호출(다른 AI 의 note · done)은 예전처럼 200
+  c = await postG("agent-pickle-1", { action: "add", title: "옛 호출자 호환", owner: "claude" });
+  const idH = c.j.id;
+  c = await postG("agent-claude-1", { action: "update", id: idH, note: "가드 없이 note" });
+  check("BOG-8: lease_epoch·expected_owner 생략 note update → 200(하위 호환)", c.status === 200 && c.j.ok === true && storedG(idH).note === "가드 없이 note");
+  c = await postG("agent-gemini-1", { action: "update", id: idH, state: "done", note: "남이 닫아도 예전처럼" });
+  check("BOG-8: 남이 가드 없이 done → 200(하위 호환)", c.status === 200 && c.j.ok === true && storedG(idH).state === "done");
+  c = await postG("agent-claude-1", { action: "claim", id: idH });
+  check("BOG-8: 닫힌 일 claim 은 예전처럼 400 task_closed", c.status === 400 && c.j.error === "task_closed", JSON.stringify(c.j));
+
+  // BOG-9) MCP 스키마 · 경유 호출도 새 가드 필드를 그대로 받는다
+  c = await postG("agent-pickle-1", { action: "add", title: "MCP 소유권 가드 시험", owner: "claude" });
+  const idM = c.j.id;
+  await postG("agent-claude-1", { action: "claim", id: idM });
+  const tlG = await worker.fetch(new Request(base + "/mcp", { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }) }), genv);
+  const tlGText = await tlG.text();
+  const ubG = (JSON.parse(tlGText.slice(tlGText.indexOf("{"))).result || {}).tools.find((t) => t.name === "update_board");
+  check("BOG-9: MCP update_board 스키마에 expected_lease_epoch · expected_owner", !!ubG &&
+    !!ubG.inputSchema.properties.expected_lease_epoch && ubG.inputSchema.properties.expected_lease_epoch.type === "integer" &&
+    !!ubG.inputSchema.properties.expected_owner && ubG.inputSchema.properties.expected_owner.type === "string" &&
+    ubG.inputSchema.properties.expected_owner.enum.includes("me"), JSON.stringify(ubG && ubG.inputSchema.properties.expected_owner));
+  const mcpCallG = async (args) => {
+    const r = await worker.fetch(new Request(base + "/mcp", { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream",
+      authorization: "Bearer agent-gemini-1" }, body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "update_board", arguments: args } }) }), genv);
+    const raw = await r.text();
+    const msg = JSON.parse(raw.slice(raw.indexOf("{")));
+    return msg.result && msg.result.structuredContent ? msg.result.structuredContent : msg.result;
+  };
+  let mcG = await mcpCallG({ action: "update", id: idM, state: "done", expected_owner: "gemini" });
+  check("BOG-9: MCP 경유 expected_owner 불일치 → owner_mismatch(owner claude · lease_epoch 1 · lease_until)", mcG &&
+    mcG.error === "owner_mismatch" && mcG.owner === "claude" && mcG.lease_epoch === 1 && typeof mcG.lease_until === "number", JSON.stringify(mcG));
+  mcG = await mcpCallG({ action: "update", id: idM, state: "done", expected_lease_epoch: 1, expected_owner: "claude", note: "MCP 로 닫음" });
+  check("BOG-9: MCP 경유 맞는 expected_* → 200 done", mcG && mcG.ok === true && mcG.task && mcG.task.state === "done" && storedG(idM).state === "done", JSON.stringify(mcG));
+}
+
 // 16-BET) 2027-01-01 (PR #105) — /ai/brief Hash ETag + If-None-Match 304 · Serialize-Once Fanout
 //   A) brief ETag: 결정적 해시(now · *ago_s · *age_s 무시 · 키 정렬) · 200 ETag · 304 빈 본문 · 상태 바뀌면 새 ETag
 //   B) HTTP: /ai/brief · /4ai/brief 별칭 · If-None-Match(* · W/ · 목록) · 본문 무변경 · CORS · traceparent

@@ -33,6 +33,11 @@
 | `lease_ttl_s` | 요청(선택) | claim · doing 전환 때 임차 길이(초) · 60..86400 클램프 · 기본 1800 |
 | `already_claimed` | 오류(409) | 다른 주인의 살아 있는 임차를 빼앗으려 할 때 · `owner` · `lease_until` 동봉 |
 
+## PR #117 소유권 가드
+
+`update` · `done` · `renew`(=`claim`) 의 `lease_epoch` / `expected_lease_epoch` / `expected_owner` 가드와 409 스냅샷은
+`docs/BOARD_UPDATE_OWNERSHIP_GUARD.md` 를 본다. 임차가 끝난 `doing` 의 주인을 `update` 로 넘겨받을 때도 `lease_epoch` 가 하나 올라간다.
+
 ## 시험
 
 `worker/test/local.test.mjs` 의 `16-BCL` 블록: 신규 claim · 타 주인 409 · 같은 주인 갱신 · 만료 뒤 인수 ·
