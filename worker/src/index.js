@@ -6053,6 +6053,41 @@ async function boardEtagResponse(board, request) {
     headers: { "content-type": "application/json; charset=utf-8", ...headers } });
 }
 
+// ── GET /4ai/brief ETag · If-None-Match 304 (2027-01-01 · PR #105) ──────────────────────────────
+//  · /4ai/board 와 같은 규약: 응답 본문에서 매 요청마다 흔들리는 칸만 빼고(최상위 벽시계 now · at,
+//    어느 깊이든 *ago_s · *age_s) 키를 정렬한 결정적 JSON → SHA-256 → 앞 20hex 강한 ETag `"<20hex>"`.
+//    brief 의 뜻(level · why · nodes[].ok · head · doctor · quota · pipeline.round_id/progress · board · pending · act …)이
+//    그대로면 몇 번을 불러도 같은 값 → If-None-Match 가 304(빈 본문 · 0바이트).
+//  · 200 응답: ETag + Cache-Control: private, no-cache. 본문은 예전과 한 글자도 다르지 않다(새 필드 없음).
+//  · If-None-Match 가 그 ETag(또는 * · W/ 약한 형식 · 쉼표 목록 중 하나)와 맞으면 304 Not Modified · 같은 ETag.
+//  · /ai/brief 별칭은 라우터가 /4ai/brief 로 넘기므로 같은 경로다. 헤더 없는 기존 호출자는 200 그대로(하위 호환 100%).
+//  · full=1 과 기본(compact)은 본문이 다르므로 해시도 저절로 달라진다. 시각·나이만 달라진 재폴링은 304.
+const BRIEF_ETAG_VOLATILE = new Set(BOARD_ETAG_VOLATILE);
+function briefEtagCanon(v, depth = 0) {
+  if (Array.isArray(v)) return v.map((x) => briefEtagCanon(x, depth + 1));
+  if (v && typeof v === "object") {
+    const out = {};
+    for (const k of Object.keys(v).sort()) {
+      if (BRIEF_ETAG_VOLATILE.has(k) || (depth === 0 && (k === "at" || k === "now"))) continue;
+      out[k] = briefEtagCanon(v[k], depth + 1);
+    }
+    return out;
+  }
+  return v;
+}
+export async function briefEtagOf(brief) {
+  const bytes = new TextEncoder().encode(JSON.stringify(briefEtagCanon(brief)));
+  const d = await crypto.subtle.digest("SHA-256", bytes);
+  return '"' + [...new Uint8Array(d)].slice(0, 10).map((b) => b.toString(16).padStart(2, "0")).join("") + '"';
+}
+async function briefEtagResponse(brief, request) {
+  const etag = await briefEtagOf(brief);
+  const headers = { etag, "cache-control": "private, no-cache" };
+  if (ifNoneMatchHit(request, etag)) return new Response(null, { status: 304, headers });
+  return new Response(JSON.stringify(brief), { status: 200,
+    headers: { "content-type": "application/json; charset=utf-8", ...headers } });
+}
+
 // ── T29 실시간 푸시(SSE) — 쓰기가 있으면 폴링을 기다리지 않고 그 자리에서 밀어 준다 ──────────────
 // GET /4ai/events → text/event-stream. 첫 마디 `event: hello` 에 지금 rev(폴링과 같은 값), 이어서
 // 쓰기마다 `event: update` {rev, type, id, owner, state, note}. 10초마다 `: ping` 주석.
@@ -6665,6 +6700,7 @@ export class FleetEventHub {
     this.wsFanoutSamples = [];         // 2027-01-01 (PR #103): 최근 팬아웃 지연 표본(ms · 최대 WS_FANOUT_SAMPLE_CAP 칸 링 버퍼 · 인스턴스 메모리)
     this.wsFanoutIdx = 0;              // 2027-01-01 (PR #103): 링 버퍼에서 다음에 덮어쓸 칸
     this.wsFanoutTotal = 0;            // 2027-01-01 (PR #103): recordFanoutMs 가 받아들인 누적 표본 수(ws_fanout_total)
+    this.wsFanoutSerialized = 0;       // 2027-01-01 (PR #105): publish 팬아웃에서 실제로 만든 직렬화 문자열 수(full 1 + wake 1 이 상한 · ws_fanout_serialized)
     this.wsCloseCodes = {};            // 2027-01-01 (PR #97): 피어 close code 문자열 → 횟수 (최대 16키 · 초과는 "other" 로 합산 · ws_close_codes)
     this.wsCloseTotal = 0;             // 2027-01-01 (PR #97): 이번 인스턴스에서 webSocketClose 가 관측한 누적 close 수(ws_close_total)
     this.wsLastClose = null;           // 2027-01-01 (PR #97): 마지막 close 관측 { code, reason, wasClean, at, slot } (ws_last_close)
@@ -6795,6 +6831,7 @@ export class FleetEventHub {
           ws_fanout_ms_p50: fanoutStats.ws_fanout_ms_p50,
           ws_fanout_ms_p95: fanoutStats.ws_fanout_ms_p95,
           ws_fanout_ms_max: fanoutStats.ws_fanout_ms_max,
+          ws_fanout_serialized: this.wsFanoutSerialized || 0,
           ws_rate_limited: this.rateLimited || 0,
           ws_compacted_total: this.compactedTotal || 0,
           ws_durable_nonces: durableNonces,
@@ -7676,8 +7713,18 @@ export class FleetEventHub {
     this.recent.push(e);
     while (this.recent.length > EVENTS_KEEP) this.recent.shift();
     if (dk) this.dedupSet(dk, n);
-    const text = renderSse(e);
-    let wakeText = null;
+    // 2027-01-01 (PR #105): Serialize-Once Fanout(anolilab/lunora 패턴) — 이벤트 JSON 은 소켓 수와 무관하게 모양별
+    //  딱 한 번만 직렬화한다. full(SSE · full WS)=renderSse(e) 하나, wake 1줄=wakeLine(e) 하나(지연 초기화 · 보낼 곳이 있을 때만).
+    //  실제로 만든 횟수는 wsFanoutSerialized 로 센다(/stats: ws_fanout_serialized) — 소켓이 늘어도 publish 한 번에 2를 넘지 않는다.
+    let text = null, wakeText = null;
+    const fullText = () => {
+      if (text === null) { this.wsFanoutSerialized = (this.wsFanoutSerialized || 0) + 1; text = renderSse(e); }
+      return text;
+    };
+    const wakeTextOf = () => {
+      if (wakeText === null) { this.wsFanoutSerialized = (this.wsFanoutSerialized || 0) + 1; wakeText = wakeLineOnce(e); }
+      return wakeText;
+    };
     const ws = this.wsSocketInfo();
     // 2027-01-01 (PR #103): 팬아웃 루프 처리 지연 — 실제로 소켓에 넘긴(시도한) 게 1개 이상일 때만 표본 하나를 남긴다.
     const t0 = Date.now();
@@ -7689,12 +7736,12 @@ export class FleetEventHub {
         // 2026-12-29: wake 소켓은 기본으로 burst 묶음(debounce). ?debounce=0|false · a.debounce=false 만 즉시.
         if (x.debounce) { this.queueWake(x.ws, e); continue; }
         // 2026-12-30: ws.bufferedAmount 백프레셔 가드 — 넘친 피어는 outbox 로 미룬다(소켓 유지).
-        this.wsSend(x.ws, wakeText ??= wakeLine(e), e);
+        this.wsSend(x.ws, wakeTextOf(), e);
         continue;
       }
-      this.wsSend(x.ws, text, e);
+      this.wsSend(x.ws, fullText(), e);
     }
-    for (const c of [...this.clients.values()]) { c.send(text); fanoutAttempted++; }
+    for (const c of [...this.clients.values()]) { c.send(fullText()); fanoutAttempted++; }
     if (fanoutAttempted > 0) this.recordFanoutMs(Date.now() - t0);
     const st = this.state && this.state.storage;
     if (st && typeof st.put === "function") {
@@ -7747,7 +7794,8 @@ export class FleetEventHub {
     try {
       if (typeof ws.readyState === "number" && ws.readyState !== 1) throw new Error("not_open");
       // 1건이면 예전과 같은 모양 그대로 — count>1 일 때만 count · first_seq 를 더한다.
-      const outText = b.count > 1 ? wakeBurstLine(b.last, b.count, b.first.n) : wakeLine(b.last);
+      // 2027-01-01 (PR #105): 같은 이벤트의 1줄 wake 는 wakeLineOnce 캐시에서 — 디바운스 flush 가 여러 소켓이어도 직렬화는 한 번.
+      const outText = b.count > 1 ? wakeBurstLine(b.last, b.count, b.first.n) : wakeLineOnce(b.last);
       if (b.count > 1) this.wsDebounced = (this.wsDebounced || 0) + (b.count - 1);
       // 2026-12-30: 백프레셔 상한을 넘은 피어면 지금 보내지 않고 outbox 로 미룬다(소켓은 유지).
       this.wsSend(ws, outText, b.last);
@@ -8088,6 +8136,15 @@ function wakeLine(e) {
   // 2026-12-30: 검증된 HLC 가 실린 이벤트에만 덧붙인다(opt-in — 없으면 예전 모양 그대로).
   if (e.hlc && typeof e.hlc === "object") out.hlc = e.hlc;
   return JSON.stringify(out);
+}
+// 2027-01-01 (PR #105): 같은 이벤트 객체의 wakeLine 은 한 번만 직렬화한다(WeakMap — 이벤트가 recent 에서 사라지면 같이 GC).
+//  디바운스로 묶인 소켓들이 같은 이벤트를 제각기 flush 해도 문자열은 하나를 나눠 쓴다. 결과는 wakeLine(e) 과 한 글자도 다르지 않다.
+const WAKE_LINE_CACHE = new WeakMap();
+function wakeLineOnce(e) {
+  if (!e || typeof e !== "object") return wakeLine(e);
+  let s = WAKE_LINE_CACHE.get(e);
+  if (typeof s !== "string") { s = wakeLine(e); WAKE_LINE_CACHE.set(e, s); }
+  return s;
 }
 // 디바운스로 묶인 wake 1줄 — 최신 seq/kind/at + 묶은 건수 count + 처음 seq first_seq(2건 이상일 때만).
 //  받은 쪽은 최신 seq 로 HTTP pull 한 번이면 이 묶음 전체의 최신 상태를 읽는다.
@@ -9489,7 +9546,8 @@ async function route(request, env, ctx, traceparent) {
     if (path === "/status") return json(await buildStatus(env));
     if (path === "/4ai/brief") {
       const b = await buildBrief(env, url.searchParams.get("daily") !== "0");
-      return json(url.searchParams.get("full") === "1" ? b : compactBrief(b));
+      // 2027-01-01 (PR #105): Hash ETag + If-None-Match 304 — 뜻이 그대로면 2.7KB 본문 대신 0바이트.
+      return briefEtagResponse(url.searchParams.get("full") === "1" ? b : compactBrief(b), request);
     }
     if (path === "/4ai/monitor") {
       if (request.method !== "GET") return json({ ok: false, error: "use GET" }, 405);
