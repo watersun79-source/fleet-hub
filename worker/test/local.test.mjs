@@ -10,7 +10,7 @@ import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelo
   tokenBucketTake, EVENTS_RATE_PER_SEC, EVENTS_RATE_BURST, EVENTS_RECENT_TTL_MS,
   createDurableNonceStore, DURABLE_NONCE_MAX, DURABLE_NONCE_KEY,
   MAX_WS_TOPICS, normalizeWsTopic, parseWsTopics, wsTopicsFromQuery, topicMatches, eventKindOf, socketTopicsAllow,
-  ifNoneMatchHit, etagStatusHeaders } from "../src/index.js";
+  ifNoneMatchHit, etagStatusHeaders, mergeVary, withVaryAcceptEncoding, VARY_ACCEPT_ENCODING } from "../src/index.js";
 
 function makeKV() {
   const m = new Map();
@@ -8684,6 +8684,200 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   check("STM-B: /4ai/glance/rev 200=MISS · 304=REVALIDATED",
     sgr0.status === 200 && MISS_RE.test(sgr0.headers.get("server-timing") || "") && sgr0.headers.get("x-cache-status") === "MISS" &&
     sgr304.status === 304 && REV_RE.test(sgr304.headers.get("server-timing") || "") && sgr304.headers.get("x-cache-status") === "REVALIDATED");
+}
+
+// 16-RVE) 2027-01-01 (PR #109) — RFC 9110 §13.1.2 ETag 재검증 · Vary: Accept-Encoding 위생 · HEAD · 비읽기 메서드 304 우회
+//   A) 단위: mergeVary · withVaryAcceptEncoding — 대소문자 무시 중복 금지 · 기존 Vary 보존 · 헤더 이름 대소문자 무시
+//   B) 단위: ifNoneMatchHit — GET·HEAD 만 true, POST/PUT/PATCH/DELETE 는false
+//   C) HTTP 끝단: /ai/brief · /ai/board · /ai/glance (+ /4ai/* 별칭 · /4ai/glance/rev)
+//      200·304 모두 vary: Accept-Encoding · Cache-Control(private, no-cache · no s-maxage) · Server-Timing · X-Cache-Status ·
+//      access-control-expose-headers · HEAD 200/304 빈 본문 + 같은 헤더 · POST/PUT/PATCH/DELETE 는 304 단락 우회(200+본문)
+{
+  // ── A) Vary 병합 단위 ─────────────────────────────────────────────────────
+  check("RVE-A: mergeVary 빈 값 → Accept-Encoding · 상수 이름",
+    mergeVary("") === "Accept-Encoding" && mergeVary(null) === "Accept-Encoding" && VARY_ACCEPT_ENCODING === "Accept-Encoding");
+  check("RVE-A: mergeVary 기존 항목 보존 + 뒤에 Accept-Encoding 추가",
+    mergeVary("Origin") === "Origin, Accept-Encoding" && mergeVary("Origin, Accept-Language") === "Origin, Accept-Language, Accept-Encoding");
+  check("RVE-A: mergeVary 대소문자 무시 중복 금지 — accept-encoding · ACCEPT-ENCODING 는 다시 안 붙는다",
+    mergeVary("accept-encoding") === "accept-encoding" && mergeVary("Origin, ACCEPT-ENCODING") === "Origin, ACCEPT-ENCODING");
+  check("RVE-A: mergeVary 쉼표 목록 사이의 Accept-Encoding 도 인식",
+    mergeVary("Origin, Accept-Encoding, User-Agent") === "Origin, Accept-Encoding, User-Agent");
+  const wv1 = withVaryAcceptEncoding({ etag: '"x"', "cache-control": "private, no-cache" });
+  check("RVE-A: withVaryAcceptEncoding — Vary 없으면 Accept-Encoding 만 더한다 · 다른 헤더 보존",
+    wv1.vary === "Accept-Encoding" && wv1.etag === '"x"' && wv1["cache-control"] === "private, no-cache" && !("Vary" in wv1));
+  const wv2 = withVaryAcceptEncoding({ etag: '"x"', vary: "Origin" });
+  check("RVE-A: withVaryAcceptEncoding — 기존 vary 에 합치고 중복 없음",
+    wv2.vary === "Origin, Accept-Encoding" && wv2.etag === '"x"');
+  const wv3 = withVaryAcceptEncoding({ etag: '"x"', Vary: "accept-encoding" });
+  check("RVE-A: withVaryAcceptEncoding — 헤더 이름 대소문자 무시 · 이미 있으면 중복 안 함 · 한 개의 vary 로",
+    wv3.vary === "accept-encoding" && !("Vary" in wv3) && wv3.etag === '"x"');
+
+  // ── B) 메서드 게이트 단위 ─────────────────────────────────────────────────
+  const inmReqR = (method, tag = '"abc"') => new Request(base + "/ai/brief", { method, headers: { "if-none-match": tag } });
+  check("RVE-B: ifNoneMatchHit — GET·HEAD 는 맞으면 true, 소문자/생략(gET)도 관대하게",
+    ifNoneMatchHit(inmReqR("GET"), '"abc"') === true && ifNoneMatchHit(inmReqR("HEAD"), '"abc"') === true);
+  check("RVE-B: ifNoneMatchHit — POST·PUT·PATCH·DELETE 는 일치해도 false(304 단락 없음)",
+    ifNoneMatchHit(inmReqR("POST"), '"abc"') === false && ifNoneMatchHit(inmReqR("PUT"), '"abc"') === false &&
+    ifNoneMatchHit(inmReqR("PATCH"), '"abc"') === false && ifNoneMatchHit(inmReqR("DELETE"), '"abc"') === false);
+
+  // ── C) HTTP 끝단 ────────────────────────────────────────────────────────────
+  const stR = (() => {
+    const m = new Map();
+    return { _m: m, storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+      async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); },
+      // DO storage.list({prefix}) 처럼 접두사로 걸러 낸다 — 전체를 돌려주면 kaggleGpu 정리가 남의 키까지 지운다.
+      async list(opts) { const p = (opts && opts.prefix) || ""; return new Map([...m].filter(([k]) => String(k).startsWith(p))); } },
+      getWebSockets() { return []; }, setWebSocketAutoResponse() {} };
+  })();
+  const relayR = new BrowserRelay(stR, {});
+  const renv = { FLEET_KV: makeKV(), HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456",
+    FOURAI_TOKEN_CLAUDE: "agent-claude-1", FOURAI_TOKEN_PICKLE: "agent-pickle-1", RENDER_URL: "",
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => relayR.fetch(new Request(i, init)) }) } };
+  const seedR = await worker.fetch(new Request(base + "/4ai/state", { method: "POST",
+    headers: { authorization: "Bearer oracle-token-456", "content-type": "application/json" },
+    body: JSON.stringify({ round_id: "r-rve-1", pipeline_at: new Date().toISOString(), pipeline: { progress: "1/4", current: "claude", turns: [] },
+      hub: { build: "abc123def456", in_sync: true, doctor: { level: "ok", codes: [] },
+        quota: { claude_routine_runs: { used: 5, limit: 22, state: "green" } },
+        daily: { day: "2027-01-01", rounds: 40, reward_avg: 7.1, turns: { claude: { done: 20 } } } } }) }), renv);
+  await worker.fetch(new Request(base + "/push", { method: "POST",
+    headers: { authorization: "Bearer test-token-123", "content-type": "application/json" },
+    body: JSON.stringify({ id: "h1", cpu_pct: 12.5, disk_pct: 40, tests_ok: true, head: "abcdef123456", workers_ok: true }) }), renv);
+  await worker.fetch(new Request(base + "/ai/board", { method: "POST",
+    headers: { authorization: "Bearer agent-claude-1", "content-type": "application/json" },
+    body: JSON.stringify({ action: "add", title: "RVE 위생 시험", owner: "pickle" }) }), renv);
+  check("RVE-C: 준비 — 상태 게시 200", seedR.status === 200, String(seedR.status));
+
+  const MISS_R = /^hub-etag;desc="miss";dur=\d+$/;
+  const REV_R = /^hub-etag;desc="revalidated";dur=\d+$/;
+  const EXPOSE = "traceparent, etag, server-timing, x-cache-status";
+  const varyOk = (res) => (res.headers.get("vary") || "") === "Accept-Encoding";
+  const exposeOk = (res) => res.headers.get("access-control-allow-origin") === "*" &&
+    res.headers.get("access-control-expose-headers") === EXPOSE &&
+    /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/.test(res.headers.get("traceparent") || "");
+  const noSmaxage = (res) => {
+    const cc = (res.headers.get("cache-control") || "").toLowerCase();
+    return !cc.includes("s-maxage") && !cc.includes("public");
+  };
+
+  // /ai/brief — GET 200/304 · HEAD 200/304 · 별칭 /4ai/brief
+  const rb0 = await worker.fetch(new Request(base + "/ai/brief"), renv);
+  const rbTag = rb0.headers.get("etag") || "";
+  const rbBody = await rb0.text();
+  check("RVE-C: GET /ai/brief 200 → vary Accept-Encoding · Cache-Control private, no-cache · s-maxage 없음 · Server-Timing miss · X-Cache-Status MISS · CORS 노출 4종",
+    rb0.status === 200 && varyOk(rb0) && rb0.headers.get("cache-control") === "private, no-cache" && noSmaxage(rb0) &&
+    MISS_R.test(rb0.headers.get("server-timing") || "") && rb0.headers.get("x-cache-status") === "MISS" && exposeOk(rb0),
+    `${rb0.status} vary=${rb0.headers.get("vary")} cc=${rb0.headers.get("cache-control")} ex=${rb0.headers.get("access-control-expose-headers")}`);
+  check("RVE-C: /ai/brief 본문·ETag 해시 불변(본문 재해시 = 응답 ETag)",
+    /^"[0-9a-f]{20}"$/.test(rbTag) && (await briefEtagOf(JSON.parse(rbBody))) === rbTag, rbTag);
+  const rb304 = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": rbTag } }), renv);
+  const rb304Body = await rb304.text();
+  check("RVE-C: GET /ai/brief 304 → vary Accept-Encoding · Cache-Control private, no-cache · Server-Timing revalidated · X-Cache-Status REVALIDATED · 같은 ETag · 0B · CORS 노출",
+    rb304.status === 304 && rb304Body === "" && varyOk(rb304) && rb304.headers.get("cache-control") === "private, no-cache" &&
+    noSmaxage(rb304) && REV_R.test(rb304.headers.get("server-timing") || "") &&
+    rb304.headers.get("x-cache-status") === "REVALIDATED" && rb304.headers.get("etag") === rbTag && exposeOk(rb304),
+    `${rb304.status} ${rb304Body.length} vary=${rb304.headers.get("vary")}`);
+  const rbAlias = await worker.fetch(new Request(base + "/4ai/brief", { headers: { "if-none-match": rbTag } }), renv);
+  check("RVE-C: /4ai/brief 별칭 200→304 동일(vary · expose 4종 · 0B)",
+    rbAlias.status === 304 && (await rbAlias.text()) === "" && varyOk(rbAlias) && exposeOk(rbAlias));
+
+  const hb0 = await worker.fetch(new Request(base + "/ai/brief", { method: "HEAD" }), renv);
+  const hb0Body = await hb0.text();
+  check("RVE-C: HEAD /ai/brief → 200 · 빈 본문 · GET 과 같은 헤더(etag · vary · cache-control · content-type · Server-Timing miss · X-Cache-Status MISS · CORS · traceparent)",
+    hb0.status === 200 && hb0Body === "" && hb0.headers.get("etag") === rbTag && varyOk(hb0) &&
+    hb0.headers.get("cache-control") === "private, no-cache" && (hb0.headers.get("content-type") || "").startsWith("application/json") &&
+    MISS_R.test(hb0.headers.get("server-timing") || "") && hb0.headers.get("x-cache-status") === "MISS" && exposeOk(hb0),
+    `${hb0.status} len=${hb0Body.length} vary=${hb0.headers.get("vary")} ex=${hb0.headers.get("access-control-expose-headers")}`);
+  const hb304 = await worker.fetch(new Request(base + "/ai/brief", { method: "HEAD", headers: { "if-none-match": rbTag } }), renv);
+  const hb304Body = await hb304.text();
+  check("RVE-C: HEAD /ai/brief If-None-Match 일치 → 304 · 빈 본문 · 같은 ETag · vary · Server-Timing revalidated · X-Cache-Status REVALIDATED · CORS 노출",
+    hb304.status === 304 && hb304Body === "" && hb304.headers.get("etag") === rbTag && varyOk(hb304) &&
+    REV_R.test(hb304.headers.get("server-timing") || "") && hb304.headers.get("x-cache-status") === "REVALIDATED" && exposeOk(hb304),
+    `${hb304.status} len=${hb304Body.length}`);
+
+  // /ai/board — GET 200/304 · HEAD 200/304 · 별칭 /4ai/board
+  const rbd0 = await worker.fetch(new Request(base + "/ai/board"), renv);
+  const rbdTag = rbd0.headers.get("etag") || "";
+  const rbdBody = await rbd0.text();
+  check("RVE-C: GET /ai/board 200 → vary · Cache-Control private, no-cache · no s-maxage · miss/MISS · CORS 노출 4종",
+    rbd0.status === 200 && varyOk(rbd0) && rbd0.headers.get("cache-control") === "private, no-cache" && noSmaxage(rbd0) &&
+    MISS_R.test(rbd0.headers.get("server-timing") || "") && rbd0.headers.get("x-cache-status") === "MISS" && exposeOk(rbd0));
+  check("RVE-C: /ai/board 본문·ETag 해시 불변(본문 재해시 = 응답 ETag)",
+    /^"[0-9a-f]{20}"$/.test(rbdTag) && (await boardEtagOf(JSON.parse(rbdBody))) === rbdTag, rbdTag);
+  const rbd304 = await worker.fetch(new Request(base + "/ai/board", { headers: { "if-none-match": rbdTag } }), renv);
+  const rbd304Body = await rbd304.text();
+  check("RVE-C: GET /ai/board 304 → vary · Cache-Control private, no-cache · revalidated/REVALIDATED · 같은 ETag · 0B · CORS 노출",
+    rbd304.status === 304 && rbd304Body === "" && varyOk(rbd304) && rbd304.headers.get("cache-control") === "private, no-cache" &&
+    noSmaxage(rbd304) && REV_R.test(rbd304.headers.get("server-timing") || "") &&
+    rbd304.headers.get("x-cache-status") === "REVALIDATED" && rbd304.headers.get("etag") === rbdTag && exposeOk(rbd304));
+  const hbd0 = await worker.fetch(new Request(base + "/ai/board", { method: "HEAD" }), renv);
+  const hbd0Body = await hbd0.text();
+  check("RVE-C: HEAD /ai/board → 200 · 빈 본문 · GET 과 같은 ETag·vary·Cache-Control·miss/MISS·CORS 노출",
+    hbd0.status === 200 && hbd0Body === "" && hbd0.headers.get("etag") === rbdTag && varyOk(hbd0) &&
+    hbd0.headers.get("cache-control") === "private, no-cache" && MISS_R.test(hbd0.headers.get("server-timing") || "") &&
+    hbd0.headers.get("x-cache-status") === "MISS" && exposeOk(hbd0));
+  const hbd304 = await worker.fetch(new Request(base + "/ai/board", { method: "HEAD", headers: { "if-none-match": rbdTag } }), renv);
+  check("RVE-C: HEAD /ai/board If-None-Match 일치 → 304 · 빈 본문 · 같은 ETag · vary · revalidated/REVALIDATED · CORS 노출",
+    hbd304.status === 304 && (await hbd304.text()) === "" && hbd304.headers.get("etag") === rbdTag && varyOk(hbd304) &&
+    REV_R.test(hbd304.headers.get("server-timing") || "") && hbd304.headers.get("x-cache-status") === "REVALIDATED" && exposeOk(hbd304));
+  const rbdAlias = await worker.fetch(new Request(base + "/4ai/board", { headers: { "if-none-match": rbdTag.replace(/"$/, '-gzip"') } }), renv);
+  check("RVE-C: /4ai/board 별칭 W/<etag>-gzip → 304 · vary · expose 4종 · 0B",
+    rbdAlias.status === 304 && (await rbdAlias.text()) === "" && varyOk(rbdAlias) && exposeOk(rbdAlias));
+
+  // /ai/glance · /4ai/glance · /4ai/glance/rev — 같은 jsonEtag 경로
+  const rg0 = await worker.fetch(new Request(base + "/ai/glance"), renv);
+  const rgTag = rg0.headers.get("etag") || "";
+  const rg304 = await worker.fetch(new Request(base + "/ai/glance", { headers: { "if-none-match": rgTag } }), renv);
+  check("RVE-C: GET /ai/glance 200 · 304 → vary Accept-Encoding · Cache-Control no-store 유지 · no s-maxage · miss→revalidated · CORS 노출 4종 · 0B",
+    rg0.status === 200 && rg0.headers.get("cache-control") === "no-store" && varyOk(rg0) && noSmaxage(rg0) &&
+    MISS_R.test(rg0.headers.get("server-timing") || "") && exposeOk(rg0) &&
+    rg304.status === 304 && (await rg304.text()) === "" && rg304.headers.get("etag") === rgTag && varyOk(rg304) &&
+    rg304.headers.get("cache-control") === "no-store" && REV_R.test(rg304.headers.get("server-timing") || "") &&
+    rg304.headers.get("x-cache-status") === "REVALIDATED" && exposeOk(rg304),
+    `${rg0.status} vary=${rg0.headers.get("vary")} cc=${rg0.headers.get("cache-control")} ${rg304.status} vary=${rg304.headers.get("vary")}`);
+  const hg0 = await worker.fetch(new Request(base + "/ai/glance", { method: "HEAD" }), renv);
+  check("RVE-C: HEAD /ai/glance → 200 · 빈 본문 · GET 과 같은 ETag·vary·Cache-Control·miss/MISS",
+    hg0.status === 200 && (await hg0.text()) === "" && hg0.headers.get("etag") === rgTag && varyOk(hg0) &&
+    hg0.headers.get("cache-control") === "no-store" && MISS_R.test(hg0.headers.get("server-timing") || "") &&
+    hg0.headers.get("x-cache-status") === "MISS" && exposeOk(hg0));
+  const hg304 = await worker.fetch(new Request(base + "/4ai/glance", { method: "HEAD", headers: { "if-none-match": rgTag } }), renv);
+  check("RVE-C: HEAD /4ai/glance 별칭 If-None-Match 일치 → 304 · 빈 본문 · vary · revalidated/REVALIDATED",
+    hg304.status === 304 && (await hg304.text()) === "" && varyOk(hg304) &&
+    REV_R.test(hg304.headers.get("server-timing") || "") && hg304.headers.get("x-cache-status") === "REVALIDATED");
+  const rgr0 = await worker.fetch(new Request(base + "/4ai/glance/rev"), renv);
+  const rgrTag = rgr0.headers.get("etag") || "";
+  const rgr304 = await worker.fetch(new Request(base + "/4ai/glance/rev", { headers: { "if-none-match": rgrTag } }), renv);
+  const rgrHead = await worker.fetch(new Request(base + "/4ai/glance/rev", { method: "HEAD", headers: { "if-none-match": rgrTag } }), renv);
+  check("RVE-C: /4ai/glance/rev GET 200·304 · HEAD 304 — vary · expose 4종 · x-rev-cache 유지 · 0B",
+    rgr0.status === 200 && varyOk(rgr0) && exposeOk(rgr0) && (rgr0.headers.get("x-rev-cache") || "").length > 0 &&
+    rgr304.status === 304 && (await rgr304.text()) === "" && varyOk(rgr304) && exposeOk(rgr304) &&
+    rgrHead.status === 304 && (await rgrHead.text()) === "" && varyOk(rgrHead) &&
+    (rgrHead.headers.get("x-rev-cache") || "").length > 0);
+
+  // 비읽기 메서드 — If-None-Match 가 맞아도 304 단락을 타지 않는다(200 + 본문)
+  for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+    const nr = await worker.fetch(new Request(base + "/ai/brief", { method, headers: { "if-none-match": rbTag } }), renv);
+    const nbody = await nr.text();
+    check(`RVE-C: ${method} /ai/brief (If-None-Match 일치) → 304 아님 · 200 + 본문 · 같은 ETag · vary · Cache-Control private, no-cache`,
+      nr.status === 200 && nbody.length > 0 && JSON.parse(nbody).ok === true && nr.headers.get("etag") === rbTag &&
+      varyOk(nr) && nr.headers.get("cache-control") === "private, no-cache", `${nr.status} ${nbody.length}`);
+  }
+  for (const method of ["PUT", "PATCH", "DELETE"]) {
+    const nrb = await worker.fetch(new Request(base + "/ai/board", { method, headers: { "if-none-match": rbdTag } }), renv);
+    const nrbBody = await nrb.text();
+    check(`RVE-C: ${method} /ai/board (If-None-Match 일치) → 304 아님 · 200 + 본문 · 같은 ETag · vary · Cache-Control private, no-cache`,
+      nrb.status === 200 && nrbBody.length > 0 && Array.isArray(JSON.parse(nrbBody).tasks) && nrb.headers.get("etag") === rbdTag &&
+      varyOk(nrb) && nrb.headers.get("cache-control") === "private, no-cache", `${nrb.status} ${nrbBody.length}`);
+  }
+  for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+    const nrg = await worker.fetch(new Request(base + "/ai/glance", { method, headers: { "if-none-match": rgTag } }), renv);
+    const nrgBody = await nrg.text();
+    check(`RVE-C: ${method} /ai/glance (If-None-Match 일치) → 304 아님 · 200 + 본문 · 같은 ETag · vary · Cache-Control no-store`,
+      nrg.status === 200 && nrgBody.length > 0 && nrg.headers.get("etag") === rgTag && varyOk(nrg) &&
+      nrg.headers.get("cache-control") === "no-store", `${nrg.status} ${nrgBody.length}`);
+  }
+  const ngr = await worker.fetch(new Request(base + "/4ai/glance/rev", { method: "DELETE", headers: { "if-none-match": rgrTag } }), renv);
+  check("RVE-C: DELETE /4ai/glance/rev (If-None-Match 일치) → 304 아님 · 200 + 본문 · vary",
+    ngr.status === 200 && (await ngr.text()).length > 0 && varyOk(ngr) && ngr.headers.get("etag") === rgrTag);
 }
 
 // 11) 없는 경로

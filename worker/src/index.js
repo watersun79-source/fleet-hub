@@ -5946,8 +5946,42 @@ async function glanceRev(g) {
   }
 }
 
+// ── RFC 9110 §13.1.2 조건부 재검증 위생 (2027-01-01 · PR #109) ─────────────────────────────────
+//  · 304 단락(If-None-Match 일치)은 GET · HEAD 에서만. POST/PUT/PATCH/DELETE 는 If-None-Match 가 맞아도
+//    304 로 줄이지 않고 200 + 본문으로 답한다(조건부 요청은 안전한 읽기 메서드에서만 의미가 있다).
+//  · HEAD 는 GET 과 같은 헤더(ETag · Cache-Control · Vary · Server-Timing · X-Cache-Status · Content-Type)로
+//    200(빈 본문) 또는 304(If-None-Match 일치 · 빈 본문).
+//  · Vary: Accept-Encoding — 압축(gzip/br/deflate/zstd) 협상으로 응답 표현이 달라지므로 엣지·브라우저 캐시가
+//    인코딩별로 갈라 보관하게 한다. 이미 Vary 가 있으면 대소문자 무시로 견주어 없는 항목만 더한다(중복 금지).
+export const VARY_ACCEPT_ENCODING = "Accept-Encoding";
+export function mergeVary(existing, token = VARY_ACCEPT_ENCODING) {
+  const parts = String(existing == null ? "" : existing).split(",").map((s) => s.trim()).filter(Boolean);
+  const want = String(token || "").trim();
+  if (want && !parts.some((p) => p.toLowerCase() === want.toLowerCase())) parts.push(want);
+  return parts.join(", ");
+}
+export function withVaryAcceptEncoding(headers) {
+  const out = {};
+  let cur = "";
+  for (const [k, v] of Object.entries(headers || {})) {
+    if (k.toLowerCase() === "vary") cur = cur ? `${cur}, ${v == null ? "" : v}` : String(v == null ? "" : v);
+    else out[k] = v;
+  }
+  out.vary = mergeVary(cur);
+  return out;
+}
+function isConditionalReadMethod(request) {
+  const m = String((request && request.method) || "GET").toUpperCase();
+  return m === "GET" || m === "HEAD";
+}
+function isHeadRequest(request) {
+  return String((request && request.method) || "GET").toUpperCase() === "HEAD";
+}
+
 function etagMatches(request, etag, rev) {
   // 2027-01-01 (PR #107): If-None-Match 판정을 공용 정규화(따옴표 목록 파싱 · W/ · 압축 접미사)로 통일.
+  // 2027-01-01 (PR #109): GET · HEAD 에서만 304 단락.
+  if (!isConditionalReadMethod(request)) return false;
   return ifNoneMatchMatches(request, [etag, `"${rev}"`, rev]);
 }
 
@@ -6019,12 +6053,16 @@ export function etagStatusHeaders(status, startMs) {
 }
 
 // 같은 뜻이면 304 · ETag 는 `W/"<rev>"` 하나로 통일(중간 캐시 · 폰 앱이 그대로 되돌려 보낸다).
+// 2027-01-01 (PR #109): 200 · 304 모두 Vary: Accept-Encoding · HEAD 는 200/304 빈 본문에 같은 헤더.
 function jsonEtag(obj, request, rev, t0) {
   const etag = `W/"${rev}"`;
-  const headers = { etag, "cache-control": "no-store" };
+  const headers = withVaryAcceptEncoding({ etag, "cache-control": "no-store" });
   if (etagMatches(request, etag, rev)) return new Response(null, { status: 304, headers: { ...headers, ...etagStatusHeaders(304, t0) } });
+  if (isHeadRequest(request)) return new Response(null, { status: 200,
+    headers: { "content-type": "application/json; charset=utf-8", ...headers, ...etagStatusHeaders(200, t0) } });
   const res = json(obj);
   res.headers.set("etag", etag);
+  res.headers.set("vary", headers.vary);
   for (const [k, v] of Object.entries(etagStatusHeaders(200, t0))) res.headers.set(k, v);
   return res;
 }
@@ -6096,12 +6134,16 @@ function ifNoneMatchMatches(request, targets) {
   });
 }
 export function ifNoneMatchHit(request, etag) {
+  // 2027-01-01 (PR #109): GET · HEAD 에서만 304 단락 — 비읽기 메서드는 조건부 304 를 타지 않는다.
+  if (!isConditionalReadMethod(request)) return false;
   return ifNoneMatchMatches(request, [etag]);
 }
 async function boardEtagResponse(board, request, t0) {
   const etag = await boardEtagOf(board);
-  const headers = { etag, "cache-control": "private, no-cache" };
+  const headers = withVaryAcceptEncoding({ etag, "cache-control": "private, no-cache" });
   if (ifNoneMatchHit(request, etag)) return new Response(null, { status: 304, headers: { ...headers, ...etagStatusHeaders(304, t0) } });
+  if (isHeadRequest(request)) return new Response(null, { status: 200,
+    headers: { "content-type": "application/json; charset=utf-8", ...headers, ...etagStatusHeaders(200, t0) } });
   return new Response(JSON.stringify(board), { status: 200,
     headers: { "content-type": "application/json; charset=utf-8", ...headers, ...etagStatusHeaders(200, t0) } });
 }
@@ -6135,8 +6177,10 @@ export async function briefEtagOf(brief) {
 }
 async function briefEtagResponse(brief, request, t0) {
   const etag = await briefEtagOf(brief);
-  const headers = { etag, "cache-control": "private, no-cache" };
+  const headers = withVaryAcceptEncoding({ etag, "cache-control": "private, no-cache" });
   if (ifNoneMatchHit(request, etag)) return new Response(null, { status: 304, headers: { ...headers, ...etagStatusHeaders(304, t0) } });
+  if (isHeadRequest(request)) return new Response(null, { status: 200,
+    headers: { "content-type": "application/json; charset=utf-8", ...headers, ...etagStatusHeaders(200, t0) } });
   return new Response(JSON.stringify(brief), { status: 200,
     headers: { "content-type": "application/json; charset=utf-8", ...headers, ...etagStatusHeaders(200, t0) } });
 }
@@ -10108,7 +10152,8 @@ export default {
     const outTp = responseTraceparent(traceparentOf(request));
     try {
       const res = await route(request, kvCacheEnv(env), ctx, outTp);
-      if (request.method === "GET") {
+      // 2027-01-01 (PR #109): HEAD 도 GET 과 같은 CORS 노출 머리글을 받는다(본문만 없다).
+      if (request.method === "GET" || request.method === "HEAD") {
         let path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
         if (path === "/ai") path = "/4ai";
         else if (path.startsWith("/ai/")) path = "/4ai/" + path.slice(4);
