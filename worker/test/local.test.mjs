@@ -9106,6 +9106,209 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   }
 }
 
+// 16-MCG) 2027-01-01 (PR #111) — /ai/glance 마이크로 캐시(glance:default) + /health micro_cache 관측
+//   ① /ai/glance MISS → HIT(조립 0 · 저장소 호출 0) → If-None-Match revalidated-fast 304 · 0B
+//   ② /4ai/glance 별칭(hit · -gzip 304) · ③ HEAD 200/304 · ④ ? 쿼리 변형은 캐시 bypass(예전 경로)
+//   ⑤ 판 쓰기(boardWrite) · 상태 쓰기(kvWrite) 즉시 무효화 → 다음 GET MISS · ⑥ /health micro_cache 9필드
+//   ⑦ hit_rate_pct 계산(통제 3요청 → 66.7) · ⑧ 킬 스위치 · 비읽기 메서드 우회 · 헤더 규약(vary · no-store · CORS)
+{
+  const stG = (() => {
+    const m = new Map();
+    return { _m: m, storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+      async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); },
+      async list(opts) { const p = (opts && opts.prefix) || ""; return new Map([...m].filter(([k]) => String(k).startsWith(p))); } },
+      getWebSockets() { return []; }, setWebSocketAutoResponse() {} };
+  })();
+  const relayG = new BrowserRelay(stG, {});
+  const gkv = makeKV();
+  let kvGetsG = 0, relayCallsG = 0;
+  const gkvGet = gkv.get.bind(gkv);
+  gkv.get = async (k) => { kvGetsG += 1; return gkvGet(k); };
+  const genv = { FLEET_KV: gkv, HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456",
+    FOURAI_TOKEN_CLAUDE: "agent-claude-1", FOURAI_TOKEN_PICKLE: "agent-pickle-1", RENDER_URL: "",
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => { relayCallsG += 1; return relayG.fetch(new Request(i, init)); } }) } };
+
+  setMicroCacheEnabled(true);
+  try {
+    // 0) 준비 — 상태 게시 · 노드 push · 판 글
+    const seedStateG = await worker.fetch(new Request(base + "/4ai/state", { method: "POST",
+      headers: { authorization: "Bearer oracle-token-456", "content-type": "application/json" },
+      body: JSON.stringify({ round_id: "r-mcg-1", pipeline_at: new Date().toISOString(), pipeline: { progress: "1/4", current: "claude", turns: [] },
+        hub: { build: "mcg000111222", in_sync: true, doctor: { level: "ok", codes: [] },
+          quota: { claude_routine_runs: { used: 3, limit: 22, state: "green" } } } }) }), genv);
+    await worker.fetch(new Request(base + "/push", { method: "POST",
+      headers: { authorization: "Bearer test-token-123", "content-type": "application/json" },
+      body: JSON.stringify({ id: "h1", cpu_pct: 12.5, disk_pct: 40, tests_ok: true, head: "abcdef123456", workers_ok: true }) }), genv);
+    const seedBoardG = await worker.fetch(new Request(base + "/ai/board", { method: "POST",
+      headers: { authorization: "Bearer agent-claude-1", "content-type": "application/json" },
+      body: JSON.stringify({ action: "add", title: "MCG 캐시 시험", owner: "pickle" }) }), genv);
+    invalidateMicroCache();
+    resetMicroCacheStats();
+    check("MCG-0: 준비 — 상태 게시 200 · 판 글 200 · 통계 0 에서 시작 · hit_rate_pct 0",
+      seedStateG.status === 200 && seedBoardG.status === 200 && getMicroCacheStats().hits === 0 &&
+      getMicroCacheStats().fast304 === 0 && getMicroCacheStats().misses === 0 && getMicroCacheStats().hit_rate_pct === 0,
+      `${seedStateG.status}/${seedBoardG.status} ${JSON.stringify(getMicroCacheStats())}`);
+
+    // 1) /health — micro_cache 9필드 · 기존 필드 유지 · total 0 → hit_rate_pct 0 · 저장소 읽기 0
+    const hKvBefore = kvGetsG, hSizeBefore = getMicroCacheStats().size;
+    const hRes = await worker.fetch(new Request(base + "/health"), genv);
+    const hj = await hRes.json();
+    const hStats = getMicroCacheStats();
+    const MCG_KEYS = ["enabled", "size", "gen", "hits", "fast304", "misses", "hit_rate_pct", "ttl_ms", "max_entries"];
+    check("MCG-0: GET /health 200 — 기존 필드(ok · ts · kv_last_error) 유지 · micro_cache 객체 · 9필드",
+      hRes.status === 200 && hj.ok === true && typeof hj.ts === "number" && "kv_last_error" in hj &&
+      hj.micro_cache && typeof hj.micro_cache === "object" && MCG_KEYS.every((k) => k in hj.micro_cache),
+      JSON.stringify(hj.micro_cache));
+    check("MCG-0: /health micro_cache = getMicroCacheStats() · total 0 → hit_rate_pct 0 · enabled true · ttl_ms 3000 · max_entries 8 · 저장소 호출 0",
+      JSON.stringify(hj.micro_cache) === JSON.stringify(hStats) && hj.micro_cache.hit_rate_pct === 0 &&
+      hj.micro_cache.enabled === true && hj.micro_cache.ttl_ms === 3000 && hj.micro_cache.max_entries === 8 &&
+      hj.micro_cache.size === hSizeBefore && kvGetsG === hKvBefore && getMicroCacheStats().size === hSizeBefore,
+      `${JSON.stringify(hj.micro_cache)} +kv=${kvGetsG - hKvBefore}`);
+
+    const MISS_G = /^hub-etag;desc="miss";dur=\d+$/;
+    const HIT_G = /^hub-etag;desc="hit";dur=\d+$/;
+    const FAST_G = /^hub-etag;desc="revalidated-fast";dur=\d+$/;
+    const varyG = (res) => (res.headers.get("vary") || "") === "Accept-Encoding";
+    const ccG = (res) => (res.headers.get("cache-control") || "") === "no-store";
+
+    // 2) /ai/glance — MISS → HIT → revalidated-fast 304
+    const kvPreG0 = kvGetsG, rlPreG0 = relayCallsG;
+    const g0 = await worker.fetch(new Request(base + "/ai/glance"), genv);
+    const g0Text = await g0.text();
+    const g0j = JSON.parse(g0Text);
+    const gTag = g0.headers.get("etag") || "";
+    const kvG0 = kvGetsG, rlG0 = relayCallsG;
+    check("MCG-1: GET /ai/glance 첫 요청 MISS — 200 · MISS · miss/dur · ETag W/\"<rev>\" · vary Accept-Encoding · Cache-Control no-store",
+      g0.status === 200 && g0.headers.get("x-cache-status") === "MISS" && MISS_G.test(g0.headers.get("server-timing") || "") &&
+      g0j.ok === true && /^W\/"[0-9a-f]{8,16}"$/.test(gTag) && gTag === `W/"${g0j.rev}"` && varyG(g0) && ccG(g0),
+      `${g0.status} ${g0.headers.get("x-cache-status")} ${g0.headers.get("server-timing")} ${gTag}`);
+    check("MCG-1: 첫 MISS 는 실제로 저장소를 읽는다(KV 읽기 · 릴레이 호출 > 0) · glance:default 사본 1건",
+      (kvG0 > kvPreG0 || rlG0 > rlPreG0) && getMicroCacheStats().size === 1,
+      `+kv=${kvG0 - kvPreG0} +relay=${rlG0 - rlPreG0} size=${getMicroCacheStats().size}`);
+
+    const g1 = await worker.fetch(new Request(base + "/ai/glance"), genv);
+    const g1Text = await g1.text();
+    check("MCG-1: 두 번째 GET /ai/glance → 200 HIT · hit/dur · 같은 ETag · 같은 본문 · 저장소 호출 0 · no-store",
+      g1.status === 200 && g1.headers.get("x-cache-status") === "HIT" && HIT_G.test(g1.headers.get("server-timing") || "") &&
+      g1.headers.get("etag") === gTag && g1Text === g0Text && kvGetsG === kvG0 && relayCallsG === rlG0 && varyG(g1) && ccG(g1),
+      `${g1.status} ${g1.headers.get("x-cache-status")} ${g1.headers.get("server-timing")} +kv=${kvGetsG - kvG0} +relay=${relayCallsG - rlG0}`);
+
+    const g304 = await worker.fetch(new Request(base + "/ai/glance", { headers: { "if-none-match": gTag } }), genv);
+    check("MCG-1: If-None-Match 일치 → 304 revalidated-fast · 0B · 같은 ETag · no-store · 저장소 호출 0",
+      g304.status === 304 && (await g304.text()) === "" && g304.headers.get("x-cache-status") === "REVALIDATED" &&
+      FAST_G.test(g304.headers.get("server-timing") || "") && g304.headers.get("etag") === gTag && ccG(g304) &&
+      kvGetsG === kvG0 && relayCallsG === rlG0,
+      `${g304.status} ${g304.headers.get("server-timing")} +kv=${kvGetsG - kvG0} +relay=${relayCallsG - rlG0}`);
+
+    // 3) /4ai/glance 별칭 — 같은 사본(hit) · -gzip 접미사 재검증도 fast 304 · CORS 노출 4종
+    const gA = await worker.fetch(new Request(base + "/4ai/glance"), genv);
+    check("MCG-2: /4ai/glance 별칭(warm) → 200 HIT · 같은 ETag · 같은 본문 · 저장소 호출 0 · 사본 1건 유지(별칭 공유)",
+      gA.status === 200 && gA.headers.get("x-cache-status") === "HIT" && gA.headers.get("etag") === gTag &&
+      (await gA.text()) === g0Text && kvGetsG === kvG0 && relayCallsG === rlG0 && getMicroCacheStats().size === 1,
+      `${gA.status} ${gA.headers.get("x-cache-status")} size=${getMicroCacheStats().size}`);
+    const gA304 = await worker.fetch(new Request(base + "/4ai/glance", { headers: { "if-none-match": gTag.replace(/"$/, '-gzip"') } }), genv);
+    check("MCG-2: /4ai/glance 별칭 + -gzip 접미사 → 304 revalidated-fast · 0B · CORS 노출 4종",
+      gA304.status === 304 && (await gA304.text()) === "" && gA304.headers.get("x-cache-status") === "REVALIDATED" &&
+      FAST_G.test(gA304.headers.get("server-timing") || "") && gA304.headers.get("access-control-allow-origin") === "*" &&
+      gA304.headers.get("access-control-expose-headers") === "traceparent, etag, server-timing, x-cache-status",
+      `${gA304.status} ${gA304.headers.get("server-timing")}`);
+
+    // 4) HEAD — 캐시 위에서 200(빈 본문 · HIT) / 304
+    const gH = await worker.fetch(new Request(base + "/ai/glance", { method: "HEAD" }), genv);
+    check("MCG-3: HEAD /ai/glance(warm) → 200 · 빈 본문 · HIT · 같은 ETag · vary · no-store · content-type json",
+      gH.status === 200 && (await gH.text()) === "" && gH.headers.get("x-cache-status") === "HIT" &&
+      HIT_G.test(gH.headers.get("server-timing") || "") && gH.headers.get("etag") === gTag && varyG(gH) && ccG(gH) &&
+      (gH.headers.get("content-type") || "").startsWith("application/json"),
+      `${gH.status} ${gH.headers.get("x-cache-status")}`);
+    const gH304 = await worker.fetch(new Request(base + "/ai/glance", { method: "HEAD", headers: { "if-none-match": gTag } }), genv);
+    check("MCG-3: HEAD /ai/glance If-None-Match(warm) → 304 · 빈 본문 · revalidated-fast · 같은 ETag",
+      gH304.status === 304 && (await gH304.text()) === "" && gH304.headers.get("x-cache-status") === "REVALIDATED" &&
+      FAST_G.test(gH304.headers.get("server-timing") || "") && gH304.headers.get("etag") === gTag,
+      `${gH304.status} ${gH304.headers.get("server-timing")}`);
+
+    // 5) ? 쿼리 변형 — 예전 경로 그대로(캐시 bypass · 통계 불변 · 사본 덮어쓰지 않음)
+    const stBeforeQ = getMicroCacheStats();
+    const gQ = await worker.fetch(new Request(base + "/ai/glance?x=1"), genv);
+    const gQj = await gQ.json();
+    const stAfterQ = getMicroCacheStats();
+    check("MCG-4: /ai/glance?x=1 은 캐시 bypass — 200 · miss/dur(예전 jsonEtag 경로) · 같은 rev · no-store · 통계·사본 불변",
+      gQ.status === 200 && MISS_G.test(gQ.headers.get("server-timing") || "") && gQ.headers.get("x-cache-status") === "MISS" &&
+      gQj.ok === true && gQj.rev === g0j.rev && gQ.headers.get("cache-control") === "no-store" &&
+      stAfterQ.hits === stBeforeQ.hits && stAfterQ.fast304 === stBeforeQ.fast304 && stAfterQ.misses === stBeforeQ.misses &&
+      stAfterQ.size === stBeforeQ.size,
+      `${gQ.status} ${gQ.headers.get("server-timing")} ${JSON.stringify(stBeforeQ)} -> ${JSON.stringify(stAfterQ)}`);
+
+    // 6) 판 쓰기(boardWrite) — glance 사본까지 즉시 무효화 → 다음 GET MISS · 새 판 · 새 rev
+    const wb = await worker.fetch(new Request(base + "/4ai/board", { method: "POST",
+      headers: { authorization: "Bearer agent-claude-1", "content-type": "application/json" },
+      body: JSON.stringify({ action: "add", title: "MCG 무효화 시험", owner: "pickle" }) }), genv);
+    check("MCG-5: POST /4ai/board 직후 glance 사본까지 비워진다(size 0)", wb.status === 200 && getMicroCacheStats().size === 0,
+      `${wb.status} size=${getMicroCacheStats().size}`);
+    const g2 = await worker.fetch(new Request(base + "/ai/glance"), genv);
+    const g2j = await g2.json();
+    const g2Tag = g2.headers.get("etag") || "";
+    check("MCG-5: 그다음 GET /ai/glance → MISS · 새 ETag · 새 rev · tasks.open 1 늘어남",
+      g2.status === 200 && g2.headers.get("x-cache-status") === "MISS" && g2j.ok === true && g2j.rev !== g0j.rev && g2Tag !== gTag &&
+      g2Tag === `W/"${g2j.rev}"` && g2j.tasks.open === g0j.tasks.open + 1,
+      `${g2.headers.get("x-cache-status")} open ${g0j.tasks.open}->${g2j.tasks.open} ${g0j.rev}->${g2j.rev}`);
+
+    // 7) 상태 쓰기(kvWrite) — glance 사본도 함께 버린다
+    const warm2 = await worker.fetch(new Request(base + "/ai/glance"), genv);
+    const warm2Hit = warm2.headers.get("x-cache-status");
+    const stW = await worker.fetch(new Request(base + "/4ai/state", { method: "POST",
+      headers: { authorization: "Bearer oracle-token-456", "content-type": "application/json" },
+      body: JSON.stringify({ round_id: "r-mcg-2", pipeline_at: new Date().toISOString(), pipeline: { progress: "2/4", current: "gemini", turns: [] },
+        hub: { build: "mcg999888777", in_sync: true, doctor: { level: "warn", codes: ["dep_stale"] },
+          quota: { claude_routine_runs: { used: 3, limit: 22, state: "green" } } } }) }), genv);
+    check("MCG-6: 상태 쓰기 직후 glance 사본 비워진다(size 0)",
+      stW.status === 200 && warm2Hit === "HIT" && getMicroCacheStats().size === 0,
+      `${stW.status} warm=${warm2Hit} size=${getMicroCacheStats().size}`);
+    const g3 = await worker.fetch(new Request(base + "/ai/glance"), genv);
+    const g3j = await g3.json();
+    check("MCG-6: 다음 GET /ai/glance → MISS · 새 상태 반영(level ok 아님 · 새 rev · 새 ETag)",
+      g3.status === 200 && g3.headers.get("x-cache-status") === "MISS" && g3j.ok === true && g3j.level !== "ok" &&
+      g3j.rev !== g2j.rev && g3.headers.get("etag") === `W/"${g3j.rev}"`,
+      `${g3.headers.get("x-cache-status")} level=${g3j.level} ${g2j.rev}->${g3j.rev}`);
+
+    // 8) hit_rate_pct 계산 — 통제된 3요청(MISS 1 · HIT 1 · fast304 1) → (1+1)/3 = 66.7
+    invalidateMicroCache();
+    resetMicroCacheStats();
+    const c0 = await worker.fetch(new Request(base + "/ai/glance"), genv);
+    const c1 = await worker.fetch(new Request(base + "/ai/glance"), genv);
+    const c2 = await worker.fetch(new Request(base + "/ai/glance", { headers: { "if-none-match": c1.headers.get("etag") } }), genv);
+    const stC = getMicroCacheStats();
+    const hRes2 = await worker.fetch(new Request(base + "/health"), genv);
+    const h2j = await hRes2.json();
+    check("MCG-7: 통제 3요청 MISS 1 · HIT 1 · fast304 1 → hit_rate_pct 66.7(수식 일치) · 사본 1건 · /health 에 같은 값",
+      c0.headers.get("x-cache-status") === "MISS" && c1.headers.get("x-cache-status") === "HIT" && c2.status === 304 &&
+      stC.hits === 1 && stC.fast304 === 1 && stC.misses === 1 && stC.size === 1 && stC.hit_rate_pct === 66.7 &&
+      Math.round(((stC.hits + stC.fast304) / (stC.hits + stC.fast304 + stC.misses)) * 1000) / 10 === stC.hit_rate_pct &&
+      hRes2.status === 200 && h2j.micro_cache && h2j.micro_cache.hit_rate_pct === 66.7 &&
+      h2j.micro_cache.hits === 1 && h2j.micro_cache.fast304 === 1 && h2j.micro_cache.misses === 1,
+      `${JSON.stringify(stC)} health=${JSON.stringify(h2j.micro_cache)}`);
+
+    // 9) 킬 스위치 · 비읽기 메서드는 캐시 우회(예전 동작 그대로)
+    invalidateMicroCache();
+    const offG = { ...genv, DISABLE_MICRO_CACHE: "1" };
+    const og1 = await worker.fetch(new Request(base + "/ai/glance"), offG);
+    const og2 = await worker.fetch(new Request(base + "/4ai/glance"), offG);
+    check("MCG-8: DISABLE_MICRO_CACHE=1 → glance 연속 두 번 모두 예전 경로(miss/MISS) · 사본 저장 안 함",
+      og1.status === 200 && og1.headers.get("x-cache-status") === "MISS" && MISS_G.test(og1.headers.get("server-timing") || "") &&
+      og2.headers.get("x-cache-status") === "MISS" && og2.headers.get("cache-control") === "no-store" &&
+      getMicroCacheStats().size === 0,
+      `${og1.headers.get("x-cache-status")}/${og2.headers.get("x-cache-status")} size=${getMicroCacheStats().size}`);
+    const pG = await worker.fetch(new Request(base + "/ai/glance", { method: "POST", headers: { "if-none-match": og1.headers.get("etag") } }), genv);
+    const pGText = await pG.text();
+    check("MCG-8: POST /ai/glance (캐시 켜짐 · If-None-Match 일치) → 304 아님 · 200 + 본문 · no-store · 사본 저장 0",
+      pG.status === 200 && pGText.length > 0 && JSON.parse(pGText).ok === true && pG.headers.get("cache-control") === "no-store" &&
+      getMicroCacheStats().size === 0,
+      `${pG.status} size=${getMicroCacheStats().size}`);
+  } finally {
+    setMicroCacheEnabled(false);
+    invalidateMicroCache();
+  }
+}
+
 // 11) 없는 경로
 r = await worker.fetch(new Request(base + "/nope"), env);
 check("404", r.status === 404);

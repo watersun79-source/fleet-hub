@@ -6140,8 +6140,8 @@ export function ifNoneMatchHit(request, etag) {
   return ifNoneMatchMatches(request, [etag]);
 }
 // 2027-01-01 (PR #110): 미리 계산한 ETag · JSON 문자열로 200/304 를 만든다(마이크로 캐시 MISS 경로와 공용).
-function etagJsonTextResponse(etag, jsonText, request, t0) {
-  const headers = withVaryAcceptEncoding({ etag, "cache-control": "private, no-cache" });
+function etagJsonTextResponse(etag, jsonText, request, t0, cacheControl) {
+  const headers = withVaryAcceptEncoding({ etag, "cache-control": cacheControl || "private, no-cache" });
   if (ifNoneMatchHit(request, etag)) return new Response(null, { status: 304, headers: { ...headers, ...etagStatusHeaders(304, t0) } });
   if (isHeadRequest(request)) return new Response(null, { status: 200,
     headers: { "content-type": "application/json; charset=utf-8", ...headers, ...etagStatusHeaders(200, t0) } });
@@ -6218,8 +6218,12 @@ export function setMicroCacheEnabled(on) {
 }
 export function invalidateMicroCache() { microCache.clear(); microCacheGen += 1; }
 export function getMicroCacheStats() {
+  // 2027-01-01 (PR #111): hit_rate_pct = (hits + fast304) / (hits + fast304 + misses) * 100, 소수 첫째 자리.
+  const total = microCacheHits + microCacheFast304 + microCacheMisses;
+  const hitRatePct = total > 0 ? Math.round(((microCacheHits + microCacheFast304) / total) * 1000) / 10 : 0;
   return { enabled: microCacheEnabled, size: microCache.size, gen: microCacheGen,
     hits: microCacheHits, fast304: microCacheFast304, misses: microCacheMisses,
+    hit_rate_pct: hitRatePct,
     ttl_ms: MICRO_CACHE_TTL_MS, max_entries: MICRO_CACHE_MAX_ENTRIES };
 }
 export function resetMicroCacheStats() { microCacheHits = 0; microCacheFast304 = 0; microCacheMisses = 0; }
@@ -6253,8 +6257,9 @@ function microCacheFastHeaders(desc, cacheStatus, t0) {
   const dur = Number.isFinite(t0) ? `;dur=${Math.max(0, Math.round(Date.now() - t0))}` : "";
   return { "server-timing": `hub-etag;desc="${desc}"${dur}`, "x-cache-status": cacheStatus };
 }
-function microCacheResponse(entry, request, t0) {
-  const headers = withVaryAcceptEncoding({ etag: entry.etag, "cache-control": "private, no-cache" });
+function microCacheResponse(entry, request, t0, cacheControl) {
+  // cacheControl — 기본은 brief · board 규약(private, no-cache). glance 는 기존 no-store 를 그대로 넘긴다(PR #111).
+  const headers = withVaryAcceptEncoding({ etag: entry.etag, "cache-control": cacheControl || "private, no-cache" });
   if (ifNoneMatchHit(request, entry.etag)) {
     microCacheFast304 += 1;
     return new Response(null, { status: 304, headers: { ...headers, ...microCacheFastHeaders("revalidated-fast", "REVALIDATED", t0) } });
@@ -6294,6 +6299,26 @@ async function boardCachedResponse(request, env, t0) {
   const jsonText = JSON.stringify(b);
   if (allowed) microCacheStore(env, key, etag, jsonText, gen);
   return etagJsonTextResponse(etag, jsonText, request, t0);
+}
+// 2027-01-01 (PR #111): /4ai/glance(+ /ai/glance 별칭) 도 같은 3s 사본을 탄다 — canonical 키 glance:default 하나.
+//  · glance 의 ETag 는 예전 jsonEtag 그대로 `W/"<rev>"` · Cache-Control 도 예전 `no-store` 유지(응답 모양 불변).
+//  · GET · HEAD 만(비읽기 메서드는 예전 jsonEtag 경로 그대로 200 · 본문 · no-store) · TTL · 킬 스위치 · 세대 무효화 공용.
+//  · kvWrite · boardWrite 가 부르는 invalidateMicroCache() 가 이 사본까지 함께 버린다.
+async function glanceCachedResponse(request, env, t0) {
+  const key = "glance:default";
+  const allowed = microCacheAllowed(env, request);
+  if (allowed) {
+    const hit = microCacheLookup(env, key, Date.now());
+    if (hit) return microCacheResponse(hit, request, t0, "no-store");
+    microCacheMisses += 1;
+  }
+  const gen = microCacheGen;
+  const g = await buildGlance(env);
+  if (!allowed) return jsonEtag(g, request, g.rev, t0);   // 캐시를 못 타는 요청은 예전 경로와 100% 같다
+  const etag = `W/"${g.rev}"`;
+  const jsonText = JSON.stringify(g);
+  microCacheStore(env, key, etag, jsonText, gen);
+  return etagJsonTextResponse(etag, jsonText, request, t0, "no-store");
 }
 
 // ── T29 실시간 푸시(SSE) — 쓰기가 있으면 폴링을 기다리지 않고 그 자리에서 밀어 준다 ──────────────
@@ -9878,7 +9903,8 @@ async function route(request, env, ctx, traceparent) {
     else if (path.startsWith("/ai/")) path = "/4ai/" + path.slice(4);
 
     if (path === "/") return text("pickle-fleet-hub ok\n");
-    if (path === "/health") return json({ ok: true, ts: nowSec(), kv_last_error: lastKvError });
+    // 2027-01-01 (PR #111): micro_cache 관측 — 인메모리 사본 통계(쓰기 0 · 타이머 0 · 기존 필드 그대로).
+    if (path === "/health") return json({ ok: true, ts: nowSec(), kv_last_error: lastKvError, micro_cache: getMicroCacheStats() });
     if (path === "/status") return json(await buildStatus(env));
     if (path === "/4ai/brief") {
       // 2027-01-01 (PR #108): Server-Timing dur 측정 시작점 — 응답 생성까지의 실제 ms.
@@ -9893,6 +9919,9 @@ async function route(request, env, ctx, traceparent) {
     }
     if (path === "/4ai/glance") {
       const t0 = Date.now();
+      // 2027-01-01 (PR #111): canonical(쿼리 없음) GET·HEAD 은 3s isolate 사본 — 반복 읽기·재검증 즉답.
+      //   `?` 쿼리 변형은 예전 경로 그대로(캐시 bypass).
+      if (url.search.length <= 1) return glanceCachedResponse(request, env, t0);
       const g = await buildGlance(env);
       return jsonEtag(g, request, g.rev, t0);
     }

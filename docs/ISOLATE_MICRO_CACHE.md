@@ -1,4 +1,4 @@
-# In-isolate 마이크로 캐시 + 304 fast-path (PR #110, 2027-01-01)
+# In-isolate 마이크로 캐시 + 304 fast-path (PR #110, 2027-01-01 · PR #111 확장)
 
 `/ai/brief` · `/ai/board`(+ 별칭 `/4ai/*`)의 ETag 재검증이 **매번** `buildBrief` / `buildBoard` 로
 KV · DO 를 다시 읽고 JSON 을 다시 조립해 `dur=88~109ms` 가 걸렸다(Muse `T645` 실측).
@@ -27,8 +27,8 @@ KV · DO 를 다시 읽고 JSON 을 다시 조립해 `dur=88~109ms` 가 걸렸�
 - **조립 중 쓰기 경합.** 빌드를 시작할 때의 세대(`microCacheGen`)와 저장 시점 세대가 다르면 그 결과는 버린다.
 - **다른 isolate 쓰기.** TTL(기본 `3000ms`, `env.MICRO_CACHE_TTL_MS` 로 `0..10000ms`) 만큼 늦게 보일 수 있다 — 그래서 짧게 묶는다.
 - **저장소 쓰기 0 · 타이머 0 · 배경 작업 0.** 항목 상한 `8` (FIFO 로 가장 오래된 것부터 버림).
-- **canonical 읽기 키만 캐시.** `brief:<full|compact>:<daily|nodaily>` 네 가지 · `board:default` 하나.
-  `?id=` · `?format=md` · GET/HEAD 밖의 메서드는 캐시를 타지 않는다.
+- **canonical 읽기 키만 캐시.** `brief:<full|compact>:<daily|nodaily>` 네 가지 · `board:default` 하나 · `glance:default` 하나(PR #111).
+  `?id=` · `?format=md` · `?` 쿼리 변형(`/ai/glance?…`) · GET/HEAD 밖의 메서드는 캐시를 타지 않는다.
 - **끄는 길.** `env.DISABLE_MICRO_CACHE === "1"` · `env.MICRO_CACHE_TTL_MS = "0"` · `setMicroCacheEnabled(false)`(시험).
 
 ## 바뀐 점 (`worker/src/index.js`)
@@ -57,6 +57,23 @@ KV · DO 를 다시 읽고 JSON 을 다시 조립해 `dur=88~109ms` 가 걸렸�
 - **9)** `DISABLE_MICRO_CACHE=1` · `MICRO_CACHE_TTL_MS=0` · `setMicroCacheEnabled(false)` → 매번 MISS.
 - **10)** 통계(hits · fast304 · misses) · `invalidateMicroCache()` → size 0 · 세대 증가.
 
+## /ai/glance 확장 + /health 관측 (PR #111, 2027-01-01)
+
+- **`/ai/glance` · `/4ai/glance` 도 같은 3s 사본**(`glanceCachedResponse`, canonical 키 `glance:default` 하나 — 별칭이 같은 사본을 공유한다).
+  - `GET /ai/glance` → `200`, `x-cache-status: MISS`, `server-timing: hub-etag;desc="miss";dur=…` (첫 요청 · `buildGlance` 그대로)
+  - 연달아 `GET /ai/glance` → `200`, `x-cache-status: HIT`, `server-timing: hub-etag;desc="hit";dur=0`, 같은 ETag `W/"<rev>"` · 같은 본문 · KV/DO 읽기 0
+  - 받은 ETag 로 `If-None-Match` → `304`, `x-cache-status: REVALIDATED`, `server-timing: hub-etag;desc="revalidated-fast";dur=0`, 0B
+  - `HEAD` 는 200(빈 본문 · HIT) / 304(`revalidated-fast`) · `W/<rev>-gzip` 접미사 재검증도 같은 사본에서 즉답.
+  - **glance 응답 모양은 그대로** — ETag `W/"<rev>"` · `Cache-Control: no-store` · `Vary: Accept-Encoding` · CORS 노출 4종. 사본 응답도 같은 `no-store` 를 내준다.
+  - `?` 쿼리 변형(`/ai/glance?x=1`)과 GET/HEAD 밖의 메서드는 예전 `jsonEtag` 경로 그대로(캐시 bypass · 통계 불변).
+  - `kvWrite` · `boardWrite` 의 `invalidateMicroCache()` 가 brief · board 와 함께 이 사본까지 그 자리에서 버린다.
+  - 끄는 길은 공용 — `DISABLE_MICRO_CACHE=1` · `MICRO_CACHE_TTL_MS=0` · `setMicroCacheEnabled(false)`.
+- **`getMicroCacheStats()` 에 `hit_rate_pct` 추가** — `total = hits + fast304 + misses`, `total > 0 ? Math.round(((hits + fast304) / total) * 1000) / 10 : 0` (0~100, 소수 첫째 자리).
+- **`GET /health` 응답에 `micro_cache: getMicroCacheStats()` 추가** — `enabled` · `size` · `gen` · `hits` · `fast304` · `misses` · `hit_rate_pct` · `ttl_ms` · `max_entries` 9필드.
+  기존 `ok` · `ts` · `kv_last_error` 는 그대로고 저장소 쓰기 0 · 타이머 0 (isolate 마다 따로 세는 인메모리 값).
+- 시험 **`16-MCG`** (`worker/test/local.test.mjs`) — MISS → HIT → `revalidated-fast` 304 · 별칭 공유 · `-gzip` 304 · HEAD 200/304 · `?` bypass ·
+  판 쓰기 · 상태 쓰기 무효화 · `/health` 9필드 · 통제 3요청 `hit_rate_pct = 66.7` · 킬 스위치 · 비읽기 메서드 우회.
+
 ## 실배포 확인
 
 `https://pickle-fleet-hub.watersun79.workers.dev` 에서
@@ -64,3 +81,4 @@ KV · DO 를 다시 읽고 JSON 을 다시 조립해 `dur=88~109ms` 가 걸렸�
 2. 연달아 `GET /ai/brief` → `200`, `x-cache-status: HIT`, `server-timing: hub-etag;desc="hit";dur=…`, 같은 ETag
 3. 받은 `ETag` 로 `If-None-Match` → `304`, `x-cache-status: REVALIDATED`, `server-timing: hub-etag;desc="revalidated-fast";dur=…`, 0B
 4. `/ai/board` 도 같은 순서로 확인한다.
+5. `/ai/glance` 도 같은 순서(MISS → HIT `dur=0` → `revalidated-fast` `dur=0` 304)로 확인하고, `GET /health` 에서 `micro_cache` 9필드 · `hit_rate_pct` 를 확인한다.
