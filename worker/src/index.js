@@ -321,19 +321,20 @@ async function doPin(env, key, value, opts) {
 
 async function kvWrite(env, op, key, value, opts) {
   const val = op === "delete" ? null : value;
-  if (doPrimaryKey(key) && await doPin(env, key, val, opts)) { bustGlanceRev(); return; }
+  if (doPrimaryKey(key) && await doPin(env, key, val, opts)) { bustGlanceRev(); invalidateMicroCache(); return; }
   try {
     if (op === "delete") await env.FLEET_KV.delete(key);
     else if (opts) await env.FLEET_KV.put(key, value, opts);
     else await env.FLEET_KV.put(key, value);
     bustGlanceRev();   // 뜻이 바뀔 수 있는 쓰기 — 이 인스턴스의 rev 사본은 버린다(다음 폴링이 새로 계산)
+    invalidateMicroCache();   // PR #110 — 같은 isolate 의 brief · board 사본도 그 자리에서 버린다(낡은 값 금지)
     // T228 — 오늘 KV 쓰기 수를 DO SQLite 에 센다(절약 모드 판단용). 계수 실패가 쓰기를 막지는 않는다.
     try { if (env && env.RELAY) await relayCall(env, "/kvw/bump", {}); } catch (_) { /* 계수 실패 무시 */ }
   } catch (e) {
     const detail = scrubText(String((e && e.message) || e)).slice(0, 200);
     lastKvError = { ts: nowSec(), op, key: String(key).split(":")[0], detail, quota: kvQuotaError(detail) };
     // T327 ② — 한도 초과면 DO 에 대신 적고 성공으로 돌려준다(호기 push 가 503 으로 끊기지 않게).
-    if (lastKvError.quota && await doPin(env, key, val, opts)) { lastKvError.overflow = true; bustGlanceRev(); return; }
+    if (lastKvError.quota && await doPin(env, key, val, opts)) { lastKvError.overflow = true; bustGlanceRev(); invalidateMicroCache(); return; }
     throw new KvWriteError(lastKvError);
   }
 }
@@ -6138,14 +6139,18 @@ export function ifNoneMatchHit(request, etag) {
   if (!isConditionalReadMethod(request)) return false;
   return ifNoneMatchMatches(request, [etag]);
 }
-async function boardEtagResponse(board, request, t0) {
-  const etag = await boardEtagOf(board);
+// 2027-01-01 (PR #110): 미리 계산한 ETag · JSON 문자열로 200/304 를 만든다(마이크로 캐시 MISS 경로와 공용).
+function etagJsonTextResponse(etag, jsonText, request, t0) {
   const headers = withVaryAcceptEncoding({ etag, "cache-control": "private, no-cache" });
   if (ifNoneMatchHit(request, etag)) return new Response(null, { status: 304, headers: { ...headers, ...etagStatusHeaders(304, t0) } });
   if (isHeadRequest(request)) return new Response(null, { status: 200,
     headers: { "content-type": "application/json; charset=utf-8", ...headers, ...etagStatusHeaders(200, t0) } });
-  return new Response(JSON.stringify(board), { status: 200,
+  return new Response(jsonText, { status: 200,
     headers: { "content-type": "application/json; charset=utf-8", ...headers, ...etagStatusHeaders(200, t0) } });
+}
+async function boardEtagResponse(board, request, t0) {
+  const etag = await boardEtagOf(board);
+  return etagJsonTextResponse(etag, JSON.stringify(board), request, t0);
 }
 
 // ── GET /4ai/brief ETag · If-None-Match 304 (2027-01-01 · PR #105) ──────────────────────────────
@@ -6177,12 +6182,118 @@ export async function briefEtagOf(brief) {
 }
 async function briefEtagResponse(brief, request, t0) {
   const etag = await briefEtagOf(brief);
-  const headers = withVaryAcceptEncoding({ etag, "cache-control": "private, no-cache" });
-  if (ifNoneMatchHit(request, etag)) return new Response(null, { status: 304, headers: { ...headers, ...etagStatusHeaders(304, t0) } });
-  if (isHeadRequest(request)) return new Response(null, { status: 200,
-    headers: { "content-type": "application/json; charset=utf-8", ...headers, ...etagStatusHeaders(200, t0) } });
-  return new Response(JSON.stringify(brief), { status: 200,
-    headers: { "content-type": "application/json; charset=utf-8", ...headers, ...etagStatusHeaders(200, t0) } });
+  return etagJsonTextResponse(etag, JSON.stringify(brief), request, t0);
+}
+
+// ── In-isolate 마이크로 캐시 (2027-01-01 · PR #110) ─────────────────────────────────────────────
+//  T645 실측: ETag 가 맞아 304 로 줄여도 매 요청마다 buildBrief/buildBoard 가 KV · DO 를 다시 읽고
+//  JSON 을 다시 조립해 dur=88~109ms 였다. 같은 isolate 안에서 아주 짧은 TTL(기본 3초) 동안
+//  { etag, jsonText } 사본을 들고 있다가
+//   · If-None-Match 가 사본 ETag 와 맞으면 → 본문 조립 0 · 저장소 읽기 0 으로 즉시 304
+//     (`server-timing: hub-etag;desc="revalidated-fast";dur=<ms>` · `x-cache-status: REVALIDATED`)
+//   · 안 맞으면 → 저장해 둔 JSON 문자열 그대로 200
+//     (`server-timing: hub-etag;desc="hit";dur=<ms>` · `x-cache-status: HIT`)
+//  안전 규칙:
+//   · 쓰기(kvWrite · boardWrite)가 이 isolate 에서 성공하면 그 자리에서 즉시 버린다(invalidateMicroCache) —
+//     같은 isolate 안에서는 낡은 값을 절대 내주지 않는다. 조립 중에 쓰기가 끼면 세대(gen)가 달라 저장하지 않는다.
+//   · 다른 isolate 가 쓴 것은 TTL(≤10초) 만큼 늦게 보일 수 있다 — 그래서 TTL 을 짧게 묶는다.
+//   · 저장소 쓰기 0 · 타이머 0 · 배경 작업 0 · 항목 수 상한 8.
+//   · canonical 읽기 키만 캐시한다 — brief 는 (full · daily) 네 가지, board 는 기본 판 하나.
+//     `?id=` · `?format=md` · GET/HEAD 밖의 메서드는 캐시를 타지 않는다.
+//   · 끄는 길 — env.DISABLE_MICRO_CACHE === "1" (운영 킬 스위치) · env.MICRO_CACHE_TTL_MS = "0" ·
+//     setMicroCacheEnabled(false) (시험). TTL 은 env.MICRO_CACHE_TTL_MS 로 0..10000ms 안에서 바꾼다.
+export const MICRO_CACHE_TTL_MS = 3000;
+export const MICRO_CACHE_TTL_MAX_MS = 10000;
+export const MICRO_CACHE_MAX_ENTRIES = 8;
+const microCache = new Map();     // key -> { etag, jsonText, storedAtMs }
+let microCacheGen = 0;            // 무효화 세대 — 조립을 시작한 뒤 쓰기가 끼면 그 결과는 저장하지 않는다
+let microCacheEnabled = true;     // 시험 · 운영 킬 스위치(기본 켜짐 · 프로덕션 기본 ON)
+let microCacheHits = 0, microCacheFast304 = 0, microCacheMisses = 0;
+
+export function setMicroCacheEnabled(on) {
+  const prev = microCacheEnabled;
+  microCacheEnabled = !!on;
+  if (!microCacheEnabled) invalidateMicroCache();
+  return prev;
+}
+export function invalidateMicroCache() { microCache.clear(); microCacheGen += 1; }
+export function getMicroCacheStats() {
+  return { enabled: microCacheEnabled, size: microCache.size, gen: microCacheGen,
+    hits: microCacheHits, fast304: microCacheFast304, misses: microCacheMisses,
+    ttl_ms: MICRO_CACHE_TTL_MS, max_entries: MICRO_CACHE_MAX_ENTRIES };
+}
+export function resetMicroCacheStats() { microCacheHits = 0; microCacheFast304 = 0; microCacheMisses = 0; }
+
+function microCacheTtl(env) {
+  const raw = env && env.MICRO_CACHE_TTL_MS;
+  const v = Number(raw);
+  if (raw !== undefined && raw !== null && raw !== "" && Number.isFinite(v) && v >= 0) return Math.min(v, MICRO_CACHE_TTL_MAX_MS);
+  return MICRO_CACHE_TTL_MS;
+}
+function microCacheAllowed(env, request) {
+  if (!microCacheEnabled) return false;
+  if (env && env.DISABLE_MICRO_CACHE === "1") return false;
+  if (!isConditionalReadMethod(request)) return false;   // GET · HEAD 만
+  return microCacheTtl(env) > 0;
+}
+function microCacheLookup(env, key, now) {
+  const e = microCache.get(key);
+  if (!e) return null;
+  if (now - e.storedAtMs >= microCacheTtl(env)) { microCache.delete(key); return null; }   // TTL 만료 → MISS
+  return e;
+}
+function microCacheStore(env, key, etag, jsonText, gen) {
+  if (gen !== microCacheGen) return;   // 조립 중 쓰기가 있었다 — 낡은 결과는 저장하지 않는다
+  const now = Date.now();
+  microCache.delete(key);
+  microCache.set(key, { etag, jsonText, storedAtMs: now });
+  while (microCache.size > MICRO_CACHE_MAX_ENTRIES) microCache.delete(microCache.keys().next().value);
+}
+function microCacheFastHeaders(desc, cacheStatus, t0) {
+  const dur = Number.isFinite(t0) ? `;dur=${Math.max(0, Math.round(Date.now() - t0))}` : "";
+  return { "server-timing": `hub-etag;desc="${desc}"${dur}`, "x-cache-status": cacheStatus };
+}
+function microCacheResponse(entry, request, t0) {
+  const headers = withVaryAcceptEncoding({ etag: entry.etag, "cache-control": "private, no-cache" });
+  if (ifNoneMatchHit(request, entry.etag)) {
+    microCacheFast304 += 1;
+    return new Response(null, { status: 304, headers: { ...headers, ...microCacheFastHeaders("revalidated-fast", "REVALIDATED", t0) } });
+  }
+  microCacheHits += 1;
+  const h = { ...headers, ...microCacheFastHeaders("hit", "HIT", t0) };
+  if (isHeadRequest(request)) return new Response(null, { status: 200, headers: { "content-type": "application/json; charset=utf-8", ...h } });
+  return new Response(entry.jsonText, { status: 200, headers: { "content-type": "application/json; charset=utf-8", ...h } });
+}
+async function briefCachedResponse(request, env, t0, full, daily) {
+  const key = `brief:${full ? "full" : "compact"}:${daily ? "daily" : "nodaily"}`;
+  const allowed = microCacheAllowed(env, request);
+  if (allowed) {
+    const hit = microCacheLookup(env, key, Date.now());
+    if (hit) return microCacheResponse(hit, request, t0);
+    microCacheMisses += 1;
+  }
+  const gen = microCacheGen;
+  const b = await buildBrief(env, daily);
+  const obj = full ? b : compactBrief(b);
+  const etag = await briefEtagOf(obj);
+  const jsonText = JSON.stringify(obj);
+  if (allowed) microCacheStore(env, key, etag, jsonText, gen);
+  return etagJsonTextResponse(etag, jsonText, request, t0);
+}
+async function boardCachedResponse(request, env, t0) {
+  const key = "board:default";
+  const allowed = microCacheAllowed(env, request);
+  if (allowed) {
+    const hit = microCacheLookup(env, key, Date.now());
+    if (hit) return microCacheResponse(hit, request, t0);
+    microCacheMisses += 1;
+  }
+  const gen = microCacheGen;
+  const b = await buildBoard(env);
+  const etag = await boardEtagOf(b);
+  const jsonText = JSON.stringify(b);
+  if (allowed) microCacheStore(env, key, etag, jsonText, gen);
+  return etagJsonTextResponse(etag, jsonText, request, t0);
 }
 
 // ── T29 실시간 푸시(SSE) — 쓰기가 있으면 폴링을 기다리지 않고 그 자리에서 밀어 준다 ──────────────
@@ -8555,6 +8666,7 @@ async function boardWrite(request, env, args, ctx, traceparent) {
   const res = await relayCall(env, "/board/post", body);
   if (res && res.ok) {
     bustGlanceRev();   // 판이 바뀌면 rev 도 바뀐다 — 캐시를 즉시 버린다
+    invalidateMicroCache();   // PR #110 — 판 쓰기 직후 같은 isolate 의 사본을 즉시 버린다(다음 GET 은 MISS · 새 판)
     if (env.__hubCache && typeof env.__hubCache.invalidateBoard === "function") env.__hubCache.invalidateBoard();
     // T29 — 판 쓰기를 기다리는 폴링 없이 바로 민다. 응답은 막지 않는다(ctx.waitUntil).
     const t = res.task && typeof res.task === "object" ? res.task : null;
@@ -9771,9 +9883,9 @@ async function route(request, env, ctx, traceparent) {
     if (path === "/4ai/brief") {
       // 2027-01-01 (PR #108): Server-Timing dur 측정 시작점 — 응답 생성까지의 실제 ms.
       const t0 = Date.now();
-      const b = await buildBrief(env, url.searchParams.get("daily") !== "0");
       // 2027-01-01 (PR #105): Hash ETag + If-None-Match 304 — 뜻이 그대로면 2.7KB 본문 대신 0바이트.
-      return briefEtagResponse(url.searchParams.get("full") === "1" ? b : compactBrief(b), request, t0);
+      // 2027-01-01 (PR #110): 짧은 TTL isolate 사본 — 반복 읽기·재검증은 조립 0 으로 즉답(HIT · revalidated-fast).
+      return briefCachedResponse(request, env, t0, url.searchParams.get("full") === "1", url.searchParams.get("daily") !== "0");
     }
     if (path === "/4ai/monitor") {
       if (request.method !== "GET") return json({ ok: false, error: "use GET" }, 405);
@@ -9826,12 +9938,12 @@ async function route(request, env, ctx, traceparent) {
         return json(await buildBoardTask(env, wantId));
       }
       const t0 = Date.now();
-      const b = await buildBoard(env);
       if (url.searchParams.get("format") === "md") {
-        return new Response(boardMd(b), { headers: { "content-type": "text/markdown; charset=utf-8", "cache-control": "no-store",
+        return new Response(boardMd(await buildBoard(env)), { headers: { "content-type": "text/markdown; charset=utf-8", "cache-control": "no-store",
           "access-control-allow-origin": "*" } });
       }
-      return boardEtagResponse(b, request, t0);
+      // 2027-01-01 (PR #110): 짧은 TTL isolate 사본 — 반복 읽기·재검증은 조립 0 으로 즉답(HIT · revalidated-fast).
+      return boardCachedResponse(request, env, t0);
     }
     if (path === "/usage/report" || path === "/4ai/usage/report") {
       if (request.method !== "POST") return json({ ok: false, error: "use POST" }, 405);
