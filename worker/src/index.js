@@ -5947,9 +5947,8 @@ async function glanceRev(g) {
 }
 
 function etagMatches(request, etag, rev) {
-  const inm = request && request.headers ? request.headers.get("if-none-match") : null;
-  if (!inm) return false;
-  return inm.split(",").map((s) => s.trim()).some((s) => s === "*" || s === etag || s === `"${rev}"` || s === rev);
+  // 2027-01-01 (PR #107): If-None-Match 판정을 공용 정규화(따옴표 목록 파싱 · W/ · 압축 접미사)로 통일.
+  return ifNoneMatchMatches(request, [etag, `"${rev}"`, rev]);
 }
 
 // ── rev 캐시 — 10초 · 5초 폴링이 매번 KV · DO 를 다시 읽고 SHA-256 을 다시 뜨지 않게(T36 실측 평균 325ms → 즉답) ──
@@ -6038,12 +6037,50 @@ export async function boardEtagOf(board) {
   const d = await crypto.subtle.digest("SHA-256", bytes);
   return '"' + [...new Uint8Array(d)].slice(0, 10).map((b) => b.toString(16).padStart(2, "0")).join("") + '"';
 }
-function ifNoneMatchHit(request, etag) {
+// ── If-None-Match 정규화 (2027-01-01 · PR #107) ────────────────────────────────────────────────
+//  Cloudflare 가 압축한 응답의 ETag 를 클라이언트가 그대로 되돌려 보내면 `W/"<hash>-gzip"` · `-br` · `-deflate` · `-zstd`
+//  처럼 압축 접미사가 붙는다. 예전 문자열 비교(`inm.split(",")` · W/ 만 제거)는 원본 `"<hash>"` 와 안 맞아
+//  `/ai/board` · `/ai/brief` 의 304 가 조용히 200 으로 떨어졌다(대역폭 · 요금 낭비).
+//  RFC 9110 13.1.2 — If-None-Match = "*" / #entity-tag. entity-tag = [ weak ] DQUOTE *etagc DQUOTE 이고
+//  따옴표 안의 쉼표는 목록 구분자가 아니다. 그래서 따옴표 밖의 쉼표로만 나눈다.
+//  정규화(후보 · 대상 양쪽): 앞의 W/ 제거 → 바깥 큰따옴표 벗김 → 끝의 압축 접미사 -(gzip|br|deflate|zstd) 제거(대소문자 무시).
+//  `*` 는 무엇과도 맞는다. 기존 호출자의 200/304 뜻은 그대로고 맞춤만 더 넓어진다(하위 호환 100%).
+const CF_ETAG_SUFFIX_RE = /-(?:gzip|br|deflate|zstd)$/i;
+function splitEntityTags(inm) {
+  const out = [];
+  const s = String(inm || "");
+  let cur = "", inQuotes = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '"') { inQuotes = !inQuotes; cur += ch; continue; }
+    if (ch === "," && !inQuotes) { out.push(cur); cur = ""; continue; }
+    cur += ch;
+  }
+  out.push(cur);
+  return out.map((t) => t.trim()).filter((t) => t !== "");
+}
+function normalizeEntityTag(raw) {
+  let s = String(raw == null ? "" : raw).trim();
+  if (!s) return "";
+  if (s === "*") return "*";
+  if (s.startsWith("W/")) s = s.slice(2).trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) s = s.slice(1, -1);
+  s = s.replace(CF_ETAG_SUFFIX_RE, "");
+  return s;
+}
+function ifNoneMatchMatches(request, targets) {
   const inm = request && request.headers ? request.headers.get("if-none-match") : null;
   if (!inm) return false;
-  const norm = (s) => String(s || "").trim().replace(/^W\//, "");
-  const mine = norm(etag);
-  return inm.split(",").map(norm).some((s) => s === "*" || s === mine);
+  const mine = (targets || []).map(normalizeEntityTag).filter((t) => t && t !== "*");
+  if (!mine.length) return false;
+  return splitEntityTags(inm).some((raw) => {
+    if (raw === "*") return true;                      // RFC 9110 13.1.2 — 와일드카드
+    const c = normalizeEntityTag(raw);
+    return c !== "" && c !== "*" && mine.includes(c);
+  });
+}
+export function ifNoneMatchHit(request, etag) {
+  return ifNoneMatchMatches(request, [etag]);
 }
 async function boardEtagResponse(board, request) {
   const etag = await boardEtagOf(board);
