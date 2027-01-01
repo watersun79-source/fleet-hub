@@ -10,7 +10,14 @@ import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelo
   tokenBucketTake, EVENTS_RATE_PER_SEC, EVENTS_RATE_BURST, EVENTS_RECENT_TTL_MS,
   createDurableNonceStore, DURABLE_NONCE_MAX, DURABLE_NONCE_KEY,
   MAX_WS_TOPICS, normalizeWsTopic, parseWsTopics, wsTopicsFromQuery, topicMatches, eventKindOf, socketTopicsAllow,
-  ifNoneMatchHit, etagStatusHeaders, mergeVary, withVaryAcceptEncoding, VARY_ACCEPT_ENCODING } from "../src/index.js";
+  ifNoneMatchHit, etagStatusHeaders, mergeVary, withVaryAcceptEncoding, VARY_ACCEPT_ENCODING,
+  setMicroCacheEnabled, invalidateMicroCache, getMicroCacheStats, resetMicroCacheStats,
+  MICRO_CACHE_TTL_MS, MICRO_CACHE_TTL_MAX_MS, MICRO_CACHE_MAX_ENTRIES } from "../src/index.js";
+
+// 2027-01-01 (PR #110): isolate 마이크로 캐시는 프로덕션 기본 켜짐이다. 기존 시험들은 KV 를 직접
+// 바꿔 즉시 반영을 기대하거나, 연속 호출에서 매번 MISS/REVALIDATED 를 확인하므로 여기서는 끄고
+// 16-IMC 블록에서만 켠다(그 블록이 캐시 경로를 집중 검증한다).
+setMicroCacheEnabled(false);
 
 function makeKV() {
   const m = new Map();
@@ -8878,6 +8885,225 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   const ngr = await worker.fetch(new Request(base + "/4ai/glance/rev", { method: "DELETE", headers: { "if-none-match": rgrTag } }), renv);
   check("RVE-C: DELETE /4ai/glance/rev (If-None-Match 일치) → 304 아님 · 200 + 본문 · vary",
     ngr.status === 200 && (await ngr.text()).length > 0 && varyOk(ngr) && ngr.headers.get("etag") === rgrTag);
+}
+
+// 16-IMC) 2027-01-01 (PR #110) — In-isolate 짧은 TTL 마이크로 캐시 + 304 fast-path
+//   T645: 304 재검증도 매번 KV · DO 재읽기 + JSON 재조립으로 dur=88~109ms.
+//   ① MISS → HIT(조립 0 · 저장소 호출 0) ② If-None-Match → revalidated-fast 304 · 0B · 저장소 호출 0
+//   ③ HEAD 200/304 · ④ 판 쓰기(POST /4ai/board) 즉시 무효화 → 다음 GET MISS · 새 판
+//   ⑤ 상태 쓰기(kvPut) 도 brief 사본을 버린다 · ⑥ TTL 만료 → MISS · ⑦ 킬 스위치(DISABLE_MICRO_CACHE · TTL 0)
+//   ⑧ 별칭 /4ai/* · full/daily 키 분리 · 헤더(vary · cache-control · etag · CORS) 보존 · 항목 상한
+{
+  const stI = (() => {
+    const m = new Map();
+    return { _m: m, storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+      async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); },
+      async list(opts) { const p = (opts && opts.prefix) || ""; return new Map([...m].filter(([k]) => String(k).startsWith(p))); } },
+      getWebSockets() { return []; }, setWebSocketAutoResponse() {} };
+  })();
+  const relayI = new BrowserRelay(stI, {});
+  const mkv = makeKV();
+  let kvGets = 0, relayCalls = 0;
+  const mkvGet = mkv.get.bind(mkv);
+  mkv.get = async (k) => { kvGets += 1; return mkvGet(k); };
+  const menv = { FLEET_KV: mkv, HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456",
+    FOURAI_TOKEN_CLAUDE: "agent-claude-1", FOURAI_TOKEN_PICKLE: "agent-pickle-1", RENDER_URL: "",
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => { relayCalls += 1; return relayI.fetch(new Request(i, init)); } }) } };
+
+  setMicroCacheEnabled(true);
+  resetMicroCacheStats();
+  try {
+    // 0) 상수 · 스위치
+    check("IMC-0: 기본값 — TTL 3000ms · 상한 10000ms · 항목 8 · 켜짐", MICRO_CACHE_TTL_MS === 3000 && MICRO_CACHE_TTL_MAX_MS === 10000 &&
+      MICRO_CACHE_MAX_ENTRIES === 8 && getMicroCacheStats().enabled === true, JSON.stringify(getMicroCacheStats()));
+    check("IMC-0: setMicroCacheEnabled 는 이전 값(켜짐)을 돌려준다", setMicroCacheEnabled(true) === true);
+
+    // 1) 준비 — 상태 게시 · 노드 push · 판 글 (쓰기 경로가 캐시를 스스로 비운다)
+    const seedState = await worker.fetch(new Request(base + "/4ai/state", { method: "POST",
+      headers: { authorization: "Bearer oracle-token-456", "content-type": "application/json" },
+      body: JSON.stringify({ round_id: "r-imc-1", pipeline_at: new Date().toISOString(), pipeline: { progress: "1/4", current: "claude", turns: [] },
+        hub: { build: "imp000111222", in_sync: true, doctor: { level: "ok", codes: [] },
+          quota: { claude_routine_runs: { used: 3, limit: 22, state: "green" } } } }) }), menv);
+    await worker.fetch(new Request(base + "/push", { method: "POST",
+      headers: { authorization: "Bearer test-token-123", "content-type": "application/json" },
+      body: JSON.stringify({ id: "h1", cpu_pct: 12.5, disk_pct: 40, tests_ok: true, head: "abcdef123456", workers_ok: true }) }), menv);
+    const seedBoard = await worker.fetch(new Request(base + "/ai/board", { method: "POST",
+      headers: { authorization: "Bearer agent-claude-1", "content-type": "application/json" },
+      body: JSON.stringify({ action: "add", title: "IMC 캐시 시험", owner: "pickle" }) }), menv);
+    check("IMC-1: 준비 — 상태 게시 200 · 판 글 200 · 시드 쓰기 뒤 캐시 비어 있음",
+      seedState.status === 200 && seedBoard.status === 200 && getMicroCacheStats().size === 0, `${seedState.status}/${seedBoard.status} size=${getMicroCacheStats().size}`);
+
+    const MISS_I = /^hub-etag;desc="miss";dur=\d+$/;
+    const HIT_I = /^hub-etag;desc="hit";dur=\d+$/;
+    const FAST_I = /^hub-etag;desc="revalidated-fast";dur=\d+$/;
+    const varyI = (res) => (res.headers.get("vary") || "") === "Accept-Encoding";
+    const ccI = (res) => (res.headers.get("cache-control") || "") === "private, no-cache";
+
+    // 2) brief — MISS → HIT → revalidated-fast 304 (저장소 호출 0)
+    const b0 = await worker.fetch(new Request(base + "/ai/brief"), menv);
+    const b0Text = await b0.text();
+    const bTag = b0.headers.get("etag") || "";
+    const g0 = kvGets, r0 = relayCalls;
+    check("IMC-2: GET /ai/brief 첫 요청 MISS — 200 · MISS · miss/dur · ETag(20hex) · vary · cache-control",
+      b0.status === 200 && b0.headers.get("x-cache-status") === "MISS" && MISS_I.test(b0.headers.get("server-timing") || "") &&
+      /^"[0-9a-f]{20}"$/.test(bTag) && varyI(b0) && ccI(b0) && JSON.parse(b0Text).ok === true,
+      `${b0.status} ${b0.headers.get("x-cache-status")} ${b0.headers.get("server-timing")}`);
+    check("IMC-2: 첫 MISS 는 실제로 저장소를 읽는다(읽기·릴레이 호출 > 0)", kvGets > 0 || relayCalls > 0, `${kvGets}/${relayCalls}`);
+
+    const b1 = await worker.fetch(new Request(base + "/ai/brief"), menv);
+    const b1Text = await b1.text();
+    check("IMC-2: 두 번째 GET /ai/brief → 200 HIT · hit/dur · 같은 ETag · 같은 본문 · 저장소 호출 0",
+      b1.status === 200 && b1.headers.get("x-cache-status") === "HIT" && HIT_I.test(b1.headers.get("server-timing") || "") &&
+      b1.headers.get("etag") === bTag && b1Text === b0Text && kvGets === g0 && relayCalls === r0 && varyI(b1) && ccI(b1),
+      `${b1.status} ${b1.headers.get("x-cache-status")} ${b1.headers.get("server-timing")} +kv=${kvGets - g0} +relay=${relayCalls - r0}`);
+
+    const b304 = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": bTag } }), menv);
+    const b304Text = await b304.text();
+    check("IMC-2: If-None-Match 일치 → 304 revalidated-fast · 0B · 같은 ETag · 도구 헤더 유지 · 저장소 호출 0",
+      b304.status === 304 && b304Text === "" && b304.headers.get("x-cache-status") === "REVALIDATED" &&
+      FAST_I.test(b304.headers.get("server-timing") || "") && b304.headers.get("etag") === bTag && varyI(b304) && ccI(b304) &&
+      kvGets === g0 && relayCalls === r0,
+      `${b304.status} ${b304.headers.get("server-timing")} +kv=${kvGets - g0} +relay=${relayCalls - r0}`);
+
+    const bAlias = await worker.fetch(new Request(base + "/4ai/brief", { headers: { "if-none-match": "W/" + bTag.replace(/"$/, '-gzip"') } }), menv);
+    check("IMC-2: /4ai/brief 별칭 + W/<etag>-gzip → 304 revalidated-fast · 0B · CORS 노출 4종",
+      bAlias.status === 304 && (await bAlias.text()) === "" && bAlias.headers.get("x-cache-status") === "REVALIDATED" &&
+      (bAlias.headers.get("server-timing") || "").includes("revalidated-fast") &&
+      bAlias.headers.get("access-control-allow-origin") === "*" &&
+      bAlias.headers.get("access-control-expose-headers") === "traceparent, etag, server-timing, x-cache-status",
+      `${bAlias.status} ${bAlias.headers.get("server-timing")}`);
+
+    // 3) HEAD — 캐시 위에서 200(빈 본문 · GET 과 같은 헤더) / 304
+    const h200 = await worker.fetch(new Request(base + "/ai/brief", { method: "HEAD" }), menv);
+    check("IMC-3: HEAD /ai/brief (warm) → 200 · 빈 본문 · HIT · 같은 ETag · vary · cache-control · content-type",
+      h200.status === 200 && (await h200.text()) === "" && h200.headers.get("x-cache-status") === "HIT" &&
+      HIT_I.test(h200.headers.get("server-timing") || "") && h200.headers.get("etag") === bTag && varyI(h200) && ccI(h200) &&
+      (h200.headers.get("content-type") || "").startsWith("application/json"), `${h200.status} ${h200.headers.get("x-cache-status")}`);
+    const h304 = await worker.fetch(new Request(base + "/ai/brief", { method: "HEAD", headers: { "if-none-match": bTag } }), menv);
+    check("IMC-3: HEAD /ai/brief If-None-Match 일치 (warm) → 304 · 빈 본문 · revalidated-fast · 같은 ETag",
+      h304.status === 304 && (await h304.text()) === "" && h304.headers.get("x-cache-status") === "REVALIDATED" &&
+      FAST_I.test(h304.headers.get("server-timing") || "") && h304.headers.get("etag") === bTag, `${h304.status} ${h304.headers.get("server-timing")}`);
+
+    // 4) 키 분리 — full=1 · daily=0 은 따로 캐시된다(canonical 네 가지)
+    const bf0 = await worker.fetch(new Request(base + "/ai/brief?full=1"), menv);
+    const bfTag = bf0.headers.get("etag") || "";
+    const bf1 = await worker.fetch(new Request(base + "/ai/brief?full=1"), menv);
+    check("IMC-4: /ai/brief?full=1 은 다른 키 — 첫 요청 MISS · 다음 HIT · ETag 도 기본과 다르다",
+      bf0.status === 200 && bf0.headers.get("x-cache-status") === "MISS" && bfTag !== bTag &&
+      bf1.headers.get("x-cache-status") === "HIT" && bf1.headers.get("etag") === bfTag,
+      `${bf0.headers.get("x-cache-status")}/${bf1.headers.get("x-cache-status")} ${bfTag}`);
+    const bd0 = await worker.fetch(new Request(base + "/ai/brief?daily=0"), menv);
+    const bd0Tag = bd0.headers.get("etag") || "";
+    const bd1 = await worker.fetch(new Request(base + "/ai/brief?daily=0"), menv);
+    check("IMC-4: /ai/brief?daily=0 도 따로 캐시 — MISS → HIT · 기본 키의 HIT 본문을 섞지 않는다",
+      bd0.status === 200 && bd0.headers.get("x-cache-status") === "MISS" && bd1.headers.get("x-cache-status") === "HIT" &&
+      bd1.headers.get("etag") === bd0Tag, `${bd0.headers.get("x-cache-status")}/${bd1.headers.get("x-cache-status")}`);
+    check("IMC-4: 항목 수 상한 8 이하", getMicroCacheStats().size <= MICRO_CACHE_MAX_ENTRIES, JSON.stringify(getMicroCacheStats()));
+
+    // 5) board — MISS → HIT → revalidated-fast 304 · 저장소 호출 0
+    const d0 = await worker.fetch(new Request(base + "/ai/board"), menv);
+    const d0Text = await d0.text();
+    const dTag = d0.headers.get("etag") || "";
+    const gB = kvGets, rB = relayCalls;
+    check("IMC-5: GET /ai/board 첫 요청 MISS — 200 · MISS · miss/dur · ETag · tasks 1",
+      d0.status === 200 && d0.headers.get("x-cache-status") === "MISS" && MISS_I.test(d0.headers.get("server-timing") || "") &&
+      /^"[0-9a-f]{20}"$/.test(dTag) && JSON.parse(d0Text).tasks.length === 1,
+      `${d0.status} ${d0.headers.get("x-cache-status")}`);
+    const d1 = await worker.fetch(new Request(base + "/ai/board"), menv);
+    const d1Text = await d1.text();
+    check("IMC-5: 두 번째 GET /ai/board → HIT · 같은 ETag · 같은 본문 · 저장소 호출 0",
+      d1.status === 200 && d1.headers.get("x-cache-status") === "HIT" && HIT_I.test(d1.headers.get("server-timing") || "") &&
+      d1.headers.get("etag") === dTag && d1Text === d0Text && kvGets === gB && relayCalls === rB && varyI(d1) && ccI(d1),
+      `${d1.headers.get("x-cache-status")} ${d1.headers.get("server-timing")} +kv=${kvGets - gB} +relay=${relayCalls - rB}`);
+    const d304 = await worker.fetch(new Request(base + "/ai/board", { headers: { "if-none-match": dTag } }), menv);
+    check("IMC-5: /ai/board If-None-Match → 304 revalidated-fast · 0B · 저장소 호출 0",
+      d304.status === 304 && (await d304.text()) === "" && d304.headers.get("x-cache-status") === "REVALIDATED" &&
+      FAST_I.test(d304.headers.get("server-timing") || "") && kvGets === gB && relayCalls === rB,
+      `${d304.status} ${d304.headers.get("server-timing")} +kv=${kvGets - gB} +relay=${relayCalls - rB}`);
+
+    // 캐시를 타면 안 되는 경로 — ?id= · ?format=md 는 캐시 없이 종전 그대로
+    const idRes = await worker.fetch(new Request(base + "/ai/board?id=" + JSON.parse(d0Text).tasks[0].id), menv);
+    const idj = await idRes.json();
+    check("IMC-5: /ai/board?id= 는 캐시를 타지 않는다 — 200 · found true · x-cache-status 헤더 없음",
+      idRes.status === 200 && idj.found === true && !idRes.headers.get("x-cache-status"));
+    const mdRes = await worker.fetch(new Request(base + "/ai/board?format=md"), menv);
+    check("IMC-5: /ai/board?format=md 는 캐시를 타지 않는다 — text/markdown",
+      mdRes.status === 200 && (mdRes.headers.get("content-type") || "").includes("text/markdown") && !mdRes.headers.get("x-cache-status"));
+
+    // 6) 판 쓰기(POST /4ai/board) → 그 자리에서 무효화 → 다음 GET 은 MISS + 새 판
+    const postI = await worker.fetch(new Request(base + "/4ai/board", { method: "POST",
+      headers: { authorization: "Bearer agent-claude-1", "content-type": "application/json" },
+      body: JSON.stringify({ action: "add", title: "IMC 무효화 시험", owner: "pickle" }) }), menv);
+    check("IMC-6: POST /4ai/board 직후 사본이 즉시 비워진다(size 0)", postI.status === 200 && getMicroCacheStats().size === 0,
+      `${postI.status} size=${getMicroCacheStats().size}`);
+    const d2 = await worker.fetch(new Request(base + "/ai/board"), menv);
+    const d2Text = await d2.text();
+    const dTag2 = d2.headers.get("etag") || "";
+    check("IMC-6: 그다음 GET /ai/board 는 MISS · 새 ETag · 새 일 포함(tasks 2)",
+      d2.status === 200 && d2.headers.get("x-cache-status") === "MISS" && dTag2 !== dTag && JSON.parse(d2Text).tasks.length === 2,
+      `${d2.headers.get("x-cache-status")} ${dTag} -> ${dTag2}`);
+    const dOld = await worker.fetch(new Request(base + "/ai/board", { headers: { "if-none-match": dTag } }), menv);
+    check("IMC-6: 옛 ETag 로 재검증하면 304 가 아니라 새 사본 HIT 200 · 새 ETag",
+      dOld.status === 200 && dOld.headers.get("etag") === dTag2 && dOld.headers.get("x-cache-status") === "HIT",
+      `${dOld.status} ${dOld.headers.get("etag")} ${dOld.headers.get("x-cache-status")}`);
+
+    // 7) 상태 쓰기(kvPut)도 brief 사본을 즉시 버린다
+    const st2 = await worker.fetch(new Request(base + "/4ai/state", { method: "POST",
+      headers: { authorization: "Bearer oracle-token-456", "content-type": "application/json" },
+      body: JSON.stringify({ round_id: "r-imc-2", pipeline_at: new Date().toISOString(), pipeline: { progress: "2/4", current: "gemini", turns: [] },
+        hub: { build: "imp999888777", in_sync: true, doctor: { level: "warn", codes: ["dep_stale"] },
+          quota: { claude_routine_runs: { used: 3, limit: 22, state: "green" } } } }) }), menv);
+    const b2 = await worker.fetch(new Request(base + "/ai/brief"), menv);
+    const b2j = await b2.json();
+    check("IMC-7: POST /4ai/state 뒤 GET /ai/brief → MISS · 새 build · 새 ETag",
+      st2.status === 200 && b2.status === 200 && b2.headers.get("x-cache-status") === "MISS" &&
+      b2j.hub && b2j.hub.build === "imp999888777" && b2.headers.get("etag") !== bTag,
+      `${b2.headers.get("x-cache-status")} ${b2j.hub && b2j.hub.build}`);
+
+    // 8) TTL 만료 → MISS (짧은 TTL 로 시험)
+    const ttlEnv = { ...menv, MICRO_CACHE_TTL_MS: "40" };
+    invalidateMicroCache();
+    const t0x = await worker.fetch(new Request(base + "/ai/brief"), ttlEnv);
+    const t1x = await worker.fetch(new Request(base + "/ai/brief"), ttlEnv);
+    await new Promise((r) => setTimeout(r, 70));
+    const t2x = await worker.fetch(new Request(base + "/ai/brief"), ttlEnv);
+    check("IMC-8: TTL 40ms — MISS → 즉시 HIT → 70ms 뒤 다시 MISS",
+      t0x.status === 200 && t0x.headers.get("x-cache-status") === "MISS" &&
+      t1x.headers.get("x-cache-status") === "HIT" && t2x.status === 200 && t2x.headers.get("x-cache-status") === "MISS",
+      `${t0x.headers.get("x-cache-status")}/${t1x.headers.get("x-cache-status")}/${t2x.headers.get("x-cache-status")}`);
+
+    // 9) 킬 스위치 — DISABLE_MICRO_CACHE=1 · TTL 0 · setMicroCacheEnabled(false) 는 매번 MISS
+    invalidateMicroCache();
+    const offEnv = { ...menv, DISABLE_MICRO_CACHE: "1" };
+    const o1 = await worker.fetch(new Request(base + "/ai/brief"), offEnv);
+    const o2 = await worker.fetch(new Request(base + "/4ai/brief"), offEnv);
+    check("IMC-9: DISABLE_MICRO_CACHE=1 → 연속 두 번 모두 miss/MISS(캐시 저장 안 함)",
+      o1.headers.get("x-cache-status") === "MISS" && MISS_I.test(o1.headers.get("server-timing") || "") &&
+      o2.headers.get("x-cache-status") === "MISS" && MISS_I.test(o2.headers.get("server-timing") || "") &&
+      getMicroCacheStats().size === 0, `${o1.headers.get("x-cache-status")}/${o2.headers.get("x-cache-status")} size=${getMicroCacheStats().size}`);
+    const zeroEnv = { ...menv, MICRO_CACHE_TTL_MS: "0" };
+    const z1 = await worker.fetch(new Request(base + "/ai/board"), zeroEnv);
+    const z2 = await worker.fetch(new Request(base + "/ai/board"), zeroEnv);
+    check("IMC-9: MICRO_CACHE_TTL_MS=0 → board 도 매번 miss/MISS",
+      z1.headers.get("x-cache-status") === "MISS" && z2.headers.get("x-cache-status") === "MISS" && getMicroCacheStats().size === 0,
+      `${z1.headers.get("x-cache-status")}/${z2.headers.get("x-cache-status")}`);
+    setMicroCacheEnabled(false);
+    const k1 = await worker.fetch(new Request(base + "/ai/brief"), menv);
+    const k2 = await worker.fetch(new Request(base + "/ai/brief"), menv);
+    check("IMC-9: setMicroCacheEnabled(false) → 다시 매번 miss/MISS",
+      k1.headers.get("x-cache-status") === "MISS" && k2.headers.get("x-cache-status") === "MISS" && getMicroCacheStats().enabled === false);
+
+    // 10) 통계 · 무효화
+    const stt = getMicroCacheStats();
+    check("IMC-10: 통계 — hits · fast304 · misses 모두 양수 · 크기 ≤ 상한",
+      stt.hits > 0 && stt.fast304 > 0 && stt.misses > 0 && stt.size <= MICRO_CACHE_MAX_ENTRIES, JSON.stringify(stt));
+    invalidateMicroCache();
+    check("IMC-10: invalidateMicroCache() → size 0 · 세대 증가",
+      getMicroCacheStats().size === 0 && getMicroCacheStats().gen > stt.gen, JSON.stringify(getMicroCacheStats()));
+  } finally {
+    setMicroCacheEnabled(false);
+    invalidateMicroCache();
+  }
 }
 
 // 11) 없는 경로
