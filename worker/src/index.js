@@ -6053,6 +6053,11 @@ export const WS_BACKPRESSURE_HIGH_WATER = 4 * 1024 * 1024;   // 4 MiB · isolate
 // 2026-12-31 (PR #95): 3단계 백프레셔 — 이 상한을 넘긴 느린 소비자는 이벤트를 outbox 로 미루고 4409(SLOW_CONSUMER)로 닫아 재동기화(sync)를 유도한다.
 //  환경변수 WS_BACKPRESSURE_CLOSE_WATER 로 조정(1..64 MiB 로 클램프) · bufferedAmount 가 없는 런타임은 예전과 100% 같다.
 export const WS_BACKPRESSURE_CLOSE_WATER = 8 * 1024 * 1024;   // 8 MiB
+// 2027-01-01 (PR #102): WebSocket.bufferedAmount 하드 캡 — cloudflare/workerd#8479(느린 소비자에게 bufferedAmount 가 무한히 쌓여
+//  isolate 메모리를 갉아먹는 문제) 대응. 256 KiB 를 넘긴 소켓에는 이벤트/팬아웃 프레임을 보내지 않고 4409(slow_consumer_buffered)로 닫는다.
+//  · 0 저장소 쓰기 · 새 타이머 0개 · bufferedAmount 가 없는 런타임·옛 클라이언트는 예전과 100% 같다.
+//  · env.WS_MAX_BUFFERED_BYTES 로 조정 가능(1 KiB..64 MiB 클램프). 기존 4MiB(보류)·8MiB(4409 slow_consumer) 단계보다 안쪽 구간을 맡는다.
+export const WS_MAX_BUFFERED_BYTES = 262144;   // 256 KiB
 // 2026-12-31 (PR #95): HELLO 능력 협상 — wake hello 프레임의 capabilities 목록(하위 호환: 클라이언트는 모르는 값을 무시하면 된다).
 export const WS_CAPABILITIES = ["ack", "sync", "gap_first", "tombstone", "debounce", "idempotency", "backpressure_4409"];
 // 2026-12-30: 타이머 0개 Per-Agent Token Bucket — 경과 시간만으로 충전(hibernation 100% 보존) · 관대한 기본값(정상 다중 에이전트 트래픽은 안 걸린다)
@@ -6603,6 +6608,13 @@ export class FleetEventHub {
     this.singleflightCoalesced = 0;    // 2026-12-30: 이번 인스턴스에서 ensureLoaded() 에 합쳐진 동시 콜드 스타트 호출 수(ws_singleflight_coalesced)
     this.wsSupersededTombstoned = 0;   // 2026-12-31 (PR #94): 재연결·정원 초과로 톰스톤 처리한 superseded 소켓 수(ws_superseded_tombstoned)
     this.wsSlowConsumerClosed = 0;     // 2026-12-31 (PR #95): bufferedAmount > 닫기 상한으로 4409 로 닫은 느린 소비자 수(ws_slow_consumer_closed)
+    this.wsBackpressureDrops = 0;      // 2027-01-01 (PR #102): bufferedAmount > WS_MAX_BUFFERED_BYTES(256KiB) 라 전송을 건너뛰고 4409(slow_consumer_buffered)로 닫은 수(ws_backpressure_drops)
+    this.wsMaxBufferedBytes = 0;       // 2027-01-01 (PR #102): 이번 인스턴스에서 관측한 최대 ws.bufferedAmount(ws_max_buffered_bytes)
+    // 2027-01-01 (PR #102, QwenLM/qwen-code#7458): DO isolate 세대 토큰 — 인스턴스가 새로 뜰 때마다 새로 발급(휘발성 · 0 저장소 쓰기).
+    //  클라이언트가 sync 에 epoch 를 실어 보내면 재시작·eviction 을 감지해 강제 재동기화(epoch_mismatch)한다. epoch 를 안 보내면 예전과 100% 같다.
+    try { this.wsEpoch = (typeof crypto !== "undefined" && crypto && typeof crypto.randomUUID === "function") ? crypto.randomUUID().slice(0, 12) : Date.now().toString(36); } catch (_) { this.wsEpoch = Date.now().toString(36); }
+    if (!this.wsEpoch) this.wsEpoch = Date.now().toString(36);
+    this.wsEpochMismatches = 0;        // 2027-01-01 (PR #102): 클라이언트 epoch 가 현재 wsEpoch 와 달라 강제 재동기화한 수(ws_epoch_mismatches)
     this.wsCloseCodes = {};            // 2027-01-01 (PR #97): 피어 close code 문자열 → 횟수 (최대 16키 · 초과는 "other" 로 합산 · ws_close_codes)
     this.wsCloseTotal = 0;             // 2027-01-01 (PR #97): 이번 인스턴스에서 webSocketClose 가 관측한 누적 close 수(ws_close_total)
     this.wsLastClose = null;           // 2027-01-01 (PR #97): 마지막 close 관측 { code, reason, wasClean, at, slot } (ws_last_close)
@@ -6723,6 +6735,10 @@ export class FleetEventHub {
           ws_dlq_poison_count: (this.dlq || []).filter((x) => x && x.poison_pill === true).length,
           ws_dlq_replayed: this.dlqReplayed || 0,
           ws_backpressure_deferred: this.wsBackpressureDeferred || 0,
+          ws_backpressure_drops: this.wsBackpressureDrops || 0,
+          ws_max_buffered_bytes: this.wsMaxBufferedBytes || 0,
+          ws_epoch: this.wsEpoch || null,
+          ws_epoch_mismatches: this.wsEpochMismatches || 0,
           ws_rate_limited: this.rateLimited || 0,
           ws_compacted_total: this.compactedTotal || 0,
           ws_durable_nonces: durableNonces,
@@ -6939,11 +6955,33 @@ export class FleetEventHub {
     try { return !!ws && typeof ws.bufferedAmount === "number" && ws.bufferedAmount > this.wsBackpressureCloseWater(); }
     catch (_) { return false; }
   }
+  // 2027-01-01 (PR #102): 256 KiB 하드 캡(env WS_MAX_BUFFERED_BYTES 로 조정 · 1 KiB..64 MiB 클램프)
+  wsMaxBufferedLimit() { return clampInt(this.env && this.env.WS_MAX_BUFFERED_BYTES, 1024, 64 * 1024 * 1024, WS_MAX_BUFFERED_BYTES); }
+  wsBufferedOverMax(ws) {
+    try { return !!ws && typeof ws.bufferedAmount === "number" && ws.bufferedAmount > this.wsMaxBufferedLimit(); }
+    catch (_) { return false; }
+  }
+  // 2027-01-01 (PR #102): 관측한 최대 bufferedAmount 만 기억한다(메모리 숫자 1개 · 저장소 쓰기 0 · 타이머 0).
+  wsTrackBuffered(ws) {
+    try {
+      if (ws && typeof ws.bufferedAmount === "number" && ws.bufferedAmount > (this.wsMaxBufferedBytes || 0)) this.wsMaxBufferedBytes = ws.bufferedAmount;
+    } catch (_) { /* 무시 */ }
+  }
+  // 2027-01-01 (PR #102): 하드 캡 초과 — 이벤트/팬아웃 프레임을 건너뛰고 보류 중인 wake 묶음을 버린 뒤 4409(slow_consumer_buffered)로 닫는다.
+  //  반환 true = 이번 전송을 건너뛰었다. bufferedAmount 가 숫자가 아니면 절대 발동하지 않는다.
+  wsMaxBufferedDrop(ws) {
+    if (!this.wsBufferedOverMax(ws)) return false;
+    this.wsBackpressureDrops = (this.wsBackpressureDrops || 0) + 1;
+    this.clearWake(ws);
+    try { ws.close(4409, "slow_consumer_buffered"); } catch (_) { /* 이미 닫힘 */ }
+    return true;
+  }
   //  bufferedAmount 3단계 백프레셔(2026-12-31 · PR #95):
   //   · bufferedAmount > 닫기 상한(기본 8 MiB): outbox 로 미루고 + 4409(SLOW_CONSUMER)로 닫아 재동기화(sync)를 유도한다.
   //   · bufferedAmount > 상한(기본 4 MiB) 이하 닫기 상한: 예전(PR #90)과 똑같이 outbox 로 미루고 소켓은 열어 둔다.
   //   · bufferedAmount 가 없는(undefined) 런타임·목은 예전과 100% 같다.
   wsSend(ws, text, e) {
+    this.wsTrackBuffered(ws);
     if (this.wsBufferedOverClose(ws)) {
       this.wsSlowConsumerClosed = (this.wsSlowConsumerClosed || 0) + 1;
       this.outboxAdd(e, "slow_consumer");
@@ -6955,6 +6993,8 @@ export class FleetEventHub {
       this.outboxAdd(e, "backpressure");
       return "deferred";
     }
+    // 2027-01-01 (PR #102, workerd#8479): 256 KiB 하드 캡 — 넘친 소비자에게는 보내지 않고 4409(slow_consumer_buffered)로 닫는다.
+    if (this.wsMaxBufferedDrop(ws)) return false;
     try { ws.send(text); return "sent"; }
     catch (_) { this.outboxAdd(e, "send_failed"); try { ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } return "failed"; }
   }
@@ -7258,6 +7298,7 @@ export class FleetEventHub {
         const text = renderSse(e);
         const wakeText = wakeLine(e);
         for (const x of ws) {
+          this.wsTrackBuffered(x.ws);
           // 2026-12-31 (PR #96): retryOutbox 경로에서도 닫기 상한(> closeWater) 초과 시 4409 톰스톤 종료(느린 소비자 격리)
           if (this.wsBufferedOverClose(x.ws)) {
             deferred++;
@@ -7267,6 +7308,8 @@ export class FleetEventHub {
           }
           // 2026-12-30: 백프레셔 상한을 넘은 피어는 시도하지 않고 미룬다(시도 횟수를 늘리지 않는다).
           if (this.wsBufferedOver(x.ws)) { deferred++; this.wsBackpressureDeferred = (this.wsBackpressureDeferred || 0) + 1; continue; }
+          // 2027-01-01 (PR #102): 256 KiB 하드 캡 — 넘친 피어는 보내지 않고 4409(slow_consumer_buffered)로 닫는다(항목은 outbox 에 남는다).
+          if (this.wsMaxBufferedDrop(x.ws)) { deferred++; continue; }
           try { x.ws.send(x.wake ? wakeText : text); ok++; }
           catch (_) { try { x.ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
         }
@@ -7419,7 +7462,7 @@ export class FleetEventHub {
     if (prevAck > 0) att.ackedSeq = prevAck;
     this.safeSerializeAttachment(server, att);
     try {
-      if (hello) server.send(wake ? wakeHello(hello, this.n || null) : `event: hello\ndata: ${hello}\n\n`);
+      if (hello) server.send(wake ? wakeHello(hello, this.n || null, this.wsEpoch) : `event: hello\ndata: ${hello}\n\n`);
       if (lastId && !syncFirst) for (const e of this.recent) if (e.n > lastId) server.send(wake ? wakeLine(e) : renderSse(e));
     } catch (_) { /* 방금 연 소켓 */ }
     // 2026-12-29: 재연결이 Outbox 에 밀린 전달 실패를 펀다(받는 곳이 돌아왔을 때).
@@ -7752,14 +7795,23 @@ export class FleetEventHub {
       // 2026-12-31 (PR #93) Gap-First Replay — 이 판정을 replay 루프보다 먼저 한다.
       //  · gap === true && afterSeq > 0: 부분 tail 을 보내지 않는다(replayed=0) — gap 프레임 먼저, 이어서 synced(gap_first_skipped:true).
       //  · afterSeq === 0: 첫 연결(커서 없음) — 예전처럼 recent 전부를 보낸다(하위 호환 · docs/GAP_FIRST_REPLAY.md).
+      // 2027-01-01 (PR #102, QwenLM/qwen-code#7458): 클라이언트가 epoch 를 실어 보냈는데 지금 DO isolate 세대(wsEpoch)와 다르면
+      //  (DO 재시작·eviction) 커서가 옛 세대 기준이므로 결정적으로 재동기화한다 — 부분 tail replay 없이 gap(epoch_mismatch) 먼저,
+      //  이어서 synced(epoch · epoch_mismatch:true · gap:true · replayed:0). epoch 를 생략한 옛 클라이언트는 예전과 100% 같다.
+      const epochRaw = m.epoch;
+      const epochGiven = typeof epochRaw === "string" && epochRaw.length > 0;
+      const epochMismatch = epochGiven && epochRaw !== this.wsEpoch;
+      if (epochMismatch) this.wsEpochMismatches = (this.wsEpochMismatches || 0) + 1;
       const gapEvicted = (this.n || 0) > 0 && afterSeq < (oldest === null ? this.n : oldest);
       const gapDropped = (this.droppedSeq || 0) > 0 && afterSeq < (this.droppedSeq || 0);
-      const gap = gapEvicted || gapDropped;
-      const gapReason = gapDropped ? "dropped" : "evicted";
-      const gapFirst = gap && afterSeq > 0;
+      const gap = epochMismatch || gapEvicted || gapDropped;
+      const gapReason = epochMismatch ? "epoch_mismatch" : (gapDropped ? "dropped" : "evicted");
+      const gapFirst = (gap && afterSeq > 0) || epochMismatch;
       let replayed = 0;
       if (gapFirst) {
-        const gapJson = JSON.stringify({ type: "gap", oldest_seq: oldest, reason: gapReason, requested_seq: requestedSeq });
+        const gapObj = { type: "gap", oldest_seq: oldest, reason: gapReason, requested_seq: requestedSeq };
+        if (epochMismatch) { gapObj.epoch = this.wsEpoch; gapObj.latest = latest; }
+        const gapJson = JSON.stringify(gapObj);
         let gapFrameSent = false;
         try {
           ws.send(wake ? gapJson : `event: gap\ndata: ${gapJson}\n\n`);
@@ -7780,7 +7832,8 @@ export class FleetEventHub {
       a.syncedAt = nowSec();
       this.safeSerializeAttachment(ws, a);
       try { ws.send(JSON.stringify({ type: "synced", synced: true, afterSeq, latest, oldest, replayed, gap,
-        gap_first_skipped: gapFirst, oldest_seq: oldest, requested_seq: requestedSeq })); } catch (_) { /* 닫힘 */ }
+        gap_first_skipped: gapFirst, oldest_seq: oldest, requested_seq: requestedSeq,
+        epoch: this.wsEpoch, epoch_mismatch: epochMismatch })); } catch (_) { /* 닫힘 */ }
     }
   }
 
@@ -7961,13 +8014,15 @@ function wakeBurstLine(e, count, firstSeq) {
   return JSON.stringify(out);
 }
 // ?mode=wake 첫 마디 — SSE hello 글 대신 같은 내용의 JSON 1줄(+ latest = 마지막 seq).
-function wakeHello(hello, latest) {
+function wakeHello(hello, latest, epoch) {
   let h = null;
   try { h = hello ? JSON.parse(hello) : null; } catch (_) { h = null; }
   const out = h && typeof h === "object" && !Array.isArray(h) ? { ...h, type: "hello", mode: "wake" } : { ok: true, type: "hello", mode: "wake" };
   out.latest = latest ?? null;
   // 2026-12-31 (PR #95): HELLO 능력 협상 — 서버가 아는 기능 목록을 항상 실어 보낸다(클라이언트가 보낸 값은 덮어쓴다 · 하위 호환).
   out.capabilities = [...WS_CAPABILITIES];
+  // 2027-01-01 (PR #102): DO isolate 세대 토큰 — 클라이언트는 이 값을 sync.epoch 로 돌려보내 재시작을 감지한다.
+  if (typeof epoch === "string" && epoch) out.epoch = epoch;
   return JSON.stringify(out);
 }
 
