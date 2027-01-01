@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelope, hmacBodyHash, createNonceCache,
   parseTraceparent, createTraceparent, deriveChildTraceparent, traceIdOf,
   CircuitBreaker, circuitBreakers, breakerSnapshot, resetCircuitBreakers,
-  WS_MAX_FRAME_CHARS, WS_MAX_RELAY_FRAME_CHARS, wsFrameTooLarge, wsSendableCloseCode, safeClosePeer,
+  WS_MAX_FRAME_CHARS, WS_MAX_RELAY_FRAME_CHARS, wsFrameTooLarge, wsSendableCloseCode, isReservedCloseCode, safeClosePeer, closeQuietly,
   boardEtagOf, briefEtagOf, hmacKidOf, parseHmacSig,
   validateHlc, hlcCompare, hlcMerge, canonicalJson, sha256HexSync, MAX_HLC_FUTURE_SKEW_MS, WS_BACKPRESSURE_HIGH_WATER,
   WS_BACKPRESSURE_CLOSE_WATER, WS_CAPABILITIES, WS_MAX_BUFFERED_BYTES, WS_FANOUT_SAMPLE_CAP, WS_INBOUND_MAX_SLOTS,
@@ -5197,13 +5197,13 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   {
     const w = new WsGuardFake();
     await relay.webSocketClose(w, 1006, "abnormal");
-    check("R7: RelayHub webSocketClose 1006 → close frame 없이 코드 없이 close()", w.closed === true &&
-      w.closeCalls.length === 1 && w.closeCalls[0].length === 0, JSON.stringify(w.closeCalls));
+    check("R7/PR118: RelayHub webSocketClose 1006 → 예약 코드라 ws.close() 호출 없음(partykit#394)", w.closed === false &&
+      w.closeCalls.length === 0, JSON.stringify(w.closeCalls));
   }
   {
     const w = new WsGuardFake();
     await relay.webSocketClose(w, 1015, "tls");
-    check("R7: RelayHub webSocketClose 1015 → 코드 없이 close()", w.closed === true && w.closeCalls[0].length === 0, JSON.stringify(w.closeCalls));
+    check("R7/PR118: RelayHub webSocketClose 1015 → 예약 코드라 ws.close() 호출 없음", w.closed === false && w.closeCalls.length === 0, JSON.stringify(w.closeCalls));
   }
   {
     const w = new WsGuardFake();
@@ -5255,8 +5255,8 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   {
     const w = new WsGuardFake();
     await hub.webSocketClose(w, 1006, "gone");
-    check("R7: FleetEventHub webSocketClose 1006 → 코드 없이 close()", w.closed === true &&
-      w.closeCalls.length === 1 && w.closeCalls[0].length === 0, JSON.stringify(w.closeCalls));
+    check("R7/PR118: FleetEventHub webSocketClose 1006 → 예약 코드라 ws.close() 호출 없음", w.closed === false &&
+      w.closeCalls.length === 0, JSON.stringify(w.closeCalls));
   }
   {
     const w = new WsGuardFake();
@@ -6871,8 +6871,13 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     JSON.stringify({ t: sj8.ws_close_total, c: sj8.ws_close_codes, l: sj8.ws_last_close, cc: w1.closeCalls }));
   const w2 = new WsFake8();
   await hub8.webSocketClose(w2, 1006, "abnormal", false);
-  check("WSC: 1006 → 기존과 같이 코드 없이 close() (전송 불가 코드 그대로 close, closeCalls [[]])",
-    w2.closed === true && w2.closeCalls.length === 1 && w2.closeCalls[0].length === 0, JSON.stringify(w2.closeCalls));
+  check("WSC/PR118: 1006 → 예약 코드라 ws.close() 미호출 · ws_close_reciprocate_skipped 1 · close 통계에는 기록",
+    w2.closed === false && w2.closeCalls.length === 0, JSON.stringify(w2.closeCalls));
+  let sj8b = await stats8(hub8);
+  check("WSC/PR118: 1006 skip 카운터 · ws_close_total 2 · ws_close_codes {1001:1,1006:1} · ws_last_close 1006",
+    sj8b.ws_close_reciprocate_skipped === 1 && sj8b.ws_close_total === 2 && sj8b.ws_close_codes["1006"] === 1 &&
+    sj8b.ws_last_close && sj8b.ws_last_close.code === 1006,
+    JSON.stringify({ sk: sj8b.ws_close_reciprocate_skipped, t: sj8b.ws_close_total, c: sj8b.ws_close_codes }));
   const w3 = new WsFake8();
   await hub8.webSocketClose(w3, 1012, "replaced", true);
   const w4 = new WsFake8();
@@ -6939,6 +6944,166 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     wj8.ws_last_close && wj8.ws_last_close.code === 1006 && wj8.ws_last_close.reason === "gone" && wj8.ws_last_close.wasClean === false &&
     typeof wj8.ws_clients === "number" && typeof wj8.ws_unsynced === "number" && typeof wj8.ws_superseded_tombstoned === "number" && typeof wj8.ws_slow_consumer_closed === "number",
     JSON.stringify({ t: wj8.ws_close_total, c: wj8.ws_close_codes, l: wj8.ws_last_close, cl: wj8.ws_clients, un: wj8.ws_unsynced }).slice(0, 400));
+}
+
+// 16-WCC) 2027-01-01 (PR #118 · cloudflare/partykit#394) — 예약 close 코드(1005·1006·1015) reciprocate 스킵 가드
+//  피어가 close frame 없이 끝난 코드(1005 no status · 1006 abnormal · 1015 TLS)에는 ws.close() 조차 호출하지 않는다.
+//  기록·메트릭은 그대로 남기고, 스킵 수를 ws_close_reciprocate_skipped 로 /ai/events?stats=1 에 노출한다.
+{
+  class WsFakeCC {
+    constructor(att, opts) { this.att = att || null; this.sent = []; this.closed = false; this.readyState = 1; this.closeCalls = []; this.throwOnClose = !!(opts && opts.throwOnClose); }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att ? JSON.parse(JSON.stringify(this.att)) : null; }
+    send(s) { if (this.closed || this.readyState !== 1) throw new Error("closed"); this.sent.push(s); }
+    close(...args) { this.closeCalls.push(args); if (this.throwOnClose) throw new Error("Network connection lost"); this.closed = true; this.closeCode = args[0]; this.closeReason = args[1]; }
+  }
+  function wsStateCC() {
+    const m = new Map(); const sockets = []; const counters = { put: 0 };
+    return {
+      _m: m, _sockets: sockets, _counters: counters,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { counters.put++; m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+      },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); },
+      getWebSockets() { return sockets.slice(); },
+      setWebSocketAutoResponse(p) { this._auto = p; },
+      waitUntil(p) { (this._waits = this._waits || []).push(p); },
+    };
+  }
+  const statsCC = async (hub) => (await hub.fetch(new Request("https://events/stats"))).json();
+  const encCC = new TextEncoder();
+
+  // WCC-1) isReservedCloseCode — 정확히 1005·1006·1015 만 true
+  check("WCC: isReservedCloseCode — 1005·1006·1015 true / 1000·1001·1002·1003·1004·1007·1011·1012·1013·3000·4409·999·undefined·null·NaN·\"abc\" false",
+    isReservedCloseCode(1005) === true && isReservedCloseCode(1006) === true && isReservedCloseCode(1015) === true &&
+    isReservedCloseCode(1000) === false && isReservedCloseCode(1001) === false && isReservedCloseCode(1002) === false &&
+    isReservedCloseCode(1003) === false && isReservedCloseCode(1004) === false && isReservedCloseCode(1007) === false &&
+    isReservedCloseCode(1011) === false && isReservedCloseCode(1012) === false && isReservedCloseCode(1013) === false &&
+    isReservedCloseCode(3000) === false && isReservedCloseCode(4409) === false && isReservedCloseCode(999) === false &&
+    isReservedCloseCode(undefined) === false && isReservedCloseCode(null) === false &&
+    isReservedCloseCode("abc") === false && isReservedCloseCode("1006") === true);
+
+  // WCC-2) safeClosePeer·closeQuietly 직접 호출 — 예약 코드는 ws.close() 미호출 · 유효 코드는 그대로 · 1004 는 기존 폴백
+  for (const code of [1005, 1006, 1015]) {
+    const w = new WsFakeCC();
+    const skipped = closeQuietly(w, code, "gone");
+    const ret = safeClosePeer(w, code, "gone");
+    check(`WCC: closeQuietly/safeClosePeer ${code} → 건너뜀(true/false) · ws.close() 호출 0`,
+      skipped === true && ret === false && w.closed === false && w.closeCalls.length === 0,
+      JSON.stringify({ skipped, ret, cc: w.closeCalls }));
+  }
+  {
+    const w = new WsFakeCC();
+    const skipped = closeQuietly(w, 1000, "bye");
+    check("WCC: closeQuietly 1000 → false(스킵 아님) · ws.close(1000, bye) 그대로",
+      skipped === false && w.closed === true && w.closeCalls.length === 1 && w.closeCalls[0][0] === 1000 && w.closeCalls[0][1] === "bye",
+      JSON.stringify({ skipped, cc: w.closeCalls }));
+  }
+  {
+    const w = new WsFakeCC();
+    const ret = safeClosePeer(w, 1004, "reserved");
+    check("WCC: safeClosePeer 1004(예약이지만 1005·1006·1015 아님) → 기존대로 코드 없이 ws.close() 폴백",
+      ret === true && w.closed === true && w.closeCalls.length === 1 && w.closeCalls[0].length === 0, JSON.stringify(w.closeCalls));
+  }
+
+  // WCC-3) BrowserRelay.webSocketClose — 1005·1006·1015 모두 close 미호출
+  {
+    const relayCC = new BrowserRelay(wsStateCC(), {});
+    for (const code of [1005, 1006, 1015]) {
+      const w = new WsFakeCC();
+      await relayCC.webSocketClose(w, code, "dead");
+      check(`WCC: BrowserRelay.webSocketClose ${code} → ws.close() 호출 0`, w.closed === false && w.closeCalls.length === 0, JSON.stringify(w.closeCalls));
+    }
+    const wOk = new WsFakeCC();
+    await relayCC.webSocketClose(wOk, 1001, "away");
+    check("WCC: BrowserRelay.webSocketClose 1001 → 그대로 close(1001, away)",
+      wOk.closed === true && wOk.closeCalls.length === 1 && wOk.closeCalls[0][0] === 1001 && wOk.closeCalls[0][1] === "away", JSON.stringify(wOk.closeCalls));
+  }
+
+  // WCC-4) FleetEventHub.webSocketClose — 예약 코드는 기록만 하고 skip 카운터 · close 가 던지는 가짜에서도 호출 0
+  {
+    const stCC = wsStateCC();
+    const hubCC = new FleetEventHub(stCC, { EVENTS_PING_MS: "60000" });
+    const c1 = new WsFakeCC({ slot: "wcc-a" });
+    const c2 = new WsFakeCC({ slot: "wcc-b" }, { throwOnClose: true });
+    const c3 = new WsFakeCC({ slot: "wcc-c" });
+    let threw = false;
+    try {
+      await hubCC.webSocketClose(c1, 1005, "", true);
+      await hubCC.webSocketClose(c2, 1006, "abnormal", false);
+      await hubCC.webSocketClose(c3, 1015, "tls", false);
+    } catch (_) { threw = true; }
+    let sjCC = await statsCC(hubCC);
+    check("WCC: FleetEventHub 1005·1006·1015 → ws.close() 호출 0(던지는 가짜여서도 예외 없음) · ws_close_reciprocate_skipped 3",
+      threw === false && c1.closeCalls.length === 0 && c2.closeCalls.length === 0 && c3.closeCalls.length === 0 &&
+      c1.closed === false && c2.closed === false && c3.closed === false && sjCC.ws_close_reciprocate_skipped === 3,
+      JSON.stringify({ threw, sk: sjCC.ws_close_reciprocate_skipped, cc: [c1.closeCalls.length, c2.closeCalls.length, c3.closeCalls.length] }));
+    check("WCC: 스킵해도 close 통계는 정상 기록 — ws_close_total 3 · ws_close_codes {1005:1,1006:1,1015:1} · ws_last_close 1015 tls slot:wcc-c",
+      sjCC.ws_close_total === 3 && JSON.stringify(sjCC.ws_close_codes) === JSON.stringify({ "1005": 1, "1006": 1, "1015": 1 }) &&
+      sjCC.ws_last_close && sjCC.ws_last_close.code === 1015 && sjCC.ws_last_close.reason === "tls" && sjCC.ws_last_close.slot === "wcc-c" &&
+      sjCC.ws_last_close.wasClean === false && sjCC.ws_close_dirty === true && stCC._counters.put === 0,
+      JSON.stringify({ t: sjCC.ws_close_total, c: sjCC.ws_close_codes, l: sjCC.ws_last_close, put: stCC._counters.put }));
+
+    // 유효 코드는 그대로 reciprocate — 스킵 카운터 불변
+    for (const [code, reason] of [[1000, "bye"], [1001, "sigterm_drain"], [1011, "error"], [4409, "slow_consumer"]]) {
+      const w = new WsFakeCC();
+      await hubCC.webSocketClose(w, code, reason, true);
+      check(`WCC: FleetEventHub ${code} → 그대로 ws.close(${code}, ${reason}) · 스킵 아님`,
+        w.closed === true && w.closeCalls.length === 1 && w.closeCalls[0][0] === code && w.closeCalls[0][1] === reason, JSON.stringify(w.closeCalls));
+    }
+    // 비예약 비전송 코드 1004 는 기존 폴백 유지 · 스킵 카운터 불변
+    {
+      const w = new WsFakeCC();
+      await hubCC.webSocketClose(w, 1004, "r", false);
+      check("WCC: FleetEventHub 1004 → 기존 폴백(코드 없이 close) 유지 · 스킵 카운터 불변",
+        w.closed === true && w.closeCalls.length === 1 && w.closeCalls[0].length === 0, JSON.stringify(w.closeCalls));
+    }
+    // 죽은 트랜스포트(close 가 Network connection lost 로 throw)라도 유효 코드 경로는 예외를 삼킨다
+    {
+      const w = new WsFakeCC(null, { throwOnClose: true });
+      let threwValid = false;
+      try { await hubCC.webSocketClose(w, 1001, "away", false); } catch (_) { threwValid = true; }
+      check("WCC: 유효 코드 1001 + close() 가 Network connection lost 로 throw → 예외 삼킴 · 기록 유지",
+        threwValid === false && w.closeCalls.length === 1, JSON.stringify({ threwValid, cc: w.closeCalls }));
+    }
+    // 123바이트 UTF-8 제한 — 한글 reason 은 잘라서 보낸다
+    {
+      const w = new WsFakeCC();
+      await hubCC.webSocketClose(w, 1000, "가".repeat(100), true);
+      check("WCC: 한글 reason 300바이트 → UTF-8 123바이트 이하로 절단해 close(1000, …)",
+        w.closed === true && w.closeCalls.length === 1 && typeof w.closeReason === "string" && w.closeReason.length > 0 &&
+        encCC.encode(w.closeReason).length <= 123 && "가".repeat(w.closeReason.length) === w.closeReason,
+        `chars=${w.closeReason && w.closeReason.length} bytes=${w.closeReason ? encCC.encode(w.closeReason).length : 0}`);
+    }
+    sjCC = await statsCC(hubCC);
+    check("WCC: ws_close_reciprocate_skipped 는 예약 코드 3건만 셈(유효·1004·throw 경로 불변) · ws_close_total 3+4+1+1+1=10",
+      sjCC.ws_close_reciprocate_skipped === 3 && sjCC.ws_close_total === 10,
+      JSON.stringify({ sk: sjCC.ws_close_reciprocate_skipped, t: sjCC.ws_close_total, c: sjCC.ws_close_codes }));
+
+    // WCC-5) 워커 경유 GET /ai/events?stats=1 — 기존 필드 유지 + 신규 카운터 노출
+    const envCC = { FLEET_KV: makeKV(), EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hubCC.fetch(new Request(i, init)) }) } };
+    const resCC = await worker.fetch(new Request(base + "/ai/events?stats=1"), envCC);
+    const jCC = await resCC.json();
+    check("WCC: GET /ai/events?stats=1 → ws_close_reciprocate_skipped 3 · ws_clients/ws_unsynced/ws_errors_total/ws_close_total/ws_close_codes 기존 필드 유지",
+      resCC.status === 200 && jCC.ok === true && jCC.ws_close_reciprocate_skipped === 3 &&
+      typeof jCC.ws_clients === "number" && typeof jCC.ws_unsynced === "number" && typeof jCC.ws_errors_total === "number" &&
+      jCC.ws_close_total === 10 && typeof jCC.ws_close_codes === "object" && jCC.ws_close_codes["1006"] === 1 &&
+      typeof jCC.ws_close_dirty === "boolean" && typeof jCC.ws_close_persisted === "boolean",
+      JSON.stringify({ st: resCC.status, ok: jCC.ok, sk: jCC.ws_close_reciprocate_skipped, cl: jCC.ws_clients, un: jCC.ws_unsynced, er: jCC.ws_errors_total, t: jCC.ws_close_total }).slice(0, 400));
+
+    // WCC-6) 새 인스턴스 기본값 0 · 예약 코드 없이 close 만 있으면 0 유지
+    const stCC2 = wsStateCC();
+    const hubCC2 = new FleetEventHub(stCC2, { EVENTS_PING_MS: "60000" });
+    const sjCC0 = await statsCC(hubCC2);
+    await hubCC2.webSocketClose(new WsFakeCC(), 1001, "sigterm_drain", true);
+    const sjCC2 = await statsCC(hubCC2);
+    check("WCC: 새 인스턴스 ws_close_reciprocate_skipped 0 · 유효 코드 1001 close 뒤에도 0",
+      sjCC0.ws_close_reciprocate_skipped === 0 && sjCC2.ws_close_reciprocate_skipped === 0 && sjCC2.ws_close_total === 1,
+      JSON.stringify({ s0: sjCC0.ws_close_reciprocate_skipped, s2: sjCC2.ws_close_reciprocate_skipped, t: sjCC2.ws_close_total }));
+  }
 }
 
 // 16-WCP) 2027-01-01 (PR #98) — close 통계 배치 영속화(ws_close_stats · dirty/alarm flush · 재시작 복원 · 로드 중 병합 · outbox 알람 공존)
