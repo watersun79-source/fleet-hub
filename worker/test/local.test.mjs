@@ -9,7 +9,8 @@ import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelo
   WS_BACKPRESSURE_CLOSE_WATER, WS_CAPABILITIES, WS_MAX_BUFFERED_BYTES, WS_FANOUT_SAMPLE_CAP,
   tokenBucketTake, EVENTS_RATE_PER_SEC, EVENTS_RATE_BURST, EVENTS_RECENT_TTL_MS,
   createDurableNonceStore, DURABLE_NONCE_MAX, DURABLE_NONCE_KEY,
-  MAX_WS_TOPICS, normalizeWsTopic, parseWsTopics, wsTopicsFromQuery, topicMatches, eventKindOf, socketTopicsAllow } from "../src/index.js";
+  MAX_WS_TOPICS, normalizeWsTopic, parseWsTopics, wsTopicsFromQuery, topicMatches, eventKindOf, socketTopicsAllow,
+  ifNoneMatchHit } from "../src/index.js";
 
 function makeKV() {
   const m = new Map();
@@ -8471,6 +8472,99 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
     globalThis.Response = RealResponseW;
     if (hadPairW) globalThis.WebSocketPair = RealPairW; else delete globalThis.WebSocketPair;
   }
+}
+
+// 16-ETC) 2027-01-01 (PR #107) — If-None-Match Cloudflare 압축 접미사(-gzip/-br/-deflate/-zstd) 정규화 · RFC 9110 목록 파싱
+//   A) 단위: ifNoneMatchHit — W/"abc-gzip" 등 접미사 변형 · 대소문자 무시 · 강한 태그 · 따옴표 안 쉼표 · 오탐 없음
+//   B) HTTP 끝단: /ai/board · /ai/brief (별칭 /4ai/* 포함) — W/"<etag>-gzip|-br" → 304 · 0B · ETag · Cache-Control · CORS · traceparent
+{
+  const inmReq = (v) => new Request(base + "/ai/board", { headers: { "if-none-match": v } });
+  const hit = (v, etag = '"abc"') => ifNoneMatchHit(inmReq(v), etag) === true;
+  check("ETC-A: W/\"abc-gzip\" 는 \"abc\" 와 맞는다 → 304", hit('W/"abc-gzip"'));
+  check("ETC-A: W/\"abc-br\" · W/\"abc-deflate\" · W/\"abc-zstd\" 모두 \"abc\" 와 맞는다",
+    hit('W/"abc-br"') && hit('W/"abc-deflate"') && hit('W/"abc-zstd"'));
+  check("ETC-A: 접미사 대소문자 무시 — W/\"abc-GZIP\" · W/\"abc-Br\" 도 맞는다", hit('W/"abc-GZIP"') && hit('W/"abc-Br"'));
+  check("ETC-A: 강한 태그 \"abc-gzip\" 도 \"abc\" 와 맞는다", hit('"abc-gzip"'));
+  check("ETC-A: 따옴표 안 쉼표가 든 태그 목록 \"x,y\", W/\"abc-br\" → 304", hit('"x,y", W/"abc-br"'));
+  check("ETC-A: 따옴표 안 쉼표는 목록 구분자가 아니다 — \"abc-gzip,foo\" 는 \"abc\" 와 안 맞는다(오탐 금지)",
+    hit('"abc-gzip,foo"') === false);
+  check("ETC-A: 낡은 태그 W/\"zzz-gzip\" 는 \"abc\" 와 안 맞는다(오탐 금지 → 200)", hit('W/"zzz-gzip"') === false);
+  check("ETC-A: * 는 무엇과도 맞는다 · 빈 헤더/빈 태그/접미사만 있는 태그는 안 맞는다",
+    hit("*") && !hit("") && !hit('W/""') && !hit('"-gzip"'));
+  check("ETC-A: 공백 · 따옴표 없는 태그도 관대하게 — '  W/\"abc-gzip\" , \"zzz\"  ' · 'abc'",
+    hit('  W/"abc-gzip" , "zzz"  ') && hit("abc"));
+  check("ETC-A: 접미사가 아닌 꼬리(-gz · -br2)는 떼지 않는다", hit('W/"abc-gz"') === false && hit('W/"abc-br2"') === false);
+
+  // ── B) HTTP 끝단 ────────────────────────────────────────────────────────────
+  const stE = (() => {
+    const m = new Map();
+    return { _m: m, storage: { async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+      async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); }, async delete(k) { return m.delete(k); }, async list() { return new Map(m); } },
+      getWebSockets() { return []; }, setWebSocketAutoResponse() {} };
+  })();
+  const relayE = new BrowserRelay(stE, {});
+  const eenv = { FLEET_KV: makeKV(), HUB_TOKEN: "test-token-123", FOURAI_ORACLE_TOKEN: "oracle-token-456",
+    FOURAI_TOKEN_CLAUDE: "agent-claude-1", FOURAI_TOKEN_PICKLE: "agent-pickle-1", RENDER_URL: "",
+    RELAY: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => relayE.fetch(new Request(i, init)) }) } };
+  const seedE = await worker.fetch(new Request(base + "/4ai/state", { method: "POST",
+    headers: { authorization: "Bearer oracle-token-456", "content-type": "application/json" },
+    body: JSON.stringify({ round_id: "r-etc-1", pipeline_at: new Date().toISOString(), pipeline: { progress: "1/4", current: "claude", turns: [] },
+      hub: { build: "abc123def456", in_sync: true, doctor: { level: "ok", codes: [] },
+        quota: { claude_routine_runs: { used: 5, limit: 22, state: "green" } },
+        daily: { day: "2026-12-31", rounds: 40, reward_avg: 7.1, turns: { claude: { done: 20 } } } } }) }), eenv);
+  await worker.fetch(new Request(base + "/push", { method: "POST",
+    headers: { authorization: "Bearer test-token-123", "content-type": "application/json" },
+    body: JSON.stringify({ id: "h1", cpu_pct: 12.5, disk_pct: 40, tests_ok: true, head: "abcdef123456", workers_ok: true }) }), eenv);
+  await worker.fetch(new Request(base + "/ai/board", { method: "POST",
+    headers: { authorization: "Bearer agent-claude-1", "content-type": "application/json" },
+    body: JSON.stringify({ action: "add", title: "ETC 접미사 시험", owner: "pickle" }) }), eenv);
+  check("ETC-B: 준비 — 상태 게시 200", seedE.status === 200, String(seedE.status));
+
+  const hdrOk = (res) => res.headers.get("cache-control") === "private, no-cache" &&
+    res.headers.get("access-control-allow-origin") === "*" &&
+    (res.headers.get("access-control-expose-headers") || "").includes("etag") &&
+    /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/.test(res.headers.get("traceparent") || "");
+  const cfTag = (t, suf) => "W/" + t.replace(/"$/, "-" + suf + '"');
+
+  // /ai/brief — 200 에서 ETag 를 받아 Cloudflare 가 압축 접미사를 붙인 형태로 되돌려 보낸다
+  const eb0 = await worker.fetch(new Request(base + "/ai/brief"), eenv);
+  const btag = eb0.headers.get("etag") || "";
+  check("ETC-B: GET /ai/brief 200 · 강한 ETag 20hex", eb0.status === 200 && /^"[0-9a-f]{20}"$/.test(btag), `${eb0.status} ${btag}`);
+  for (const suf of ["gzip", "br", "deflate", "zstd"]) {
+    const r304 = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": cfTag(btag, suf) } }), eenv);
+    const body304 = await r304.text();
+    check(`ETC-B: /ai/brief If-None-Match W/<etag>-${suf} → 304 · 0B · 같은 ETag · Cache-Control · CORS · traceparent`,
+      r304.status === 304 && body304 === "" && r304.headers.get("etag") === btag && hdrOk(r304),
+      `${r304.status} ${body304.length} ${r304.headers.get("etag")} ${r304.headers.get("cache-control")}`);
+  }
+  const rStrong = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": btag.replace(/"$/, '-gzip"') } }), eenv);
+  check("ETC-B: /ai/brief 강한 태그 \"<etag>-gzip\" → 304", rStrong.status === 304 && (await rStrong.text()) === "");
+  const rUc = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": cfTag(btag, "GZIP") } }), eenv);
+  check("ETC-B: /ai/brief 접미사 대소문자 무시 GZIP → 304", rUc.status === 304);
+  const rAlias = await worker.fetch(new Request(base + "/4ai/brief", { headers: { "if-none-match": cfTag(btag, "br") } }), eenv);
+  check("ETC-B: /4ai/brief 별칭도 W/<etag>-br → 304 · 0B · 헤더 유지", rAlias.status === 304 && (await rAlias.text()) === "" && hdrOk(rAlias));
+  const rList = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": '"x,y", ' + cfTag(btag, "br") } }), eenv);
+  check("ETC-B: /ai/brief 따옴표 안 쉼표 목록 \"x,y\", W/<etag>-br → 304", rList.status === 304);
+  const rStaleB = await worker.fetch(new Request(base + "/ai/brief", { headers: { "if-none-match": 'W/"zzzzzzzzzzzzzzzzzzzz-br"' } }), eenv);
+  check("ETC-B: 낡은 태그 W/\"zzz…-br\" 는 /ai/brief 200 (오탐 없음)", rStaleB.status === 200);
+
+  // /ai/board — 같은 규약
+  const eb1 = await worker.fetch(new Request(base + "/ai/board"), eenv);
+  const btagX = eb1.headers.get("etag") || "";
+  const b1j = await eb1.json();
+  check("ETC-B: GET /ai/board 200 · ETag 20hex · tasks 1", eb1.status === 200 && /^"[0-9a-f]{20}"$/.test(btagX) &&
+    Array.isArray(b1j.tasks) && b1j.tasks.length === 1, `${eb1.status} ${btagX}`);
+  const rb = await worker.fetch(new Request(base + "/ai/board", { headers: { "if-none-match": cfTag(btagX, "br") } }), eenv);
+  const rbBody = await rb.text();
+  check("ETC-B: /ai/board If-None-Match W/<etag>-br → 304 · 0B · 같은 ETag · Cache-Control · CORS · traceparent",
+    rb.status === 304 && rbBody === "" && rb.headers.get("etag") === btagX && hdrOk(rb),
+    `${rb.status} ${rbBody.length} ${rb.headers.get("etag")} ${rb.headers.get("cache-control")}`);
+  const rbGz = await worker.fetch(new Request(base + "/ai/board", { headers: { "if-none-match": cfTag(btagX, "gzip") } }), eenv);
+  check("ETC-B: /ai/board W/<etag>-gzip → 304 · 0B", rbGz.status === 304 && (await rbGz.text()) === "");
+  const rbAlias = await worker.fetch(new Request(base + "/4ai/board", { headers: { "if-none-match": cfTag(btagX, "zstd") } }), eenv);
+  check("ETC-B: /4ai/board 별칭도 W/<etag>-zstd → 304 · 0B · 헤더 유지", rbAlias.status === 304 && (await rbAlias.text()) === "" && hdrOk(rbAlias));
+  const rStaleX = await worker.fetch(new Request(base + "/ai/board", { headers: { "if-none-match": 'W/"zzzzzzzzzzzzzzzzzzzz-gzip"' } }), eenv);
+  check("ETC-B: 낡은 태그 W/\"zzz…-gzip\" 는 /ai/board 200 (오탐 없음)", rStaleX.status === 200);
 }
 
 // 11) 없는 경로
