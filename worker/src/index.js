@@ -6142,6 +6142,74 @@ export const WS_MAX_BUFFERED_BYTES = 262144;   // 256 KiB
 export const WS_FANOUT_SAMPLE_CAP = 64;
 // 2026-12-31 (PR #95): HELLO 능력 협상 — wake hello 프레임의 capabilities 목록(하위 호환: 클라이언트는 모르는 값을 무시하면 된다).
 export const WS_CAPABILITIES = ["ack", "sync", "gap_first", "tombstone", "debounce", "idempotency", "backpressure_4409"];
+// 2027-01-01 (PR #106): Per-Socket Topic Subscription Multiplexing (asynclucas/tv-time + partysub 패턴).
+//  · 소켓마다 받고 싶은 주제(topic) 목록을 hibernation 첨부(att.topics)에 들고, publish 팬아웃에서 kind 가 맞지 않는 소켓은 건너뛴다.
+//  · 0 저장소 쓰기(첨부는 기존 serializeAttachment 그대로) · 새 타이머 0 · ?topics= 도 subscribe 도 안 쓰는 소켓은 ["*"] = 예전과 100% 같다.
+//  · 주제 문자열: 소문자·앞뒤 공백 제거 · 최대 32자 · 허용 문자 [a-z0-9_.*:-] 뿐(그 밖의 문자는 그 주제를 버린다) · 소켓당 최대 16개(MAX_WS_TOPICS).
+export const MAX_WS_TOPICS = 16;
+export const WS_TOPIC_MAX_LEN = 32;
+const WS_TOPIC_RE = /^[a-z0-9_.*:-]+$/;
+// 주제 하나 정규화 — 잘못된 형식(비문자열·빈 문자열·허용 밖 문자)은 "" 로 버린다.
+export function normalizeWsTopic(raw) {
+  if (typeof raw !== "string") return "";
+  const s = raw.trim().toLowerCase();
+  if (!s) return "";
+  if (!WS_TOPIC_RE.test(s)) return "";
+  return s.slice(0, WS_TOPIC_MAX_LEN);
+}
+// 주제 목록(쉼표 문자열 또는 배열) 정규화 — 공백·잘못된 값은 조용히 빼고 중복 제거 · MAX_WS_TOPICS 에서 자른다.
+export function parseWsTopics(input) {
+  const arr = Array.isArray(input) ? input : (typeof input === "string" ? input.split(",") : []);
+  const out = [];
+  for (const raw of arr) {
+    const t = normalizeWsTopic(raw);
+    if (!t || out.includes(t)) continue;
+    out.push(t);
+    if (out.length >= MAX_WS_TOPICS) break;
+  }
+  return out;
+}
+// 업그레이드 URL 의 ?topics= — 없거나 비어 있으면 ["*"](전부 · 기존과 같다).
+//  값이 있는데 유효한 주제가 하나도 없으면 [](아무것도 받지 않는다) — 잘못된 값이 조용히 "전부"로 넓어지지 않게 한다.
+export function wsTopicsFromQuery(raw) {
+  if (raw === null || raw === undefined) return ["*"];
+  if (typeof raw === "string" && raw.trim() === "") return ["*"];
+  return parseWsTopics(raw);
+}
+// 주제 일치 판정 — topics 가 없거나(undefined/null) 비어 있거나 "*" 를 품으면 전부 true.
+//  · 정확 일치 t === kind · 접두 와일드카드 t 가 ":*" 또는 ".*" 로 끝나면 kind 가 그 접두(콜론/점 포함)로 시작할 때 true.
+//  · 예: "board" ↔ "board" · "board:*" ↔ "board:update"(↔ "node:ping" 은 false) · "board.*" ↔ "board.update".
+export function topicMatches(topics, kind) {
+  if (!Array.isArray(topics) || topics.length === 0) return true;
+  const k = typeof kind === "string" ? kind.trim().toLowerCase() : "";
+  for (const raw of topics) {
+    const t = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+    if (!t) continue;
+    if (t === "*") return true;
+    if (t === k) return true;
+    if (t.endsWith(":*") && k.startsWith(t.slice(0, -1))) return true;
+    if (t.endsWith(".*") && k.startsWith(t.slice(0, -1))) return true;
+  }
+  return false;
+}
+// 이벤트의 주제(kind) — 실제 허브 이벤트는 type 이 kind(wakeLine 의 kind 와 같은 규칙: type → kind → topic → event → "event").
+export function eventKindOf(e) {
+  if (!e || typeof e !== "object") return "event";
+  for (const k of ["type", "kind", "topic", "event"]) {
+    const v = e[k];
+    if (typeof v === "string" && v.trim()) return v.trim().toLowerCase();
+  }
+  return "event";
+}
+// 소켓 첨부(att) 기준 판정 — 옛 소켓처럼 첨부에 topics 키가 없으면 전부 받는다(하위 호환 100%).
+//  주의: 첨부에 topics 가 있고 빈 배열이면 "아무것도 안 받음" — unsubscribe 로 비었다고 "*" 로 되넓히지 않는다.
+export function socketTopicsAllow(att, kind) {
+  if (!att || typeof att !== "object" || !Object.prototype.hasOwnProperty.call(att, "topics")) return true;
+  const t = att.topics;
+  if (!Array.isArray(t)) return true;
+  if (t.length === 0) return false;
+  return topicMatches(t, kind);
+}
 // 2026-12-30: 타이머 0개 Per-Agent Token Bucket — 경과 시간만으로 충전(hibernation 100% 보존) · 관대한 기본값(정상 다중 에이전트 트래픽은 안 걸린다)
 export const EVENTS_RATE_PER_SEC = 10;          // source 당 초당 보충 토큰(env.EVENTS_RATE_PER_SEC)
 export const EVENTS_RATE_BURST = 60;            // source 당 버킷 최대 크기(env.EVENTS_RATE_BURST)
@@ -6432,6 +6500,9 @@ async function eventsWsResponse(request, env) {
   // 2026-12-29: debounce·dedupe 끄기 스위치를 DO 까지 넘긴다(안 넘기면 공개 주소에서는 옵트아웃이 먹지 않는다).
   if (["0", "false"].includes(String(url.searchParams.get("debounce") || "").toLowerCase())) q.set("debounce", "0");
   if (["0", "false"].includes(String(url.searchParams.get("dedupe") || "").toLowerCase())) q.set("dedupe", "0");
+  // 2027-01-01 (PR #106): ?topics= 를 DO 까지 넘긴다(없으면 안 넘긴다 — DO 기본 ["*"] · 예전과 같다).
+  const topicsRaw = url.searchParams.get("topics");
+  if (topicsRaw !== null) q.set("topics", topicsRaw.slice(0, 512));
   const last = String(request.headers.get("last-event-id") || url.searchParams.get("last_id") || "").slice(0, 24);
   // 101 응답은 webSocket 속성이 붙어야 하므로 SSE 처럼 새 Response 로 감싸지 않고 그대로 돌려준다.
   // 업그레이드 요청은 원래 request 를 이어받아 새 주소로만 바꿔 넘긴다(Upgrade · Sec-WebSocket-* 헤더 보존).
@@ -6701,6 +6772,7 @@ export class FleetEventHub {
     this.wsFanoutIdx = 0;              // 2027-01-01 (PR #103): 링 버퍼에서 다음에 덮어쓸 칸
     this.wsFanoutTotal = 0;            // 2027-01-01 (PR #103): recordFanoutMs 가 받아들인 누적 표본 수(ws_fanout_total)
     this.wsFanoutSerialized = 0;       // 2027-01-01 (PR #105): publish 팬아웃에서 실제로 만든 직렬화 문자열 수(full 1 + wake 1 이 상한 · ws_fanout_serialized)
+    this.wsTopicFiltered = 0;          // 2027-01-01 (PR #106): 팬아웃에서 토픽 불일치로 건너뛴 소켓 전송 수(ws_topic_filtered · 이번 인스턴스 · 0 저장소 쓰기)
     this.wsCloseCodes = {};            // 2027-01-01 (PR #97): 피어 close code 문자열 → 횟수 (최대 16키 · 초과는 "other" 로 합산 · ws_close_codes)
     this.wsCloseTotal = 0;             // 2027-01-01 (PR #97): 이번 인스턴스에서 webSocketClose 가 관측한 누적 close 수(ws_close_total)
     this.wsLastClose = null;           // 2027-01-01 (PR #97): 마지막 close 관측 { code, reason, wasClean, at, slot } (ws_last_close)
@@ -6832,6 +6904,7 @@ export class FleetEventHub {
           ws_fanout_ms_p95: fanoutStats.ws_fanout_ms_p95,
           ws_fanout_ms_max: fanoutStats.ws_fanout_ms_max,
           ws_fanout_serialized: this.wsFanoutSerialized || 0,
+          ws_topic_filtered: this.wsTopicFiltered || 0,
           ws_rate_limited: this.rateLimited || 0,
           ws_compacted_total: this.compactedTotal || 0,
           ws_durable_nonces: durableNonces,
@@ -7384,7 +7457,9 @@ export class FleetEventHub {
         this.dlqPush(item, "evicted");
         continue;
       }
-      const ws = this.wsSocketInfo().filter((x) => x.synced !== false && !(typeof x.ws.readyState === "number" && x.ws.readyState !== 1));
+      // 2027-01-01 (PR #106): 토픽을 따르는 소켓만 재전송 대상 — 기본 ["*"] · 옛 소켓(첨부에 topics 없음)은 예전과 같다.
+      const ekind = eventKindOf(e);
+      const ws = this.wsSocketInfo().filter((x) => x.synced !== false && this.wsTopicsAllow(x, ekind) && !(typeof x.ws.readyState === "number" && x.ws.readyState !== 1));
       const hasSse = this.clients.size > 0;
       let ok = 0, deferred = 0;
       if (ws.length || hasSse) {
@@ -7449,11 +7524,25 @@ export class FleetEventHub {
       let a = {};
       try { a = ws.deserializeAttachment() || {}; } catch (_) { a = {}; }
       if (a && a.replaced === true) continue;   // 톰스톤 — 슬롯 소유권을 잃은 superseded 소켓
+      // 2027-01-01 (PR #106): 토픽 구독 목록 — 첨부에 topics 가 있으면 그대로, 없으면(옛 소켓) null + hasTopics:false(= 전부 받음).
+      const hasTopics = Array.isArray(a.topics) && Object.prototype.hasOwnProperty.call(a, "topics");
       out.push({ ws, label: typeof a.slot === "string" ? a.slot : "", since: Number(a.since) || 0,
         wake: a.wake === true, synced: a.synced !== false, debounce: a.wake === true && a.debounce !== false,
-        ackedSeq: Number(a.ackedSeq) || 0 });
+        ackedSeq: Number(a.ackedSeq) || 0,
+        hasTopics, topics: hasTopics ? a.topics.slice(0, MAX_WS_TOPICS) : null });
     }
     return out;
+  }
+
+  // 2027-01-01 (PR #106): 토픽 구독 판정 — x 는 wsSocketInfo() 항목.
+  //  · 첨부에 topics 키가 없는 옛 소켓(hasTopics:false)은 전부 받는다(하위 호환 100%).
+  //  · topics 가 빈 배열이면 아무것도 안 받는다(unsubscribe 로 비었다고 "*" 로 되넓히지 않는다).
+  wsTopicsAllow(x, kind) {
+    if (!x || x.hasTopics !== true) return true;
+    const t = Array.isArray(x.topics) ? x.topics : null;
+    if (!t) return true;
+    if (t.length === 0) return false;
+    return topicMatches(t, kind);
   }
 
   // 2027-01-01 (PR #103): 팬아웃 지연 표본 하나를 64칸 링 버퍼에 기록한다(저장소 쓰기 0 · 타이머 0).
@@ -7580,10 +7669,13 @@ export class FleetEventHub {
     if (syncFirst) att.synced = false;     // sync 메시지가 올 때까지 live 를 받지 않는다(Replay XOR Live)
     if (!debounce) att.debounce = false;   // wake 묶음 끄기 — 안 적으면 기본(묶음)
     if (prevAck > 0) att.ackedSeq = prevAck;
+    // 2027-01-01 (PR #106): ?topics=board,node — 없거나 비어 있으면 ["*"](전부 · 예전과 같은 첨부 + topics 한 칸).
+    att.topics = wsTopicsFromQuery(url.searchParams.get("topics"));
     this.safeSerializeAttachment(server, att);
     try {
       if (hello) server.send(wake ? wakeHello(hello, this.n || null, this.wsEpoch) : `event: hello\ndata: ${hello}\n\n`);
-      if (lastId && !syncFirst) for (const e of this.recent) if (e.n > lastId) server.send(wake ? wakeLine(e) : renderSse(e));
+      // 2027-01-01 (PR #106): last_id 메꾸기도 토픽을 따른다(기본 ["*"] 소켓은 예전과 100% 같다).
+      if (lastId && !syncFirst) for (const e of this.recent) if (e.n > lastId && socketTopicsAllow(att, eventKindOf(e))) server.send(wake ? wakeLine(e) : renderSse(e));
     } catch (_) { /* 방금 연 소켓 */ }
     // 2026-12-29: 재연결이 Outbox 에 밀린 전달 실패를 펀다(받는 곳이 돌아왔을 때).
     if (this.outbox && this.outbox.length) { try { await this.retryOutbox(); } catch (_) { /* 재시도 실패는 연결을 막지 않는다 */ } }
@@ -7726,11 +7818,15 @@ export class FleetEventHub {
       return wakeText;
     };
     const ws = this.wsSocketInfo();
+    // 2027-01-01 (PR #106): 이 이벤트의 주제(kind) — 토픽 구독 소켓은 kind 가 맞을 때만 받는다(기본 ["*"] 는 전부).
+    const ekind = eventKindOf(e);
     // 2027-01-01 (PR #103): 팬아웃 루프 처리 지연 — 실제로 소켓에 넘긴(시도한) 게 1개 이상일 때만 표본 하나를 남긴다.
     const t0 = Date.now();
     let fanoutAttempted = 0;
     for (const x of ws) {
       if (x.synced === false) continue;     // sync-first — sync 전에는 live 를 보내지 않는다(밀린 것은 sync 가 recent 에서 replay)
+      // 2027-01-01 (PR #106): Per-Socket Topic Subscription — 토픽이 이 이벤트 kind 와 맞지 않으면 건너뛴다(보내기 전에 거른다 — 직렬화도 안 한다).
+      if (!this.wsTopicsAllow(x, ekind)) { this.wsTopicFiltered = (this.wsTopicFiltered || 0) + 1; continue; }
       fanoutAttempted++;
       if (x.wake) {
         // 2026-12-29: wake 소켓은 기본으로 burst 묶음(debounce). ?debounce=0|false · a.debounce=false 만 즉시.
@@ -7793,12 +7889,18 @@ export class FleetEventHub {
     const done = b.done; b.done = null;
     try {
       if (typeof ws.readyState === "number" && ws.readyState !== 1) throw new Error("not_open");
-      // 1건이면 예전과 같은 모양 그대로 — count>1 일 때만 count · first_seq 를 더한다.
-      // 2027-01-01 (PR #105): 같은 이벤트의 1줄 wake 는 wakeLineOnce 캐시에서 — 디바운스 flush 가 여러 소켓이어도 직렬화는 한 번.
-      const outText = b.count > 1 ? wakeBurstLine(b.last, b.count, b.first.n) : wakeLineOnce(b.last);
-      if (b.count > 1) this.wsDebounced = (this.wsDebounced || 0) + (b.count - 1);
-      // 2026-12-30: 백프레셔 상한을 넘은 피어면 지금 보내지 않고 outbox 로 미룬다(소켓은 유지).
-      this.wsSend(ws, outText, b.last);
+      // 2027-01-01 (PR #106): 디바운스로 묶어 둔 사이 unsubscribe 로 더 이상 토픽이 맞지 않으면 보내지 않는다(구독 안 한 이벤트는 outbox 로도 안 간다).
+      let curAtt = null;
+      try { curAtt = typeof ws.deserializeAttachment === "function" ? ws.deserializeAttachment() : null; } catch (_) { curAtt = null; }
+      if (!socketTopicsAllow(curAtt, eventKindOf(b.last))) { /* 토픽 필터로 버림 */ }
+      else {
+        // 1건이면 예전과 같은 모양 그대로 — count>1 일 때만 count · first_seq 를 더한다.
+        // 2027-01-01 (PR #105): 같은 이벤트의 1줄 wake 는 wakeLineOnce 캐시에서 — 디바운스 flush 가 여러 소켓이어도 직렬화는 한 번.
+        const outText = b.count > 1 ? wakeBurstLine(b.last, b.count, b.first.n) : wakeLineOnce(b.last);
+        if (b.count > 1) this.wsDebounced = (this.wsDebounced || 0) + (b.count - 1);
+        // 2026-12-30: 백프레셔 상한을 넘은 피어면 지금 보내지 않고 outbox 로 미룬다(소켓은 유지).
+        this.wsSend(ws, outText, b.last);
+      }
     } catch (_) { this.outboxAdd(b.last, "send_failed"); try { ws.close(1011, "send_failed"); } catch (_) { /* 이미 닫힘 */ } }
     try { if (typeof done === "function") done(); } catch (_) { /* 없음 */ }
   }
@@ -7862,6 +7964,29 @@ export class FleetEventHub {
       try { ws.send(JSON.stringify({ type: "mode", ok: true, mode: a.wake ? "wake" : "full" })); } catch (_) { /* 닫힘 */ }
       return;
     }
+    if (m.type === "subscribe" || m.type === "unsubscribe") {
+      // 2027-01-01 (PR #106): Per-Socket Topic Subscription —
+      //  {"type":"subscribe","topics":["board","node"]} → 합집합(최대 16개) · {"type":"unsubscribe","topics":["node"]} → 제거.
+      //  topics 가 바뀐 소켓만 첨부를 다시 쓴다(저장소 쓰기 0 · 바뀐 게 없으면 serializeAttachment 도 안 부른다).
+      //  해제로 빈 배열이 되면 그대로 [] (아무것도 안 받는다) — "*" 로 되넓히지 않는다. 응답은 둘 다 {"type":"subscribed",topics:[...]}.
+      let a = {};
+      try { a = ws.deserializeAttachment() || {}; } catch (_) { a = {}; }
+      const cur = Array.isArray(a.topics) ? parseWsTopics(a.topics) : ["*"];
+      const incoming = parseWsTopics(m.topics !== undefined ? m.topics : m.topic);
+      let next;
+      if (m.type === "subscribe") {
+        const set = new Set(cur);
+        for (const t of incoming) { if (set.size >= MAX_WS_TOPICS) break; set.add(t); }
+        next = [...set].slice(0, MAX_WS_TOPICS);
+      } else {
+        const drop = new Set(incoming);
+        next = cur.filter((t) => !drop.has(t));
+      }
+      const changed = next.length !== cur.length || next.some((t, i) => t !== cur[i]);
+      if (changed) { a.topics = next; this.safeSerializeAttachment(ws, a); }
+      try { ws.send(JSON.stringify({ type: "subscribed", topics: next })); } catch (_) { /* 닫힘 */ }
+      return;
+    }
     if (m.type === "ack") {
       // 2026-12-29: 명시적 커서 이동 — {type:"ack", seq:N} → 슬롯 ackedSeq 를 단조 증가(역행 무시)로 기록,
       //  첨부(serializeAttachment) + DO 저장소(ev:ack:<slot>, 비어 있지 않은 slot 만) 에 두고 {type:"acked", slot, seq} 로 답한다.
@@ -7895,7 +8020,7 @@ export class FleetEventHub {
       let a = {};
       try { a = ws.deserializeAttachment() || {}; } catch (_) { a = {}; }
       const wake = a.wake === true;
-      for (const e of this.recent) if (e.n > lastId) { try { ws.send(wake ? wakeLine(e) : renderSse(e)); } catch (_) { break; } }
+      for (const e of this.recent) if (e.n > lastId && socketTopicsAllow(a, eventKindOf(e))) { try { ws.send(wake ? wakeLine(e) : renderSse(e)); } catch (_) { break; } }
       return;
     }
     if (m.type === "sync") {
@@ -7960,6 +8085,8 @@ export class FleetEventHub {
       } else {
         for (const e of this.recent) {
           if (!(e.n > afterSeq)) continue;
+          // 2027-01-01 (PR #106): replay 도 토픽을 따른다 — 기본 ["*"] · 옛 소켓은 예전과 100% 같다.
+          if (!socketTopicsAllow(a, eventKindOf(e))) continue;
           try { ws.send(wake ? wakeLine(e) : renderSse(e)); replayed++; } catch (_) { break; }
         }
       }
