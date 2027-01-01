@@ -6,7 +6,7 @@ import worker, { BrowserRelay, FleetEventHub, verifyHmacEnvelope, hmacSignEnvelo
   WS_MAX_FRAME_CHARS, WS_MAX_RELAY_FRAME_CHARS, wsFrameTooLarge, wsSendableCloseCode, safeClosePeer,
   boardEtagOf, hmacKidOf, parseHmacSig,
   validateHlc, hlcCompare, hlcMerge, canonicalJson, sha256HexSync, MAX_HLC_FUTURE_SKEW_MS, WS_BACKPRESSURE_HIGH_WATER,
-  WS_BACKPRESSURE_CLOSE_WATER, WS_CAPABILITIES, WS_MAX_BUFFERED_BYTES,
+  WS_BACKPRESSURE_CLOSE_WATER, WS_CAPABILITIES, WS_MAX_BUFFERED_BYTES, WS_FANOUT_SAMPLE_CAP,
   tokenBucketTake, EVENTS_RATE_PER_SEC, EVENTS_RATE_BURST, EVENTS_RECENT_TTL_MS,
   createDurableNonceStore, DURABLE_NONCE_MAX, DURABLE_NONCE_KEY } from "../src/index.js";
 
@@ -7630,6 +7630,129 @@ check("mcp 후행 슬래시 허용", r.status === 200 && (await r.json()).result
   } finally {
     globalThis.Response = RealResponseB;
     if (hadPairB) globalThis.WebSocketPair = RealPairB; else delete globalThis.WebSocketPair;
+  }
+}
+
+// 16-WSL) 2027-01-01 (PR #103) — WS 팬아웃 지연 p50/p95/max (고정 64칸 링 버퍼 · ws_fanout_*)
+{
+  class WsFakeL {
+    constructor() { this.att = null; this.sent = []; this.closed = false; this.readyState = 1; this.closeCalls = []; }
+    serializeAttachment(a) { this.att = JSON.parse(JSON.stringify(a)); }
+    deserializeAttachment() { return this.att ? JSON.parse(JSON.stringify(this.att)) : null; }
+    send(s) { if (this.closed || this.readyState !== 1) throw new Error("closed"); this.sent.push(s); }
+    close(code, reason) { this.closed = true; this.closeCalls.push([code, reason]); this.closeCode = code; this.closeReason = reason; this.readyState = 2; }
+  }
+  function wsStateL() {
+    const m = new Map(); const sockets = [];
+    return {
+      _m: m, _sockets: sockets,
+      storage: {
+        async get(k) { return m.has(k) ? JSON.parse(JSON.stringify(m.get(k))) : undefined; },
+        async put(k, v) { m.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { return m.delete(k); },
+        async list() { return new Map(m); },
+      },
+      acceptWebSocket(ws, tags) { ws.tags = tags; sockets.push(ws); },
+      getWebSockets() { return sockets.slice(); },
+      setWebSocketAutoResponse(p) { this._auto = p; },
+      waitUntil(p) { (this._waits = this._waits || []).push(p); },
+    };
+  }
+  const RealResponseL = globalThis.Response;
+  const hadPairL = Object.prototype.hasOwnProperty.call(globalThis, "WebSocketPair");
+  const RealPairL = globalThis.WebSocketPair;
+  class NodeResponse101l extends RealResponseL {
+    constructor(body, init) {
+      if (init && Number(init.status) === 101) { super(null, { headers: init.headers || {} }); this._wsStatus = 101; this.webSocket = init.webSocket || null; }
+      else super(body, init);
+    }
+    get status() { return this._wsStatus || super.status; }
+  }
+  globalThis.Response = NodeResponse101l;
+  globalThis.WebSocketPair = class { constructor() { this[0] = { side: "client" }; this[1] = new WsFakeL(); this[1].side = "server"; } };
+  const connL = async (hub, st, qs) => {
+    await hub.fetch(new Request("https://events/ws?" + qs, { headers: { upgrade: "websocket" } }));
+    return st._sockets[st._sockets.length - 1];
+  };
+  const statsL = async (hub) => (await hub.fetch(new Request("https://events/stats"))).json();
+  try {
+    // WSL-1) 상수 · 기본 /stats 5필드 (0 · 0 · null · null · null) + 기존 필드 유지
+    check("WSL: WS_FANOUT_SAMPLE_CAP = 64", WS_FANOUT_SAMPLE_CAP === 64, String(WS_FANOUT_SAMPLE_CAP));
+    const stL0 = wsStateL();
+    const hubL0 = new FleetEventHub(stL0, { EVENTS_PING_MS: "60000" });
+    const sjL0 = await statsL(hubL0);
+    check("WSL: 기본 /stats — ws_fanout_total 0 · ws_fanout_samples 0 · p50/p95/max null · 기존 필드 유지 · 저장소 쓰기 0",
+      sjL0.ws_fanout_total === 0 && sjL0.ws_fanout_samples === 0 && sjL0.ws_fanout_ms_p50 === null &&
+      sjL0.ws_fanout_ms_p95 === null && sjL0.ws_fanout_ms_max === null &&
+      typeof sjL0.ws_unsynced === "number" && typeof sjL0.ws_epoch === "string" && typeof sjL0.ws_close_total === "number" &&
+      typeof sjL0.ws_errors_total === "number" && typeof sjL0.ws_backpressure_drops === "number" && stL0._m.size === 0,
+      JSON.stringify({ t: sjL0.ws_fanout_total, s: sjL0.ws_fanout_samples, p50: sjL0.ws_fanout_ms_p50, w: stL0._m.size }));
+
+    // WSL-2) 표본 기록 → 정확한 p50/p95/max (정렬 사본 · 순서 뒤섞어도 같다)
+    const hubL1 = new FleetEventHub(wsStateL(), { EVENTS_PING_MS: "60000" });
+    for (const v of [10, 1, 9, 2, 8, 3, 7, 4, 6, 5]) hubL1.recordFanoutMs(v);
+    const sjL1 = await statsL(hubL1);
+    check("WSL: 1..10 기록 → samples 10 · total 10 · p50 5 · p95 10 · max 10",
+      sjL1.ws_fanout_samples === 10 && sjL1.ws_fanout_total === 10 && sjL1.ws_fanout_ms_p50 === 5 &&
+      sjL1.ws_fanout_ms_p95 === 10 && sjL1.ws_fanout_ms_max === 10,
+      JSON.stringify({ s: sjL1.ws_fanout_samples, t: sjL1.ws_fanout_total, p50: sjL1.ws_fanout_ms_p50, p95: sjL1.ws_fanout_ms_p95, m: sjL1.ws_fanout_ms_max }));
+
+    // WSL-3) 80개 밀어 넣기 → 64칸 링 버퍼(최근 64개 = 17..80) · total 80
+    const hubL2 = new FleetEventHub(wsStateL(), { EVENTS_PING_MS: "60000" });
+    for (let i = 1; i <= 80; i++) hubL2.recordFanoutMs(i);
+    const sjL2 = await statsL(hubL2);
+    check("WSL: 80개 기록 → ws_fanout_samples 64 · ws_fanout_total 80 · 버퍼 길이 64 · p50 48 · p95 77 · max 80",
+      sjL2.ws_fanout_samples === 64 && sjL2.ws_fanout_total === 80 && hubL2.wsFanoutSamples.length === 64 &&
+      sjL2.ws_fanout_ms_p50 === 48 && sjL2.ws_fanout_ms_p95 === 77 && sjL2.ws_fanout_ms_max === 80 &&
+      hubL2.wsFanoutSamples.includes(17) && hubL2.wsFanoutSamples.includes(80) && !hubL2.wsFanoutSamples.includes(16),
+      JSON.stringify({ s: sjL2.ws_fanout_samples, t: sjL2.ws_fanout_total, len: hubL2.wsFanoutSamples.length, p50: sjL2.ws_fanout_ms_p50, p95: sjL2.ws_fanout_ms_p95, m: sjL2.ws_fanout_ms_max }));
+
+    // WSL-4) 음수 · NaN · Infinity · 숫자 아닌 값은 조용히 무시 · 0 클램프 · 소수 둘째 자리 반올림
+    const hubL3 = new FleetEventHub(wsStateL(), { EVENTS_PING_MS: "60000" });
+    const rej = hubL3.recordFanoutMs(-5) === false && hubL3.recordFanoutMs(NaN) === false && hubL3.recordFanoutMs(Infinity) === false &&
+      hubL3.recordFanoutMs(-Infinity) === false && hubL3.recordFanoutMs("12") === false && hubL3.recordFanoutMs(null) === false &&
+      hubL3.recordFanoutMs(undefined) === false;
+    const sjL3a = await statsL(hubL3);
+    const acc0 = hubL3.recordFanoutMs(0) === true;
+    hubL3.recordFanoutMs(1.236);
+    const sjL3b = await statsL(hubL3);
+    check("WSL: 음수·NaN·Infinity·비숫자 무시(총 0 · null) · 0 기록 → 0 · 1.236 → 1.24 반올림 · total 2 · samples 2",
+      rej && sjL3a.ws_fanout_total === 0 && sjL3a.ws_fanout_samples === 0 && sjL3a.ws_fanout_ms_p50 === null &&
+      acc0 && sjL3b.ws_fanout_samples === 2 && sjL3b.ws_fanout_total === 2 && sjL3b.ws_fanout_ms_p50 === 0 &&
+      sjL3b.ws_fanout_ms_p95 === 1.24 && sjL3b.ws_fanout_ms_max === 1.24 && Object.is(hubL3.wsFanoutSamples[0], 0),
+      JSON.stringify({ rej, a: sjL3a, b: sjL3b, buf: hubL3.wsFanoutSamples }));
+
+    // WSL-5) 연결된 WS 소켓에 라이브 이벤트 publish → ws_fanout_total >= 1 · 소켓은 그대로 받는다 · 소켓 없는 publish 는 표본 없음
+    const stL5 = wsStateL();
+    const hubL5 = new FleetEventHub(stL5, { EVENTS_PING_MS: "60000" });
+    const hubL5e = new FleetEventHub(wsStateL(), { EVENTS_PING_MS: "60000" });
+    await hubL5e.publish({ type: "note", text: "wsl-nosock", at: "2027-01-01T05:00:00.000Z" });
+    const sjL5e = await statsL(hubL5e);
+    const wl5 = await connL(hubL5, stL5, "slot=wsl-1&mode=wake&debounce=0");
+    const pl5 = await hubL5.publish({ type: "note", text: "wsl-live", at: "2027-01-01T05:00:01.000Z" });
+    const sjL5 = await statsL(hubL5);
+    check("WSL: WS 연결 뒤 publish → ws_fanout_total 1 · ws_fanout_samples 1 · p50/p95/max 숫자(>=0) · 소켓 sent 1 · 소켓 없으면 표본 0",
+      sjL5.ws_fanout_total === 1 && sjL5.ws_fanout_samples === 1 &&
+      typeof sjL5.ws_fanout_ms_p50 === "number" && sjL5.ws_fanout_ms_p50 >= 0 &&
+      sjL5.ws_fanout_ms_p95 === sjL5.ws_fanout_ms_max && sjL5.ws_fanout_ms_max >= sjL5.ws_fanout_ms_p50 &&
+      wl5.sent.length === 1 && JSON.parse(wl5.sent[0]).seq === pl5.id &&
+      sjL5e.ws_fanout_total === 0 && sjL5e.ws_fanout_ms_max === null,
+      JSON.stringify({ s: sjL5, sent: wl5.sent.length, e: sjL5e.ws_fanout_total }));
+
+    // WSL-6) 워커 경유 GET /ai/events?stats=1 → 새 5필드 + 기존 필드 유지
+    const wenvL = { FLEET_KV: makeKV(), EVENTS: { idFromName: (n) => n, get: () => ({ fetch: (i, init) => hubL5.fetch(new Request(i, init)) }) } };
+    const wresL = await worker.fetch(new Request(base + "/ai/events?stats=1"), wenvL);
+    const wjL = await wresL.json();
+    check("WSL: 워커 경유 GET /ai/events?stats=1 → ws_fanout_total · ws_fanout_samples · ws_fanout_ms_p50/p95/max + 기존(ws_unsynced·ws_epoch·ws_close_total·ws_errors_total·ws_backpressure_drops) 유지",
+      wresL.status === 200 && wjL.ok === true && wjL.ws_fanout_total === 1 && wjL.ws_fanout_samples === 1 &&
+      typeof wjL.ws_fanout_ms_p50 === "number" && typeof wjL.ws_fanout_ms_p95 === "number" && typeof wjL.ws_fanout_ms_max === "number" &&
+      typeof wjL.ws_unsynced === "number" && wjL.ws_epoch === hubL5.wsEpoch && typeof wjL.ws_close_total === "number" &&
+      typeof wjL.ws_errors_total === "number" && typeof wjL.ws_backpressure_drops === "number" && typeof wjL.ws_epoch_mismatches === "number",
+      JSON.stringify({ st: wresL.status, t: wjL.ws_fanout_total, s: wjL.ws_fanout_samples, p50: wjL.ws_fanout_ms_p50 }).slice(0, 300));
+    wl5.closed = true;
+  } finally {
+    globalThis.Response = RealResponseL;
+    if (hadPairL) globalThis.WebSocketPair = RealPairL; else delete globalThis.WebSocketPair;
   }
 }
 
