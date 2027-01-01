@@ -6220,6 +6220,35 @@ let microCacheL2Override = null;  // 시험용 주입 Cache (null 이면 전역 
 let microCacheL2Hits = 0, microCacheL2Fast304 = 0, microCacheL2Misses = 0, microCacheL2Errors = 0;
 const microCacheCtxOfEnv = new WeakMap();   // 요청 env(프록시) → ctx — kvWrite 처럼 ctx 인자가 없는 무효화에서 waitUntil 을 쓰려고
 
+// 2027-01-01 (PR #113): isolate 정체성 관측 — 휘발성 isolate_id(8자) · isolate_uptime_s · x-hub-isolate 헤더.
+//  왜 — micro_cache 카운터(hits · fast304 · misses · l2_*)는 isolate 마다 따로 쌓이는 인메모리 값이라
+//  같은 PoP 여도 요청이 다른 isolate 에 떨어지면 0 에서 다시 시작한다(per-isolate 착시 · T648).
+//  응답의 x-hub-isolate 가 같으면 L1(HIT · revalidated-fast), 다르면 PoP 공유 L2(l2-hit · l2-revalidated-fast) 라는 것을
+//  클라이언트에서 즉시 검증한다. /health micro_cache 의 scope:"per-isolate" 로 이 카운터가 isolate 하나의 값임을 명시한다.
+//  안전 — 모듈 최상위(global scope)에서 crypto 를 만지지 않는다: workerd 는 전역 스코프에서 crypto.randomUUID() 를
+//  부르면 CF 1101 예외를 던진다(kentcdodds/kentcdodds.com 0227bc3 사례). 첫 요청 때 lazy 로 한 번만 만들고 그 뒤로는 그대로 쓴다.
+//  · 휘발성 — isolate 가 새로 뜨면 값이 바뀐다(영속 · 저장소 쓰기 0 · 타이머 0).
+//  · 표시 전용 — ETag · 본문 · 캐시 적중 로직 · 기존 헤더는 한 글자도 바뀌지 않는다.
+export const HUB_ISOLATE_HEADER = "x-hub-isolate";
+export const MICRO_CACHE_SCOPE = "per-isolate";
+let _isolateId = null;
+let _isolateBootMs = null;
+export function getIsolateInfo() {
+  if (_isolateId === null) {
+    // crypto 접근 자체가 던지는 환경(global scope · CF 1101)에서도 죽지 않는다 — 대체 난수로 8자.
+    let raw = "";
+    try {
+      const c = (typeof crypto !== "undefined" && crypto) ? crypto : null;
+      if (c && typeof c.randomUUID === "function") raw = String(c.randomUUID());
+    } catch (_) { raw = ""; }
+    if (!raw) raw = Math.random().toString(16).slice(2) + Math.random().toString(16).slice(2);
+    _isolateId = String(raw).slice(0, 8).padEnd(8, "0");   // 8자 — UUID 앞 8hex, 대체 난수도 8자로 채운다
+    _isolateBootMs = Date.now();
+  }
+  return { isolate_id: _isolateId,
+    isolate_uptime_s: Math.max(0, Math.floor((Date.now() - _isolateBootMs) / 1000)) };
+}
+
 export function setMicroCacheEnabled(on) {
   const prev = microCacheEnabled;
   microCacheEnabled = !!on;
@@ -6303,12 +6332,17 @@ export function getMicroCacheStats(env) {
   const good = microCacheHits + microCacheFast304 + microCacheL2Hits + microCacheL2Fast304;
   const total = good + microCacheMisses;
   const hitRatePct = total > 0 ? Math.round((good / total) * 1000) / 10 : 0;
+  // 2027-01-01 (PR #113): scope · isolate_id · isolate_uptime_s 를 덧붙인다 — 이 카운터가 per-isolate 값임을 명시(기존 필드 무변경).
+  const iso = getIsolateInfo();
   return { enabled: microCacheEnabled, size: microCache.size, gen: microCacheGen,
     hits: microCacheHits, fast304: microCacheFast304, misses: microCacheMisses,
     hit_rate_pct: hitRatePct,
     ttl_ms: MICRO_CACHE_TTL_MS, max_entries: MICRO_CACHE_MAX_ENTRIES,
     l2_enabled: microCacheL2Allowed(env),
-    l2_hits: microCacheL2Hits, l2_fast304: microCacheL2Fast304, l2_misses: microCacheL2Misses, l2_errors: microCacheL2Errors };
+    l2_hits: microCacheL2Hits, l2_fast304: microCacheL2Fast304, l2_misses: microCacheL2Misses, l2_errors: microCacheL2Errors,
+    scope: MICRO_CACHE_SCOPE,
+    isolate_id: iso.isolate_id,
+    isolate_uptime_s: iso.isolate_uptime_s };
 }
 export function resetMicroCacheStats() {
   microCacheHits = 0; microCacheFast304 = 0; microCacheMisses = 0;
@@ -10396,6 +10430,10 @@ const PUBLIC_READ = new Set(["/status", "/4ai/brief", "/4ai/board", "/board", "/
   "/4ai/state", "/4ai/history", "/4ai/health", "/memory", "/relay/status", "/last-tick", "/4ai/pause", "/pause",
   "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource", "/.well-known/openid-configuration"]);
 
+// 2027-01-01 (PR #113): x-hub-isolate 를 붙이는 PUBLIC_READ 경로 — /ai/* 별칭은 route() 에서 /4ai/* 로 바뀌므로 정규 경로만 적는다.
+//   /board 는 /4ai/board 의 기존 별칭이다. 다른 PUBLIC_READ 경로(/status · /4ai/events …)에는 붙이지 않는다.
+const ISOLATE_HEADER_PATHS = new Set(["/4ai/brief", "/4ai/board", "/board", "/4ai/glance"]);
+
 export default {
   async fetch(request, env, ctx) {
     // 2026-12-29 W3C traceparent — 들어온 값이 유효하면 trace_id 유지 + 새 span_id, 없거나 위조면 새로 만든다.
@@ -10410,7 +10448,9 @@ export default {
         let path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
         if (path === "/ai") path = "/4ai";
         else if (path.startsWith("/ai/")) path = "/4ai/" + path.slice(4);
-        if (PUBLIC_READ.has(path)) { try { res.headers.set("access-control-allow-origin", "*"); res.headers.set("access-control-expose-headers", "traceparent, etag, server-timing, x-cache-status"); } catch (_) { /* 불변 헤더 */ } }
+        if (PUBLIC_READ.has(path)) { try { res.headers.set("access-control-allow-origin", "*"); res.headers.set("access-control-expose-headers", "traceparent, etag, server-timing, x-cache-status, x-hub-isolate"); } catch (_) { /* 불변 헤더 */ } }
+        // 2027-01-01 (PR #113): /ai/brief · /ai/board · /ai/glance(+ /4ai/* · /board 별칭) 의 200 · 304 · HEAD 응답에 isolate id.
+        if (ISOLATE_HEADER_PATHS.has(path)) { try { res.headers.set(HUB_ISOLATE_HEADER, getIsolateInfo().isolate_id); } catch (_) { /* 불변 헤더 */ } }
       }
       try { res.headers.set("traceparent", outTp); } catch (_) { /* 101 업그레이드 등 불변 머리글 */ }
       return res;
