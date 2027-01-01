@@ -6616,6 +6616,9 @@ export class FleetEventHub {
     this.wsAlarmRetries = 0;           // 2027-01-01 (PR #100): alarmInfo.isRetry === true 로 재시도된 횟수(ws_alarm_retries)
     this.wsAlarmLastRetryCount = 0;    // 2027-01-01 (PR #100): 마지막 alarm 의 alarmInfo.retryCount(없거나 0 이하면 0 · ws_alarm_last_retry_count)
     this.wsAlarmLastError = null;      // 2027-01-01 (PR #100): 마지막으로 포착한 alarm 예외(scrubText · 120자 캡 · ws_alarm_last_error)
+    this.wsErrorsTotal = 0;            // 2027-01-01 (PR #101): webSocketError 호출 누적 횟수(ws_errors_total)
+    this.wsLastError = null;           // 2027-01-01 (PR #101): 마지막 webSocketError 메시지(scrubText · 공백 정리 · 120자 캡 · ws_last_error)
+    this.wsLastErrorSlot = null;       // 2027-01-01 (PR #101): 마지막 webSocketError 가 난 소켓 슬롯(24자 캡 · ws_last_error_slot)
     this.loadPromise = null;           // 2026-12-30: ensureLoaded() singleflight 공유 Promise
     try {
       if (typeof WebSocketRequestResponsePair !== "undefined" && state && typeof state.setWebSocketAutoResponse === "function") {
@@ -6703,6 +6706,9 @@ export class FleetEventHub {
           ws_alarm_retries: this.wsAlarmRetries || 0,
           ws_alarm_last_retry_count: this.wsAlarmLastRetryCount || 0,
           ws_alarm_last_error: this.wsAlarmLastError || null,
+          ws_errors_total: this.wsErrorsTotal || 0,
+          ws_last_error: this.wsLastError || null,
+          ws_last_error_slot: this.wsLastErrorSlot || null,
           ws_wake: ws.filter((x) => x.wake).length, ws_unsynced: ws.filter((x) => x.synced === false).length,
           ws_debounce_on: ws.filter((x) => x.wake && x.debounce).length,
           ws_debounce_pending: this.wakeBuf ? this.wakeBuf.size : 0,
@@ -7886,7 +7892,32 @@ export class FleetEventHub {
   }
 
   async webSocketClose(ws, code, reason, wasClean) { this.clearWake(ws); this.recordWsClose(ws, code, reason, wasClean); safeClosePeer(ws, code, reason); }
-  async webSocketError(ws) { this.clearWake(ws); try { ws.close(1011, "error"); } catch (_) { /* 이미 닫힘 */ } }
+  // 2027-01-01 (PR #101): webSocketError 관측 — 지금까지 error 인자를 통째로 버렸다.
+  //  · 슬롯은 clearWake 전에 첨부에서 안전하게 읽는다(throw·없음 → null).
+  //  · 메시지는 scrubText(PII 마스킹) · 공백 정리 · 120자 캡, 비면 "unknown_error".
+  //  · 이번 isolate 메모리 카운터만 — 저장소 쓰기 0 · 새 타이머 0.
+  //  · clearWake(멱등) 와 close(1011) 는 예전 그대로라 뒤따르는 webSocketClose 도 안전하다.
+  recordWsError(ws, error) {
+    this.wsErrorsTotal = (this.wsErrorsTotal || 0) + 1;
+    let slot = "";
+    try {
+      const a = ws && typeof ws.deserializeAttachment === "function" ? ws.deserializeAttachment() : null;
+      if (a && typeof a.slot === "string") slot = a.slot;
+    } catch (_) { slot = ""; }
+    slot = scrubText(slot).replace(/\s+/g, " ").trim().slice(0, 24);
+    this.wsLastErrorSlot = slot ? slot : null;
+    let raw = "";
+    if (typeof error === "string") raw = error;
+    else if (error && typeof error === "object" && error.message != null) raw = String(error.message);
+    else if (typeof error === "number" || typeof error === "boolean") raw = String(error);
+    const msg = scrubText(raw).replace(/\s+/g, " ").trim().slice(0, 120);
+    this.wsLastError = msg ? msg : "unknown_error";
+  }
+  async webSocketError(ws, error) {
+    this.recordWsError(ws, error);
+    this.clearWake(ws);
+    try { ws.close(1011, "error"); } catch (_) { /* 이미 닫힘 */ }
+  }
 }
 
 // SSE 한 덩이 — id 는 이벤트 번호, event 는 update(첫 마디는 hello 는 stream 이 직접 쓴다).
